@@ -21,7 +21,35 @@ Use this Skill when the owner asks in Persian or English to create the initial w
 
 ### INITIAL PLAN
 
-Read the current project and contract evidence; reconcile all canonical Task/Subtask scope as assigned, completed with evidence, blocked, decision-dependent, future/unplanned, or explicitly out of scope with evidence. Group work into usable/testable outcome deliverables, potentially spanning packages, while keeping the smallest independent estimation unit as the allocation unit. Check policy readiness, dependencies, actual team/owner availability, effort and calendar time, test/review/release capacity, development versus operating cost, token estimate, acceptance, and evidence. Apply owner priorities only among feasible options. Present a proposed weekly arrangement, unknown inputs, risks, and what is needed before commitment. Do not fabricate capacity or estimates. Run the validator. Save a `PROPOSED` JSON only when the owner explicitly asks to create/update the plan; never call it committed without explicit owner approval.
+Read the current project and contract evidence; reconcile canonical Task/Subtask scope as assigned, completed with evidence, blocked, decision-dependent, future/unplanned, or explicitly out of scope with evidence. Before creating any week, run the scheduling-readiness gate below. If it passes, produce an actual week-by-week, Task/Subtask-level plan. If it fails, do not manufacture an empty week, a guessed week count, or a package-level roll-up and label it a plan. Return the blocker report specified below, then ask only for owner inputs that can unblock the requested schedule. Never infer that a user’s request to make a plan approves an open planning decision.
+
+#### Scheduling-readiness gate
+
+An actual weekly allocation is allowed only when all of the following are evidenced for the work being placed:
+
+1. The scheduling model decision (`P5-D09`) is APPROVED. An OPEN status, recommendation, or suggested option does not count as approval.
+2. The work unit has a valid estimate with unit, range or value, basis/source, and uncertainty; UNKNOWN is not zero and a `NEW_IMPLEMENTATION` mapping is not an estimate.
+3. Available team capacity and the calendar for the proposed cycle are supplied or approved by the owner; do not invent people, hours, holidays, or a start date.
+4. Required contracts, dependencies, hard-order constraints, acceptance evidence, decision blockers, and release gates are checked for that exact work unit.
+
+If any item is missing, do not assign any work to a week and do not emit an `UNSCHEDULED-PLACEHOLDER` week. Do not create or update `weekly-plan.json` unless the owner explicitly asked for the file and the scheduling-readiness gate passes. A validator result with zero structural errors is not a substitute for this gate.
+
+#### Required output when scheduling is ready
+
+- Begin with a human-readable week-by-week table; each work row must identify the outcome deliverable and its exact canonical `TASK:` or `SUBTASK:` references, in execution order, with prerequisite links, effort, capacity, acceptance, status, and evidence. A deliverable may combine nodes across packages, but every allocated node must remain visible.
+- Do not substitute a list of the 36 Packages, package-level candidate outcomes, strategic waves, the 509-unit roll-up, or a large JSON dump for the task/week schedule. Package summaries may appear only as a short scope note after the week tables.
+- State the total number of scheduled weeks only when every included week has real, validated work and a supported calendar range. Never count an empty placeholder as a week.
+- Show the schedule first in readable tables; link or summarize the JSON after that. Do not make the owner parse JSON to find weekly Task assignments.
+
+#### Required output when scheduling is blocked
+
+- State plainly: `WEEKLY SCHEDULE NOT PRODUCED` and give the exact reason; never describe a package inventory, empty-week JSON, or proposal placeholder as the requested plan.
+- Give a compact owner-action table: blocker ID, exact unresolved decision/input, affected work scope, evidence/source locator, and the specific answer/data needed to continue. For this project, check the current status and scope of `P5-D09`; do not call it open or closed from memory.
+- Show task-level information for affected work, not only package totals: canonical Task/Subtask ID, work outcome, confirmed prerequisite or `UNKNOWN`, current evidence/status, and the missing scheduling input. Keep unrelated unaffected scope summarized.
+- Separate work that can be ordered by certified HARD_ORDER from work whose order is unknown; never turn graph containment or missing edges into sequence or parallel permission.
+- Ask the owner only for decision/data inputs needed to unblock a credible schedule. Do not ask them to re-approve decisions already recorded as approved. Do not create an empty plan file, PR, or commit while the schedule is blocked.
+
+When the owner later supplies the missing approval and operational inputs, resume from the existing source/coverage evidence and build the task-week plan; do not repeat completed source study.
 
 ### REPLAN
 
