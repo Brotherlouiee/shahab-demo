@@ -180,6 +180,7 @@ def validate_plan(plan: Any, refs: ReferenceIndex) -> Findings:
     allocation: dict[str, tuple[int, str]] = {}
     deliverables: dict[str, tuple[int, int, dict[str, Any]]] = {}
     package_positions: dict[str, list[tuple[int, int]]] = {}
+    work_positions: dict[str, list[tuple[int, int]]] = {}
     for wi, week in enumerate(weeks):
         if not isinstance(week, dict):
             f.add("errors", "WEEK_TYPE", f"weeks[{wi}] must be an object")
@@ -239,11 +240,17 @@ def validate_plan(plan: Any, refs: ReferenceIndex) -> Findings:
                 else:
                     allocation[work_id] = (wi, did or "")
                 parent = refs.parent.get(work_id)
+                position = (wi, di)
+                work_positions.setdefault(work_id, []).append(position)
+                if parent in refs.work:
+                    # A Task endpoint is represented by its allocated Subtasks
+                    # when D02 makes those the independently allocatable units.
+                    work_positions.setdefault(parent, []).append(position)
                 if parent in allocation or any(refs.parent.get(other) == work_id for other in allocation):
                     f.add("errors", "PARENT_CHILD_DOUBLE_COUNT", f"{work_id} and its parent/child are both allocated")
                 pkg = refs.package.get(work_id)
                 if pkg:
-                    package_positions.setdefault(pkg, []).append((wi, di))
+                    package_positions.setdefault(pkg, []).append(position)
             for field_name in ("effort", "development_cost", "operating_cost", "token_estimate"):
                 value, _ = _measure(d.get("estimates", {}).get(field_name) if isinstance(d.get("estimates"), dict) else None,
                                     f"{did}.{field_name}", f, mode)
@@ -323,9 +330,17 @@ def validate_plan(plan: Any, refs: ReferenceIndex) -> Findings:
             elif deliverables[dep][:2] >= deliverables[did][:2]:
                 f.add("errors", "DEPENDENCY_ORDER", f"{did}: dependency {dep} is scheduled later")
     for edge in refs.hard_order:
-        src, dst = edge.get("source"), edge.get("target")
-        if src in package_positions and dst in package_positions and src != dst and max(package_positions[src]) >= min(package_positions[dst]):
-            f.add("errors", "HARD_ORDER", f"{src} must precede {dst}", str(edge.get("locator", "")))
+        source, target = edge.get("source"), edge.get("target")
+        # Certified `depends_on` edges point from the dependent to its
+        # prerequisite, so the target must be scheduled before the source.
+        if edge.get("relation_type") == "depends_on":
+            prerequisite, dependent = target, source
+        else:
+            prerequisite, dependent = source, target
+        prerequisite_positions = package_positions.get(prerequisite, work_positions.get(prerequisite, []))
+        dependent_positions = package_positions.get(dependent, work_positions.get(dependent, []))
+        if prerequisite_positions and dependent_positions and max(prerequisite_positions) >= min(dependent_positions):
+            f.add("errors", "HARD_ORDER", f"{prerequisite} must precede dependent {dependent}", str(edge.get("locator", "")))
     for relation in refs.uncertain_relations:
         endpoints = {relation.get("source"), relation.get("target")}
         if any(pkg in endpoints for pkg in package_positions):
@@ -482,10 +497,58 @@ class ValidatorSelfTests(unittest.TestCase):
         if not child: self.skipTest('no certified child for fixture task')
         x=json.loads(json.dumps(self.valid)); d=x['weeks'][0]['deliverables'][0]; d['work_refs'].append(child); self.check(x,'INVALID')
     def test_t07_hard_order_violation(self):
-        edge=next((r for r in self.refs.hard_order if r.get('source') in self.refs.package.values() and r.get('target') in self.refs.package.values()),None)
-        if not edge: self.skipTest('no package-level HARD_ORDER edge')
-        source=next(k for k,v in self.refs.package.items() if v==edge['source']); target=next(k for k,v in self.refs.package.items() if v==edge['target'])
-        x=json.loads(json.dumps(self.valid)); w=x['weeks'][0]; d=w['deliverables'][0]; d['work_refs']=[source]; d2=json.loads(json.dumps(d)); d2.update(deliverable_id='DLV-02',work_refs=[target]); w['deliverables'].insert(0,d2); x['work_coverage']=[{'work_ref':source,'disposition':'ALLOCATED'},{'work_ref':target,'disposition':'ALLOCATED'}]; self.check(x,'INVALID')
+        edge=next((r for r in self.refs.hard_order if r.get('relation_type')=='depends_on' and r.get('source') in self.refs.package.values() and r.get('target') in self.refs.package.values()),None)
+        if not edge: self.skipTest('no package-level depends_on HARD_ORDER edge')
+        dependent_task=next(k for k,v in self.refs.package.items() if v==edge['source']); prerequisite_task=next(k for k,v in self.refs.package.items() if v==edge['target'])
+        dependent=next((k for k in self.refs.work if self.refs.parent.get(k)==dependent_task),dependent_task); prerequisite=next((k for k in self.refs.work if self.refs.parent.get(k)==prerequisite_task),prerequisite_task)
+        x=json.loads(json.dumps(self.valid)); w=x['weeks'][0]; d=w['deliverables'][0]; original=d['work_refs'][0]; d['work_refs']=[dependent]; d2=json.loads(json.dumps(d)); d2.update(deliverable_id='DLV-02',work_refs=[prerequisite]); w['deliverables'].insert(0,d2)
+        for row in x['work_coverage']:
+            if row.get('work_ref') in {original,dependent,prerequisite}:
+                row.update(disposition='UNPLANNED',reason='fixture scope')
+                row.pop('deliverable_id',None)
+        for wid,did in ((prerequisite,'DLV-02'),(dependent,'DLV-01')):
+            row=next(r for r in x['work_coverage'] if r.get('work_ref')==wid); row.update(disposition='ALLOCATED',deliverable_id=did); row.pop('reason',None)
+        x['unplanned_work'].append({'work_ref':original,'reason':'fixture scope'})
+        w['capacity_allocated']['value']=8
+        self.check(x,'INVALID')
+
+    def test_t07b_hard_order_prerequisite_first_is_valid(self):
+        edge=next((r for r in self.refs.hard_order if r.get('relation_type')=='depends_on' and r.get('source') in self.refs.package.values() and r.get('target') in self.refs.package.values()),None)
+        if not edge: self.skipTest('no package-level depends_on HARD_ORDER edge')
+        dependent_task=next(k for k,v in self.refs.package.items() if v==edge['source']); prerequisite_task=next(k for k,v in self.refs.package.items() if v==edge['target'])
+        dependent=next((k for k in self.refs.work if self.refs.parent.get(k)==dependent_task),dependent_task); prerequisite=next((k for k in self.refs.work if self.refs.parent.get(k)==prerequisite_task),prerequisite_task)
+        from dataclasses import replace
+        clean_refs=replace(self.refs,work_blockers={}); x=json.loads(json.dumps(_fixture(clean_refs))); w=x['weeks'][0]; d=w['deliverables'][0]; original=d['work_refs'][0]; d['work_refs']=[prerequisite]; d2=json.loads(json.dumps(d)); d2.update(deliverable_id='DLV-02',work_refs=[dependent]); w['deliverables'].append(d2)
+        for row in x['work_coverage']:
+            if row.get('work_ref') in {original,dependent,prerequisite}:
+                row.update(disposition='UNPLANNED',reason='fixture scope'); row.pop('deliverable_id',None)
+        for wid,did in ((prerequisite,'DLV-01'),(dependent,'DLV-02')):
+            row=next(r for r in x['work_coverage'] if r.get('work_ref')==wid); row.update(disposition='ALLOCATED',deliverable_id=did); row.pop('reason',None)
+        x['unplanned_work'].append({'work_ref':original,'reason':'fixture scope'})
+        x['unplanned_work']=[r for r in x['unplanned_work'] if r.get('work_ref') not in {prerequisite,dependent}]
+        for row in x['work_coverage']:
+            if row.get('work_ref') in {prerequisite,dependent}: row['deliverable_id']=next(d['deliverable_id'] for d in w['deliverables'] if row['work_ref'] in d['work_refs'])
+        w['capacity_allocated']['value']=8
+        self.assertEqual(result_payload(validate_plan(x,clean_refs))[0],'VALID')
+
+    def test_t07c_task_level_hard_order_is_enforced(self):
+        edge=next((r for r in self.refs.hard_order if r.get('relation_type')=='depends_on' and r.get('source') in self.refs.work and r.get('target') in self.refs.work),None)
+        if not edge: self.skipTest('no task-level depends_on HARD_ORDER edge')
+        dependent_task,prerequisite_task=edge['source'],edge['target']
+        dependent=next((k for k in self.refs.work if self.refs.parent.get(k)==dependent_task),dependent_task); prerequisite=next((k for k in self.refs.work if self.refs.parent.get(k)==prerequisite_task),prerequisite_task)
+        from dataclasses import replace
+        clean_refs=replace(self.refs,work_blockers={}); x=json.loads(json.dumps(_fixture(clean_refs))); w=x['weeks'][0]; d=w['deliverables'][0]; original=d['work_refs'][0]; d['work_refs']=[dependent]; d2=json.loads(json.dumps(d)); d2.update(deliverable_id='DLV-02',work_refs=[prerequisite]); w['deliverables'].append(d2)
+        for row in x['work_coverage']:
+            if row.get('work_ref') in {original,dependent,prerequisite}:
+                row.update(disposition='UNPLANNED',reason='fixture scope'); row.pop('deliverable_id',None)
+        for wid,did in ((dependent,'DLV-01'),(prerequisite,'DLV-02')):
+            row=next(r for r in x['work_coverage'] if r.get('work_ref')==wid); row.update(disposition='ALLOCATED',deliverable_id=did); row.pop('reason',None)
+        x['unplanned_work'].append({'work_ref':original,'reason':'fixture scope'})
+        x['unplanned_work']=[r for r in x['unplanned_work'] if r.get('work_ref') not in {prerequisite,dependent}]
+        for row in x['work_coverage']:
+            if row.get('work_ref') in {prerequisite,dependent}: row['deliverable_id']=next(d['deliverable_id'] for d in w['deliverables'] if row['work_ref'] in d['work_refs'])
+        w['capacity_allocated']['value']=8
+        self.assertTrue(any(e['code']=='HARD_ORDER' for e in validate_plan(x,clean_refs).errors))
     def test_t08_cycle_over_seven_days(self):
         x=json.loads(json.dumps(self.valid)); x['weeks'][0]['end_date']='2026-12-08'; self.check(x,'INVALID')
     def test_t09_capacity_exceeded(self):
