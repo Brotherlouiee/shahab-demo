@@ -79,18 +79,21 @@
         "command": "python docs/phase5/planning-contract/validate_planning_contract.py",
         "test_ids": [
           "POS-06-valid-owner-decision-states",
-          "OWNER-01-unapproved-decision-promotion-rejected"
+          "OWNER-01-unapproved-decision-promotion-rejected",
+          "OWNER-02-D09-option-A-approval-and-evidence",
+          "OWNER-03-D09-option-B-rejected"
         ]
       },
-      "expected_evidence": "P5-D01, P5-D02 and P5-D14 are APPROVED only with explicit owner/date/evidence; all other 13 P5 decisions remain OPEN/PENDING_APPROVAL; no inferred or Codex-authored approval.",
+      "expected_evidence": "P5-D01, P5-D02, P5-D09 and P5-D14 are APPROVED only with explicit owner/date/evidence; P5-D09 must select Option A; all other 12 P5 decisions remain OPEN/PENDING_APPROVAL; no inferred or Codex-authored approval.",
       "failure_conditions": [
-        "D01/D02/D14 lacks explicit approval evidence",
+        "D01/D02/D09/D14 lacks explicit approval evidence",
+        "P5-D09 is approved with any option other than A",
         "any other P5 decision is promoted without explicit owner approval",
         "an owner approval is inferred from a recommendation or relation edge"
       ],
       "blocking_effect": "BLOCKING",
       "approval_status": "PROPOSED_GATE; OWNER_APPROVAL_PENDING",
-      "observed_status": "PASS_D01_D02_D14_APPROVED_WITH_EVIDENCE; OTHER_13_OPEN_PENDING_APPROVAL"
+      "observed_status": "PASS_D01_D02_D09_OPTION_A_D14_APPROVED_WITH_EVIDENCE; OTHER_12_OPEN_PENDING_APPROVAL"
     },
     {
       "gate_id": "P5-B06",
@@ -837,15 +840,18 @@
         "test_ids": [
           "POS-06-valid-owner-decision-states",
           "OWNER-01-unapproved-decision-promotion-rejected",
-          "OWNER-02-D14-approval-and-nine-rules"
+          "OWNER-02-D09-option-A-approval-and-evidence",
+          "OWNER-03-D09-option-B-rejected",
+          "OWNER-04-D14-approval-and-nine-rules"
         ]
       },
       "expected_evidence": [
-        "P5-D01, P5-D02 and P5-D14 approved with owner evidence; remaining 13 decisions OPEN/PENDING_APPROVAL",
+        "P5-D01, P5-D02, P5-D09 Option A and P5-D14 approved with owner evidence; remaining 12 decisions OPEN/PENDING_APPROVAL",
         "reproducible command output and relevant commit/hash"
       ],
       "failure_conditions": [
-        "D01/D02/D14 approval evidence missing",
+        "D01/D02/D09/D14 approval evidence missing",
+        "P5-D09 does not record the owner's approved Option A",
         "any other decision approved without owner evidence",
         "required evidence missing or contrary result"
       ],
@@ -866,6 +872,11 @@
         {
           "ref_type": "DECISION",
           "ref_id": "P5-D14",
+          "relation": "RELATED_TO"
+        },
+        {
+          "ref_type": "DECISION",
+          "ref_id": "P5-D09",
           "relation": "RELATED_TO"
         }
       ]
