@@ -9,17 +9,20 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
-BASE = "e207860d82ccaf665241258256565d064ddd901d"
+BASE = os.environ.get("PHASE5_VALIDATION_BASE", "origin/main")
 SNAPSHOT_ID = "phase4-45ed4ec10d34216cf935"
 SOURCE_COMMIT = "8ce742b640bbcbb87be5fc29f3a5a28d92593dec"
+SNAPSHOT_VALIDATION_COMMIT = "77b664b81c420a36c21a765fae537ffa0e4010cd"
 CONTRACT = ROOT / "docs/phase5/planning-contract"
 REF_TYPES = {"DECISION", "APPROVED_POLICY", "ARTIFACT", "CONTRACT_ARTIFACT", "SOURCE_DOCUMENT", "SOURCE_LOCATOR", "CERTIFIED_SNAPSHOT", "EVIDENCE", "ACCEPTANCE_GATE", "EXTERNAL_CONDITION"}
 REF_RELATIONS = {"REQUIRES_INPUT", "DERIVED_FROM", "REQUIRES_APPROVAL", "CONSTRAINED_BY", "VALIDATED_BY", "EVIDENCED_BY", "BLOCKED_BY", "RELATED_TO"}
@@ -274,7 +277,62 @@ def multicycle_plan_errors(plan: dict[str,Any],schema:dict[str,Any]) -> list[str
 
 
 def scope_errors(paths: list[str]) -> list[str]:
-    return [f"unauthorized mission path: {path}" for path in paths if not path.startswith("docs/phase5/planning-contract/")]
+    allowed = lambda path: path.startswith("docs/phase5/planning-contract/") or path == ".agents/skills/shahab-planner/SKILL.md"
+    return [f"unauthorized mission path: {path}" for path in paths if not allowed(path)]
+
+
+def validate_certified_snapshot() -> tuple[int, str]:
+    """Validate snapshot identity at its sealed commit and current-checkout bytes.
+
+    Merge-based main may not preserve certified-source ancestry. In that case,
+    validate the sealed snapshot in a temporary worktree, then compare every
+    certified artifact and the manifest against this checkout.
+    """
+    validator_rel = "docs/phase4/task-map-graph/validate_phase4_snapshot.py"
+    direct = subprocess.run([sys.executable, validator_rel], cwd=ROOT, capture_output=True, text=True)
+    direct_output = (direct.stdout + direct.stderr).strip()
+    if direct.returncode == 0 and "CERTIFIED_SNAPSHOT_VALID" in direct.stdout:
+        return 0, direct.stdout.strip()
+    if "current HEAD does not contain the certified source commit" not in direct_output:
+        return direct.returncode or 1, direct_output
+
+    manifest_rel = "docs/phase4/task-map-graph/phase4-certified-snapshot.json"
+    committed_manifest = subprocess.run(["git", "show", f"{SNAPSHOT_VALIDATION_COMMIT}:{manifest_rel}"], cwd=ROOT, capture_output=True)
+    if committed_manifest.returncode != 0:
+        return 1, "sealed snapshot manifest cannot be read from the certified validation commit"
+    working_manifest = ROOT / manifest_rel
+    if not working_manifest.is_file() or working_manifest.read_bytes() != committed_manifest.stdout:
+        return 1, "current snapshot manifest differs from the sealed certified manifest"
+    try:
+        manifest = json.loads(committed_manifest.stdout)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return 1, f"sealed snapshot manifest is invalid: {exc}"
+    for path, expected_sha in manifest.get("artifact_hashes", {}).items():
+        working_path = ROOT / path
+        if not working_path.is_file():
+            return 1, f"certified snapshot artifact is missing from current checkout: {path}"
+        payload = working_path.read_bytes()
+        committed = subprocess.run(["git", "show", f"HEAD:{path}"], cwd=ROOT, capture_output=True)
+        if committed.returncode != 0 or committed.stdout != payload:
+            return 1, f"certified snapshot artifact differs from current committed checkout: {path}"
+        if hashlib.sha256(payload).hexdigest() != expected_sha:
+            return 1, f"certified snapshot artifact hash differs in current checkout: {path}"
+
+    with tempfile.TemporaryDirectory(prefix="shahab-certified-snapshot-") as temp_root:
+        snapshot_worktree = Path(temp_root) / "snapshot"
+        added = subprocess.run(["git", "worktree", "add", "--detach", str(snapshot_worktree), SNAPSHOT_VALIDATION_COMMIT], cwd=ROOT, capture_output=True, text=True)
+        if added.returncode != 0:
+            return 1, f"could not prepare sealed snapshot worktree: {(added.stdout + added.stderr).strip()}"
+        try:
+            checked = subprocess.run([sys.executable, validator_rel], cwd=snapshot_worktree, capture_output=True, text=True)
+            output = (checked.stdout + checked.stderr).strip()
+            if checked.returncode != 0 or "CERTIFIED_SNAPSHOT_VALID" not in checked.stdout:
+                return 1, f"sealed snapshot validation failed: {output}"
+        finally:
+            removed = subprocess.run(["git", "worktree", "remove", str(snapshot_worktree)], cwd=ROOT, capture_output=True, text=True)
+            if removed.returncode != 0:
+                return 1, f"could not clean temporary snapshot worktree: {(removed.stdout + removed.stderr).strip()}"
+    return 0, f"{output}; current checkout independently matches {len(manifest.get('artifact_hashes', {}))} certified artifact hashes and the sealed manifest"
 
 
 def decision_order(decision_ids: set[str], relations: list[dict[str, Any]]) -> list[str] | None:
@@ -302,8 +360,8 @@ def approval_errors(state: dict[str,Any]) -> list[str]:
 
 
 def owner_decision_scope_errors(decisions: list[dict[str,Any]]) -> list[str]:
-    """Allow only the two explicitly owner-approved decisions in this mission."""
-    approved={"P5-D01","P5-D02","P5-D14"}
+    """Allow only explicit owner approvals and enforce the approved D09 option."""
+    approved={"P5-D01","P5-D02","P5-D09","P5-D14"}
     errors=[]
     for decision in decisions:
         did=decision.get("decision_id")
@@ -312,8 +370,13 @@ def owner_decision_scope_errors(decisions: list[dict[str,Any]]) -> list[str]:
         if decision.get("status")!=expected or decision.get("owner_approval",{}).get("status")!=approval_expected:
             errors.append(f"unexpected owner decision state: {did}")
         errors.extend(approval_errors(decision.get("owner_approval",{})))
+        if did=="P5-D09" and decision.get("status")=="APPROVED":
+            if decision.get("approved_option")!="A) manual owner-approved (Skill-proposed, validator-checked, owner-approved exact weekly placement)":
+                errors.append("P5-D09 must record the owner's approved Option A")
+            if "option a" not in decision.get("owner_approval",{}).get("evidence","").lower():
+                errors.append("P5-D09 Option A lacks explicit owner-selection evidence")
     if {d.get("decision_id") for d in decisions if d.get("status")=="APPROVED"}!=approved:
-        errors.append("only explicitly approved P5-D01/P5-D02/P5-D14 may be approved")
+        errors.append("only explicitly approved P5-D01/P5-D02/P5-D09/P5-D14 may be approved")
     return errors
 
 
@@ -398,7 +461,7 @@ def fixture_checks(schema: dict[str, Any], real: dict[str, Any]) -> list[dict[st
     record("F05-03-multicycle-without-exception-record-rejected", bool(multicycle_errors(bad_multi,schema)))
     record("F05-04-multicycle-exception-within-scope-accepted", not multicycle_errors({"reason":"not splittable safely","split_alternatives":["split A","split B"],"dependencies":["source-backed dependency"],"max_calendar_duration":{"value":"UNKNOWN","approval":"PENDING_APPROVAL"},"cost_ceilings":{"development":"UNKNOWN","operating":"UNKNOWN","currency":"owner-supplied","period":"owner-supplied"},"intermediate_outputs":[{"cycle_days":7,"output":"testable slice","oracle":"test evidence"}],"review_date":"owner-set-date","intermediate_is_not_release":True,"allocation_reconciliation":"parent roll-up only; no duplicate effort","approval_status":"PROPOSED_PENDING_OWNER_APPROVAL","weekly_cycle_days":7},schema))
     # Positive fixture coverage.
-    record("POS-01-unapproved-decisions-remain-open", all(d["status"]=="OPEN" for d in real["decisions"] if d["decision_id"] not in {"P5-D01","P5-D02","P5-D14"}))
+    record("POS-01-unapproved-decisions-remain-open", all(d["status"]=="OPEN" for d in real["decisions"] if d["decision_id"] not in {"P5-D01","P5-D02","P5-D09","P5-D14"}))
     record("POS-02-valid-influence-cycle-accepted", not hard_cycle(dset,[{"source_id":"P5-D01","target_id":"P5-D02","relation_type":"INFLUENCES"},{"source_id":"P5-D02","target_id":"P5-D01","relation_type":"INFLUENCES"}]))
     record("POS-03-valid-reference-to-snapshot", not ref_errors([{"ref_type":"CERTIFIED_SNAPSHOT","ref_id":SNAPSHOT_ID,"source_commit":SOURCE_COMMIT,"relation":"REQUIRES_INPUT"}],dset,pset,aset,schema,gates,snap))
     unknown_metrics={name:{"state":"UNKNOWN"} for name in schema["estimate_model"]["metrics"]}
@@ -409,8 +472,13 @@ def fixture_checks(schema: dict[str, Any], real: dict[str, Any]) -> list[dict[st
     d03=next(d for d in unauthorized if d["decision_id"]=="P5-D03")
     d03["status"]="APPROVED"; d03["owner_approval"]={"status":"APPROVED","approver":"owner","approved_at":"2026-11-28","evidence":"unapproved fixture"}
     record("OWNER-01-unapproved-decision-promotion-rejected", bool(owner_decision_scope_errors(unauthorized)))
+    approved_d09=next(d for d in real["decisions"] if d["decision_id"]=="P5-D09")
+    record("OWNER-02-D09-option-A-approval-and-evidence", approved_d09["status"]=="APPROVED" and approved_d09.get("approved_option","").startswith("A)") and approved_d09["owner_approval"]["status"]=="APPROVED" and all(approved_d09["owner_approval"].get(k) for k in ["approver","approved_at","evidence"]))
+    wrong_d09=[dict(d,owner_approval=dict(d.get("owner_approval",{}))) for d in real["decisions"]]
+    next(d for d in wrong_d09 if d["decision_id"]=="P5-D09")["approved_option"]="B) heuristic auto schedule"
+    record("OWNER-03-D09-option-B-rejected", bool(owner_decision_scope_errors(wrong_d09)))
     approved_d14=next(d for d in real["decisions"] if d["decision_id"]=="P5-D14")
-    record("OWNER-02-D14-approval-and-nine-rules", approved_d14["status"]=="APPROVED" and approved_d14["owner_approval"]["status"]=="APPROVED" and all(approved_d14["owner_approval"].get(k) for k in ["approver","approved_at","evidence"]) and len(approved_d14.get("owner_approved_rules",[]))==9)
+    record("OWNER-04-D14-approval-and-nine-rules", approved_d14["status"]=="APPROVED" and approved_d14["owner_approval"]["status"]=="APPROVED" and all(approved_d14["owner_approval"].get(k) for k in ["approver","approved_at","evidence"]) and len(approved_d14.get("owner_approved_rules",[]))==9)
     record("POS-07-history-ci-sha-pinned", bool(re.fullmatch(r"[0-9a-f]{40}",real["external_ci_evidence"]["latest_verified_pr_commit"])))
     record("POS-08-schedule-cadence-policy-present", "<= 6 days" in " ".join(sum((x["validation_rules"] for x in schema["graph_node_types"] if x["type_id"]=="WEEK"),[])))
     record("POS-09-co-decision-groups-reference-existing-decisions", all(set(g["members"])<=dset for g in schema["decision_review_groups"]))
@@ -436,8 +504,8 @@ def validate_real() -> tuple[list[str], dict[str, Any]]:
     if len(dids)!=len(decisions) or len(aids)!=len(artifacts) or len(gids)!=len(gates): errors.append("duplicate entity ID")
     errors.extend(owner_decision_scope_errors(decisions))
     decision_states=schema.get("decision_owner_approval_states",{})
-    if decision_states.get("approved_decision_ids")!=["P5-D01","P5-D02","P5-D14"] or decision_states.get("contract_approval_independent")!="The whole Phase 5 contract remains PENDING_OWNER_APPROVAL.":
-        errors.append("decision approval schema does not isolate explicit D01/D02 owner approval")
+    if decision_states.get("approved_decision_ids")!=["P5-D01","P5-D02","P5-D09","P5-D14"] or decision_states.get("approved_decision_options",{}).get("P5-D09")!="A) manual owner-approved" or decision_states.get("contract_approval_independent")!="The whole Phase 5 contract remains PENDING_OWNER_APPROVAL.":
+        errors.append("decision approval schema does not isolate explicit D01/D02/D09/D14 owner approval")
     registry=data["output-artifact-registry.json"]
     active=set(registry.get("current_mvp_artifacts",[])); deferred=set(registry.get("deferred_artifact_ids",[]))
     if active!={"A01"} or active|deferred!=aids or active&deferred: errors.append("MVP output registry must contain only A01 and defer the remaining historical proposals")
@@ -495,8 +563,8 @@ def validate_real() -> tuple[list[str], dict[str, Any]]:
     # Typed decision edges are not promoted to owner decisions; unknown statuses/IDs reject.
     if any(r.get("approval_status") not in {"PROPOSED","TRACE_ONLY","OWNER_APPROVED"} for r in rels): errors.append("invalid decision relation approval status")
     # Confirm phase4 immutable identity; validator itself checks all 27 payloads.
-    validator=subprocess.run([sys.executable,"docs/phase4/task-map-graph/validate_phase4_snapshot.py"],cwd=ROOT,capture_output=True,text=True)
-    if validator.returncode!=0 or "CERTIFIED_SNAPSHOT_VALID" not in validator.stdout: errors.append("certified snapshot validator failed")
+    snapshot_returncode,snapshot_output=validate_certified_snapshot()
+    if snapshot_returncode!=0: errors.append(f"certified snapshot validator failed: {snapshot_output}")
     changed=subprocess.run(["git","diff","--name-only",BASE,"--"],cwd=ROOT,capture_output=True,text=True)
     status=subprocess.run(["git","status","--porcelain"],cwd=ROOT,capture_output=True,text=True)
     changed_paths=set(changed.stdout.splitlines())
@@ -507,7 +575,7 @@ def validate_real() -> tuple[list[str], dict[str, Any]]:
     errors.extend(scope_errors(changed_paths))
     order=decision_order(dids,rels)
     if order is None: errors.append("hard prerequisite order cannot be derived")
-    return errors,{"snapshot_output":validator.stdout.strip(),"changed_paths":changed_paths,"decision_count":len(decisions),"artifact_count":len(artifacts),"active_mvp_artifacts":sorted(active),"deferred_artifact_count":len(deferred),"gate_count":len(gates),"hard_prerequisite_topological_order":order}
+    return errors,{"snapshot_output":snapshot_output,"changed_paths":changed_paths,"decision_count":len(decisions),"artifact_count":len(artifacts),"active_mvp_artifacts":sorted(active),"deferred_artifact_count":len(deferred),"gate_count":len(gates),"hard_prerequisite_topological_order":order}
 
 
 def main() -> int:

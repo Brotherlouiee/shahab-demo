@@ -1411,15 +1411,20 @@
     "approved_decision_ids": [
       "P5-D01",
       "P5-D02",
+      "P5-D09",
       "P5-D14"
     ],
     "required_approved_ids": [
       "P5-D01",
       "P5-D02",
+      "P5-D09",
       "P5-D14"
     ],
-    "all_other_p5_decisions": "OPEN / PENDING_APPROVAL unless later explicit owner evidence is recorded; execution-time inputs do not block building the Skill.",
-    "owner_evidence_locator": "PR #258 owner instructions dated 2026-11-28: mission sections 3 and 4; explicit approval of D14 Option B and its nine rules.",
-    "contract_approval_independent": "The whole Phase 5 contract remains PENDING_OWNER_APPROVAL."
+    "all_other_p5_decisions": "All P5 decisions outside approved_decision_ids remain OPEN / PENDING_APPROVAL unless later explicit owner evidence is recorded; execution-time inputs do not block building the Skill.",
+    "owner_evidence_locator": "PR #258 owner instructions dated 2026-11-28 (D01/D02 and D14); owner selection of P5-D09 Option A in the conversation dated 2026-11-29. Owner decision evidence does not approve the whole contract or any specific weekly plan.",
+    "contract_approval_independent": "The whole Phase 5 contract remains PENDING_OWNER_APPROVAL.",
+    "approved_decision_options": {
+      "P5-D09": "A) manual owner-approved"
+    }
   }
 }

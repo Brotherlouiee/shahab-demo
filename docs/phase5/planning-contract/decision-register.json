@@ -1,7 +1,7 @@
 {
   "schema_version": "0.1-proposed",
   "mission": "5.0",
-  "approval_note": "P5-D01 و P5-D02 با گزینه C و ۹ قاعده اجرایی مصوب شده‌اند؛ P5-D14 نیز با گزینه B و ۹ قاعده اجرایی در 2026-11-28 صریحاً به تصویب مالک رسیده است. ۱۳ تصمیم دیگر همچنان OPEN/PENDING_APPROVAL هستند. این مصوبات به معنی تأیید کل قرارداد نیستند؛ وضعیت تأیید قرارداد کلی طبق نیاز، PENDING_OWNER_APPROVAL باقی می‌ماند.",
+  "approval_note": "P5-D01 و P5-D02 با گزینه C و ۹ قاعده اجرایی مصوب شده‌اند؛ P5-D14 نیز با گزینه B و ۹ قاعده اجرایی در 2026-11-28 و P5-D09 با گزینه A در 2026-11-29 صریحاً به تصویب مالک رسیده‌اند. ۱۲ تصمیم دیگر همچنان OPEN/PENDING_APPROVAL هستند. این مصوبات به معنی تأیید کل قرارداد یا تأیید یک برنامه هفتگی مشخص نیستند؛ وضعیت تأیید قرارداد کلی PENDING_OWNER_APPROVAL باقی می‌ماند.",
   "approved_policy_baseline": [
     {
       "decision_id": "O5-01",
@@ -3715,8 +3715,8 @@
         "B) heuristic auto schedule",
         "C) constraint solver after validated inputs, human-approved (پیشنهاد)."
       ],
-      "recommended_option": "C اتوماسیون را به بعد از داده و constraintهای تأییدشده موکول می‌کند.",
-      "recommendation_rationale": "حداکثر ۷ روز؛ include build/test/review/deploy; task/week mapping ممنوع تا تصمیم و داده کامل.",
+      "recommended_option": "A) manual owner-approved — APPROVED by Project Owner on 2026-11-29",
+      "recommendation_rationale": "Explicit owner selection of Option A. The Skill proposes a task/subtask-level weekly arrangement from evidence-backed estimates and owner-approved capacity; the existing validator checks deterministic constraints; the owner manually approves the exact placement before commitment. No heuristic scheduler, solver, or independent scheduling engine is authorized.",
       "impacted_artifacts": [
         {
           "ref_type": "CONTRACT_ARTIFACT",
@@ -3739,12 +3739,12 @@
           "relation": "USES_CONTRACT_ARTIFACT"
         }
       ],
-      "status": "OPEN",
+      "status": "APPROVED",
       "owner_approval": {
-        "status": "PENDING_APPROVAL",
-        "approver": null,
-        "approved_at": null,
-        "evidence": null
+        "status": "APPROVED",
+        "approver": "Project Owner",
+        "approved_at": "2026-11-29",
+        "evidence": "The Project Owner explicitly selected Option A after the options were displayed in the conversation on 2026-11-29 (Asia/Tehran). Option A was defined as: the Skill proposes a Task/Subtask-level weekly arrangement, the existing validator checks constraints, and the owner manually approves the exact placement. This approves the scheduling method only; it does not approve any specific weekly plan, estimates, capacity, the whole contract, or Phase 5.1."
       },
       "option_tradeoff_analysis": [
         {
@@ -4056,8 +4056,17 @@
           "source_locator": "docs/SHAHAB_PHASE_2_DEVELOPMENT_BLUEPRINT.md#§5.2.1"
         }
       ],
-      "review_disposition": "NO_SEPARATE_MVP_DECISION",
-      "review_reason": "Use existing dependency/capacity rules and <=7-day cycle; owner resolves only unresolved feasible tie/exception."
+      "review_disposition": "OWNER_APPROVED_OPTION_A",
+      "review_reason": "Explicit owner approval on 2026-11-29 resolves the scheduling-method choice only. Task/week assignments still require evidence-backed estimates, owner-approved capacity/calendar, policy checks, and approval of the exact proposed plan.",
+      "previous_codex_recommendation": "C اتوماسیون را به بعد از داده و constraintهای تأییدشده موکول می‌کند.",
+      "approved_option": "A) manual owner-approved (Skill-proposed, validator-checked, owner-approved exact weekly placement)",
+      "owner_approved_rules": [
+        "Use a single Skill to propose an evidence-based weekly arrangement at canonical Task/Subtask granularity.",
+        "Use existing deterministic validation for dependencies, HARD_ORDER, duplicate/parent-child allocation, capacity units, and the maximum seven-calendar-day cycle.",
+        "Keep the weekly arrangement PROPOSED until the owner approves that exact arrangement; D09 approval alone is not plan approval or commitment.",
+        "Do not build or use a heuristic scheduler, constraint solver, or independent scheduling engine.",
+        "Require valid estimates and owner-approved actual capacity/calendar for work placed in a week; preserve UNKNOWN and do not invent dates or values."
+      ]
     },
     {
       "decision_id": "P5-D10",
@@ -6987,19 +6996,18 @@
     "P5-D07",
     "P5-D08",
     "P5-D12",
-    "P5-D09",
     "P5-D13",
     "P5-D16"
   ],
   "current_review_context": {
     "mission": "F01.6/F01.7 lightweight planning contract",
-    "owner_approval_status": "PARTIAL; P5-D01/P5-D02/P5-D14 APPROVED with explicit owner evidence; remaining 13 P5 decisions are OPEN/PENDING_APPROVAL.",
+    "owner_approval_status": "PARTIAL; P5-D01/P5-D02/P5-D09/P5-D14 APPROVED with explicit owner evidence; remaining 12 P5 decisions are OPEN/PENDING_APPROVAL.",
     "historical_decisions_retained": true,
     "active_owner_input_groups": [
       "P5-D03 before first commitment",
       "P5-D04/P5-D05/P5-D06 only when estimate inputs are unknown",
       "P5-D07/P5-D08 during planning execution when owner priority is needed"
     ],
-    "disposition_note": "Per-decision review_disposition fields distinguish the three explicit owner approvals, true remaining owner inputs, policy-covered items, and execution-time choices. Historical decision identifiers and alternatives are retained."
+    "disposition_note": "Per-decision review_disposition fields distinguish four explicit owner approvals, true remaining owner inputs, policy-covered items, and execution-time choices. P5-D09 Option A is approved as a manual owner-approved planning workflow; it does not approve any concrete weekly plan. Historical decision identifiers and alternatives are retained."
   }
 }
