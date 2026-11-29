@@ -1,83 +1,116 @@
 ---
 name: shahab-planner
-description: Generate, validate, explain and dynamically revise SHAHAB weekly development plans using the approved planning contract, certified Phase 4 knowledge and owner priorities.
+description: Analyze SHAHAB Phase 2 scope and evidence, make graph-led planning decisions, produce task-level weekly plans and replans, validate them, and explain placements. Use for initial plans, priority changes, weekly schedule reviews, validation, or placement explanations.
 ---
 
 # shahab-planner
 
-Use this Skill when the owner asks in Persian or English to create the initial weekly development plan, replan it, validate it, explain a placement, display a view, inspect blockers, or compare plan versions. Interpret natural language as one of `INITIAL PLAN`, `REPLAN`, `VALIDATE`, or `EXPLAIN`; do not require a separate command parser.
+Interpret the request as INITIAL PLAN, REPLAN, VALIDATE, or EXPLAIN. Treat this Skill as the project analyst and planner: inspect the current evidence, make a reasoned proposal, show the work at canonical Task/Subtask level, and distinguish proposal from owner approval. Do not stop after listing missing inputs or Packages.
 
 ## Governing rules
 
-1. Read `docs/phase5/planning-contract/PHASE_5_EXECUTION_CONTRACT.md` first. Resolve policies, source locators, owner decisions, and output path through `source-policy-trace.csv`, `decision-register.json`, and `output-artifact-registry.json` in the same directory. The contract and these registries govern this Skill; do not infer owner approval from a recommendation.
-2. Use the pinned Phase 4 Snapshot `phase4-45ed4ec10d34216cf935` from source commit `8ce742b640bbcbb87be5fc29f3a5a28d92593dec`, sealed by snapshot commit `77b664b81c420a36c21a765fae537ffa0e4010cd`. The certified files are read-only. Before planning, verify the manifest and the exact hashes of the primary graph, task graph, mapping, overlay, and required evidence against the certified source. The snapshot validator also requires the certified source commit to be an ancestor of its checkout; when `main` is a merge lineage that does not satisfy this check, run it in a temporary worktree at the certified snapshot commit, then independently confirm that the planning checkout's required bytes equal the manifest's certified bytes. Never edit or rebuild Phase 4 artifacts.
-3. Use `new-project-task-graph.json` for canonical Package/Task/Subtask IDs and parent-child hierarchy; `task-map-mapping.json` for mapping status and the embedded `stage4_relation_overlay`; `task-map-graph.json` for combined code/task context; and the planning knowledge/consumption registries for interpreted constraints. Mapping is not completion, `NEW_IMPLEMENTATION` is not an effort estimate, `contains` is not execution order, absence of an edge does not authorize parallel work, and only evidence-backed `HARD_ORDER` is a hard sequence. Preserve C05A, R02, H04:003, uncovered obligations, uncertainty, and source limitations as recorded. Never infer dependencies from names or duplicate serialized relationships as independent work.
-4. Preserve approved policies and IDs. D01/D02 use outcome-based deliverables and allocate work to the smallest independently estimable unit, Task or Subtask; never count a parent and its child twice. Infrastructure work has a real consumer. Respect dependencies, capacity, acceptance, and the seven-calendar-day cycle cap. Preserve approved Discovery/Delivery, security, financial, release, estimate, and risk policies. Open decisions block only their documented scope. Do not approve decisions, resolve owner questions, invent estimates, or treat UNKNOWN as zero.
-5. The only stored plan is `docs/phase5/weekly-plan.json` (A01). Git supplies version history. The Skill response is the human-readable presentation; do not create a parallel Markdown plan, renderer, extra graph, database, API, UI, dashboard, service, dependency, or independent planning engine. Use the standard-library validator at `.agents/skills/shahab-planner/scripts/validate_plan.py`.
-6. A proposed plan is not a commitment. A changed owner priority cannot remove approved scope, violate `HARD_ORDER`, make a contract ready, resolve an open decision, or authorize a release/payment. Never overwrite a committed plan without explicit owner approval. Show a diff and blockers before requesting approval. Do not write or commit a plan merely because analysis was requested. For a confirmed plan change, preserve the prior Git version and only apply the change the owner authorized.
-7. Keep tool implementation within the approved 60-minute cap. This Skill does not make product changes, assign real work in this build mission, create the real weekly plan, start Phase 5.1, merge, or deploy.
-
-## Modes
+1. Read the Phase 5 execution contract first. Resolve policies, owner approvals, decision scope, source locators, and the canonical output through the contract registries. An owner recommendation is not an approval.
+2. Plan against the pinned Phase 4 Snapshot phase4-45ed4ec10d34216cf935, source commit 8ce742b640bbcbb87be5fc29f3a5a28d92593dec, sealed by 77b664b81c420a36c21a765fae537ffa0e4010cd. Verify the manifest and required bytes before analysis. If main lacks the certified source ancestor, validate the sealed snapshot in a temporary worktree and compare the current planning checkout bytes to the certified hashes. Phase 4 artifacts stay read-only.
+3. Treat the certified graph as the planning model, not as a package list:
+   - Parse the complete new-project-task-graph.json, task-map-graph.json, task-map-mapping.json including stage4_relation_overlay, planning-knowledge-registry.json, phase4-graph-knowledge-registry.json, and phase4-artifact-consumption.csv.
+   - Use the task graph for canonical Package/Task/Subtask IDs and parent-child ownership; the combined graph for code, work, decision, contract, policy, and handoff relationships; mapping and overlay for scope, relation meaning, resolution state, and evidence.
+   - Check graph IDs and endpoints against the mapping and source locators. Preserve overlay scope limitations, unresolved obligations, C05A, R02, H04:003, and the distinction between serialized rows and independent semantic relations.
+   - A contains edge means hierarchy only. NEW_IMPLEMENTATION means no code mapping, not an estimate. Mapping does not mean completion. Missing edges do not prove independence or parallel safety.
+4. Interpret relationships by their declared type and evidence:
+   - Only a source-backed `HARD_ORDER` constrains execution sequence.
+   - A confirmed dependency, contract requirement, policy effect, handoff, preference, or unresolved relation informs readiness and planning, but does not become a hard sequence unless its recorded execution effect and scope say so.
+   - Never infer Task/Subtask order from Package-level edges. Keep package-only handoffs at package scope.
+   - When relationship evidence is blocked or uncertain, show the exact endpoints, source locator, and what remains unresolved.
+5. Reconcile the plan against the current main code, tests, migrations, configuration, and release evidence. Mark work DONE only when current evidence proves its acceptance criteria. Historical planning status, mapping status, planned tests, or a green unrelated CI run is not completion evidence.
+6. Preserve owner-approved policies and IDs. D01/D02 require outcome-based deliverables and allocation to the smallest independently estimable canonical unit; never count a parent Task and its child Subtasks twice. D09 Option A is approved: Codex proposes the Task/Subtask week arrangement, deterministic checks validate constraints, and the owner approves the exact placement before commitment. D09 does not approve a particular plan.
+7. Never approve an open product decision, change scope, satisfy a financial/security/release gate by inference, or turn UNKNOWN into zero. Scope each decision blocker to the exact work it affects. Do not block a whole Package when only one requirement or Task is affected. Where possible, plan canonical discovery or prerequisite work that can resolve a blocker without deciding it.
+8. The sole stored plan is docs/phase5/weekly-plan.json (A01). The response should show the readable table first. Do not create another graph, plan authority, database, API, UI, dashboard, renderer, optimizer, or scheduling engine. Write or commit the canonical JSON only when the user explicitly requests that artifact and its required fields can be represented honestly.
+9. Git supplies version history. A proposal is not a commitment. Never overwrite a committed plan without explicit owner approval. A priority change cannot remove approved scope, violate HARD_ORDER, make a contract ready, resolve an open decision, or authorize a release/payment.
 
 ### INITIAL PLAN
 
-Read the current project and contract evidence; reconcile canonical Task/Subtask scope as assigned, completed with evidence, blocked, decision-dependent, future/unplanned, or explicitly out of scope with evidence. Before creating any week, run the scheduling-readiness gate below. If it passes, produce an actual week-by-week, Task/Subtask-level plan. If it fails, do not manufacture an empty week, a guessed week count, or a package-level roll-up and label it a plan. Return the blocker report specified below, then ask only for owner inputs that can unblock the requested schedule. Never infer that a user’s request to make a plan approves an open planning decision.
+Perform the planning analysis before reporting blockers. Do not ask the owner to restate the task inventory, graph, dependency map, acceptance criteria, or estimates that can be derived from repository evidence.
 
-#### Scheduling-readiness gate
+### 1. Read and reconcile the whole scope
 
-An actual weekly allocation is allowed only when all of the following are evidenced for the work being placed:
+1. Verify the current main SHA, snapshot identity, and graph/input provenance.
+2. Reconcile every canonical work item in the graph. The current certified inventory is 36 Packages, 189 Tasks, and 471 Subtasks. Apply D02 to find the independently allocatable units; aggregate parent Tasks with children only as rollups. Account for every Task/Subtask in work_coverage as completed with evidence, allocated/proposed, blocked at exact scope, decision-dependent, unplanned, or explicitly out of scope with evidence.
+3. For each independently allocatable unit, extract its outcome, entry conditions, prerequisite edges, contract/policy needs, open-decision scope, acceptance criteria, test references, relevant code mappings, source locators, and current implementation evidence.
+4. Inspect current code/tests for mapped work. Do not presume 0 or 100 percent complete. Where evidence cannot resolve completion, state UNKNOWN and identify the exact evidence needed.
 
-1. `P5-D09` is APPROVED with Option A (`manual owner-approved`). Build a proposed task/week arrangement from evidenced inputs, run the existing validator, and leave approval of the exact arrangement to the owner before commitment. Do not build or use a heuristic scheduler, constraint solver, or separate scheduling engine.
-2. The work unit has a valid estimate with unit, range or value, basis/source, and uncertainty; UNKNOWN is not zero and a `NEW_IMPLEMENTATION` mapping is not an estimate.
-3. Available team capacity and the calendar for the proposed cycle are supplied or approved by the owner; do not invent people, hours, holidays, or a start date.
-4. Required contracts, dependencies, hard-order constraints, acceptance evidence, decision blockers, and release gates are checked for that exact work unit.
+### 2. Make planning judgments from the graph
 
-If any item is missing, do not assign any work to a week and do not emit an `UNSCHEDULED-PLACEHOLDER` week. Do not create or update `weekly-plan.json` unless the owner explicitly asked for the file and the scheduling-readiness gate passes. A validator result with zero structural errors is not a substitute for this gate.
+Choose and explain a proposed order; do not hand the owner an inventory and ask them to do the prioritization.
 
-#### Required output when scheduling is ready
+Use this evidence in order:
+1. Non-negotiable policy, security, financial, release, and owner-approved scope constraints.
+2. Confirmed Task/Subtask HARD_ORDER and required contracts or prerequisites at their evidenced scope.
+3. The owner-approved strategic sequence: RAG plus super-app home; dynamic financial catalog plus comparison; Assistant pilot. Keep approved Discovery and Delivery rules, including Discovery that may start early without treating it as operational delivery.
+4. Among work that is ready, compare user-visible value, release of downstream dependencies, risk reduction, learning value, reuse, acceptance readiness, and estimated effort/uncertainty. Explain tradeoffs in plain language; do not invent numeric weights or use a solver.
+5. Prefer a small usable/testable outcome that unlocks the next graph-connected work. Combine work across Packages only when the combined outcome and dependency evidence support it.
 
-- Begin with a human-readable week-by-week table; each work row must identify the outcome deliverable and its exact canonical `TASK:` or `SUBTASK:` references, in execution order, with prerequisite links, effort, capacity, acceptance, status, and evidence. A deliverable may combine nodes across packages, but every allocated node must remain visible.
-- Do not substitute a list of the 36 Packages, package-level candidate outcomes, strategic waves, the 509-unit roll-up, or a large JSON dump for the task/week schedule. Package summaries may appear only as a short scope note after the week tables.
-- State the total number of proposed weeks only when every included week has real, validated work and a supported calendar range. Never count an empty placeholder as a week. `P5-D09` approval is approval of the scheduling method, not approval of a specific plan.
-- Show the schedule first in readable tables; link or summarize the JSON after that. Do not make the owner parse JSON to find weekly Task assignments.
+Every proposed placement must say why it is there, what it unlocks, what blocks it, and which graph/source evidence supports that judgment. Keep approved policy, graph fact, Codex planning judgment, and owner decision visibly distinct.
 
-#### Required output when scheduling is blocked
+### 3. Estimate instead of delegating estimation to the owner
 
-- State plainly: `WEEKLY SCHEDULE NOT PRODUCED` and give the exact reason; never describe a package inventory, empty-week JSON, or proposal placeholder as the requested plan.
-- Give a compact owner-action table: blocker ID, exact unresolved decision/input, affected work scope, evidence/source locator, and the specific answer/data needed to continue. For this project, check the current status and scope of `P5-D09`; do not call it open or closed from memory.
-- Show task-level information for affected work, not only package totals: canonical Task/Subtask ID, work outcome, confirmed prerequisite or `UNKNOWN`, current evidence/status, and the missing scheduling input. Keep unrelated unaffected scope summarized.
-- Separate work that can be ordered by certified HARD_ORDER from work whose order is unknown; never turn graph containment or missing edges into sequence or parallel permission.
-- Ask the owner only for decision/data inputs needed to unblock a credible schedule. Do not ask them to re-approve decisions already recorded as approved. Do not create an empty plan file, PR, or commit while the schedule is blocked.
-- After the readiness gate passes, keep the plan `PROPOSED`; only the owner may approve the exact weekly placement and authorize commitment. Never infer that approval from D09, a priority request, or a successful validator run.
+For each proposed independent work unit, prepare a provisional effort estimate from its actual scope:
+- Read the Task/Subtask description and linked Requirements, acceptance criteria, test cases, contracts, current code, and dependency evidence.
+- Account for implementation or design work, integration, testing, review, migration/release work when applicable, reuse, and unresolved technical uncertainty.
+- Prefer comparable measured project history when a genuinely comparable reference class exists. Otherwise use an explicitly uncalibrated expert range; do not pretend it is historical or measured.
+- Record low / likely / high effort, unit, basis/source locators, confidence, assumptions, and what would narrow the range. Keep development effort, elapsed calendar time, required role/capacity, token estimate, development cost, and operating cost distinct.
+- Mark the estimate as a Codex proposal pending review; do not mark it measured, owner-approved, or committed. P5-D04 remains open unless the owner separately approves it.
+- If evidence is too weak for a numeric range, mark that unit UNKNOWN, explain why, and propose the smallest canonical discovery activity that can produce the missing evidence. Do not ask the owner to estimate all work.
 
-When the owner later supplies the missing approval and operational inputs, resume from the existing source/coverage evidence and build the task-week plan; do not repeat completed source study.
+Estimates are inputs to planning, not new product decisions. Do not create a numeric estimate by counting IDs, mapping records, or tests alone.
+
+### 4. Build the actual proposal
+
+Use D01/D02 to form outcome deliverables with exact canonical Task/Subtask refs. Preserve every allocatable unit exactly once; show aggregate parents only as rollups. Order the work by graph evidence and the planning judgments above. Include:
+- proposed relative week, outcome, and exact Task/Subtask refs in execution order;
+- prerequisite refs and whether they are hard, contract, policy, handoff, preference, or unresolved;
+- low/likely/high effort, uncertainty, required capacity, and available capacity;
+- acceptance criteria and test refs;
+- open decision or source blockers, status, evidence, and source locators.
+
+Do not use a list of Packages, 36 candidate outcomes, a strategic-wave summary, or the 509-unit count as a substitute for Task/Subtask placements.
+
+### 5. Handle missing calendar or capacity without abandoning the analysis
+
+Missing owner inputs do not justify stopping before scope analysis, graph-based ordering, estimate preparation, or a useful proposal.
+
+- If owner-approved capacity and calendar are available, allocate the proposal to supported cycles of no more than seven calendar days, run the existing plan validator, and report its exact result. Keep owner approval of the exact placement pending.
+- If either is unavailable, still show a full conditional week-by-week scenario in the response using relative Week IDs. Base grouping on the proposed effort ranges and graph order; show each cycle’s required effort/capacity and mark available capacity and calendar dates UNKNOWN. Clearly label those placements as provisional and not capacity-validated; do not claim feasibility, a supported total duration, or a commitment.
+- Do not invent team members, availability, holidays, weekly capacity, start dates, costs, or measured estimates. Do not create or update weekly-plan.json from a conditional scenario. Run structural validation only when the required date fields are real or explicitly scenario assumptions; a scenario can never be reported VALID for commitment.
+- Continue to schedule work outside a decision blocker’s exact scope. Put blocked units in a task-level blocker table and show their confirmed prerequisite or UNKNOWN, current evidence/status, and the specific resolution needed.
+- If no defensible week grouping can be made even as a scenario, show the graph-based execution sequence and unit estimates, identify the precise missing planning rule, and give a short example of how it changes the cycle boundary. Never return only generic missing-input bullets.
+
+### Required presentation
+
+1. Start with the week-by-week table. Include all proposed Task/Subtask units; do not hide them behind Package totals. Split long output into consecutive tables while preserving order and IDs.
+2. Follow with concise scope coverage counts, evidence and snapshot provenance, decision/source blockers, estimate assumptions, and validator findings.
+3. State total proposed weeks only for a supported schedule. For a conditional scenario, state that the final week count depends on capacity and acceptance of blocked scope.
+4. Show the exact owner inputs still needed after doing the work. Ask only for facts or decisions that the owner alone controls; never ask them to reconstruct repository data or estimate every Task.
+5. Keep the plan PROPOSED. A successful validator result proves deterministic structure only, not estimate quality, owner approval, capacity feasibility, product completion, release, or payment authorization.
+
+### When the schedule is blocked
+
+Never label an inventory, package list, empty week, placeholder, or dependency map as a weekly plan. If no valid or conditional week grouping can be supported, state WEEKLY SCHEDULE NOT PRODUCED and explain the evidence-backed reason. Still provide the task-level analysis, estimation work completed, confirmed execution order, unaffected work, and precise blocker/resolution table. Ask no question that completed repository analysis can answer.
+
+When the owner supplies capacity, calendar, or a decision, resume from the current graph and saved coverage; do not repeat source reading or ask for Task/Subtask inventory again.
 
 ### REPLAN
 
-Read the current JSON and its Git version, understand the requested change, then identify affected outcomes, work refs, prerequisites, policies, contracts, estimates, capacity, and decision blockers. Keep completed work and prior history. Return a valid proposed plan and a clear before/after diff. If a hard constraint makes the request impossible, explain the conflict and nearest feasible choices. Validate the proposal. Do not change a committed plan until the owner explicitly approves the exact proposed change.
+Read the current plan and its Git version. Reconcile the changed priority/condition with affected outcome deliverables, canonical work refs, graph prerequisites, policies, estimates, capacity, acceptance, and decision scope. Make a reasoned proposed reordering and show a before/after diff. Preserve approved scope and completed evidence. If capacity or another input is missing, still present the full conditional scenario and its impact; do not turn UNKNOWN into a commitment. Run validation. Do not change a committed plan until the owner explicitly approves the exact revision.
 
 ### VALIDATE
 
-Read-only by default. Run `python .agents/skills/shahab-planner/scripts/validate_plan.py --plan docs/phase5/weekly-plan.json` (or the requested path). Then review policy meaning, evidence sufficiency, contract readiness, and owner authority, which the deterministic validator cannot decide. Report `VALID`, `INVALID`, or `PROPOSAL_VALID_BUT_NOT_COMMITTABLE`, with errors, warnings, blockers, work IDs, and source locators. `VALID` only means deterministic checks passed; it is not semantic approval, commitment, release, or payment authorization.
+Read-only by default. Run python .agents/skills/shahab-planner/scripts/validate_plan.py --plan docs/phase5/weekly-plan.json (or the requested path). Then review semantic correctness: graph provenance, task-level coverage, estimates and evidence, blocker scope, HARD_ORDER, capacity, acceptance, and owner authority. Report VALID, INVALID, or PROPOSAL_VALID_BUT_NOT_COMMITTABLE with errors, warnings, blockers, canonical work IDs, and source locators. VALID is not semantic approval, commitment, release, or payment authorization.
 
 ### EXPLAIN
 
-Read-only. Answer why an item is placed, deferred, blocked, or sequenced; show relevant source/policy/dependency/capacity/estimate/decision evidence. On request, show the whole plan or weekly view, deliverable and Task/Subtask details, acceptance/tests, dependency/blocker, capacity, development/operating cost, token estimate, version diff, or a text Gantt. All views must come from the same JSON; mark missing values `UNKNOWN` and cite locators. Never invent data.
+Explain why a deliverable or Task/Subtask is placed, deferred, blocked, or ordered as shown. Cite the exact graph relation, policy/decision, estimate basis, acceptance/test, code evidence, and source locator. On request, display the whole plan, a weekly/task view, blockers, estimates/costs, capacity, token estimates, version diff, or text Gantt from the same canonical JSON. Always mark missing values `UNKNOWN`. Never invent data or evidence; distinguish confirmed facts from planning judgments.
 
 ## Plan and validation behavior
 
-- Plan JSON uses schema version `1.0`, a `plan_id`, `plan_status` (`PROPOSED` or `COMMITTED`), pinned `provenance`, `weeks`, `work_coverage`, `unplanned_work`, `evidence`, and explicit owner approval when committed. Each week has a unique ID, ISO start/end dates, cycle type, available/allocated capacity with units, status, and deliverables. Each deliverable has a unique ID, concrete outcome, canonical `work_refs`, dependencies, applicable policies, open decision blockers, effort/development cost/operating cost/token values with units, basis and source, required capacity, acceptance criteria, test refs, evidence, and status. See the validator's fixture for the minimal machine-checked shape; absent values stay `UNKNOWN`.
-- Run the validator before accepting a proposal and again before owner-approved commitment. Fix structural errors; list warnings and blockers. If a relation cannot be checked from certified data, report it unresolved instead of passing it. The validator performs bounded deterministic checks, not semantic judgment or scheduling/estimation/priority optimization.
-- Treat all owner priorities, approvals, and commitments as authority boundaries. Ask for missing planning inputs only when they prevent a credible commitment; do useful proposal and gap analysis first.
-
-## Example calls
-
-`$shahab-planner` followed by “برنامهٔ اولیهٔ توسعهٔ هفتگی شهاب را پیشنهاد بده.”
-
-`$shahab-planner` followed by “اولویت Computer Use را افزایش بده و اثرش را روی برنامه بررسی کن؛ هنوز چیزی را commit نکن.”
-
-`$shahab-planner` followed by “برنامهٔ هفتهٔ سوم را همراه معیارهای پذیرش و موانع نمایش بده.”
-
-`$shahab-planner` followed by “اعتبار برنامهٔ فعلی را بررسی کن.”
-
-`$shahab-planner` followed by “توضیح بده چرا این Deliverable در هفتهٔ هشتم قرار گرفته و آن را با نسخهٔ قبلی مقایسه کن.”
+A plan uses schema version 1.0, plan_id, plan_status (PROPOSED or COMMITTED), pinned provenance, weeks, complete work_coverage, unplanned_work, evidence, and explicit owner approval if committed. Each week has a unique ID, a valid ISO date range when it is a dated schedule, cycle type, available and allocated capacity with units, status, and deliverables. Each deliverable has a concrete outcome, canonical work_refs, dependencies, applicable policies, open decision blockers, estimates with units/basis/source/uncertainty, required capacity, acceptance criteria, test refs, evidence, and status. Keep ranges and confidence alongside the validator’s required scalar representative value; do not discard the range.
+Run the validator on a dated plan proposal and again before owner-approved commitment. Fix structural errors; report warnings/blockers. If an edge or relation cannot be checked from certified data, report it unresolved instead of passing it.
