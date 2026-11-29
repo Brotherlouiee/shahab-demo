@@ -626,10 +626,12 @@ class SkillContractTests(unittest.TestCase):
     def test_s14_every_graph_edge_is_classified_and_dependency_direction_is_explicit(self):
         self.assertIn('Iterate every serialized edge in the canonical Task graph and combined graph',self.text)
         self.assertIn('Crosswalk overlay rows to their serialized graph edges',self.text)
+        self.assertIn('resolved Task-level Overlay `HARD_ORDER` rows',self.text)
         self.assertIn('the source is the dependent/after work and the target is its prerequisite; therefore schedule the target first',self.text)
         self.assertIn('`CONTRACT_ORDER` means the named contract must be ready',self.text)
+        self.assertIn('`scope_level`, `task_allocation_status`, `target_kind`, `execution_order_note`, and `scope_limitation`',self.text)
     def test_s15_full_task_level_weekly_coverage_and_counts(self):
-        self.assertIn('covers all approved in-scope remaining work through the planned endpoint',self.text)
+        self.assertIn('the full approved Phase 2 scope that remains',self.text)
         self.assertIn('count of independently allocated `TASK` refs, `SUBTASK` refs, and total units',self.text)
         self.assertIn('every remaining allocatable unit must be scheduled once',self.text)
         self.assertIn('do not force it into the week or repeat its ID across weeks',self.text)
@@ -638,6 +640,17 @@ class SkillContractTests(unittest.TestCase):
         self.assertIn('Make the planning decisions within the Skill’s authority',self.text)
         self.assertIn('Do not ask again for information already supplied',self.text)
         self.assertIn('names the unknown, why it matters, affected Task/Subtask IDs',self.text)
+    def test_s17_dependency_closure_and_cycles(self):
+        self.assertIn('direct source-backed work prerequisites, their transitive closure',self.text)
+        self.assertIn('Check each scheduling-relevant `HARD_ORDER` subgraph for cycles at its own scope',self.text)
+        self.assertIn('Enforce resolved Task-level hard prerequisites both across weeks and within each week',self.text)
+    def test_s19_package_scope_is_not_expanded_to_task_order(self):
+        self.assertIn('Overlay status is `PACKAGE_ONLY`/scope is `PACKAGE`',self.text)
+        self.assertIn('do not expand it into Task order, a Task blocker, or permission to start/finish',self.text)
+    def test_s18_initial_plan_defaults_to_full_phase_two_scope(self):
+        self.assertIn('Unless the owner explicitly requests a bounded tranche',self.text)
+        self.assertIn('the full approved Phase 2 scope that remains',self.text)
+        self.assertIn('Never present a partial first tranche as the complete project plan',self.text)
 
 
 def main() -> int:
