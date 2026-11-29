@@ -1,5 +1,5 @@
-Warning: truncated output (original token count: 11622)
-Total output lines: 654
+Warning: truncated output (original token count: 11982)
+Total output lines: 669
 
 #!/usr/bin/env python3
 """Deterministic, bounded checks for a SHAHAB weekly-plan JSON document."""
@@ -316,7 +316,42 @@ def validate_plan(plan: Any, refs: ReferenceIndex) -> Findings:
             f.add("blockers", "CAPACITY_UNKNOWN", f"{wid}: capacity cannot be checked while a required value is UNKNOWN")
         if isinstance(reported_allocated, (int,float)) and not isinstance(reported_allocated,bool):
             if reported_allocated_unit != allocation_unit:
-                f.add("errors", "ALLOCATED_CAPACITY_UNIT", f"{wid}: reported allocated-capacity unit does not match deliverable capacity uni…1622 tokens truncated…add("errors", "UNPLANNED_TYPE", "unplanned_work must be a list")
+                f.add("errors", "ALLOCATED_CAPACITY_UNIT", f"{wid}: reported allocated-capacity unit does not match deliverable capacity units")
+            if not has_unknown_capacity and not math.isclose(float(reported_allocated), allocated_total, rel_tol=1e-9, abs_tol=1e-9):
+                f.add("errors", "ALLOCATED_CAPACITY_MISMATCH", f"{wid}: reported allocated capacity does not equal deliverable total")
+        if not isinstance(week.get("status"), str) or week.get("status") not in {"PROPOSED", "COMMITTED", "DONE"}:
+            f.add("errors", "WEEK_STATUS", f"{wid}: invalid week status")
+        elif mode == "COMMITTED" and week.get("status") not in {"COMMITTED", "DONE"}:
+            f.add("errors", "WEEK_STATUS", f"{wid}: committed plan contains non-committed week")
+
+    for did, (_, _, d) in deliverables.items():
+        for dep in d.get("dependencies", []) if isinstance(d.get("dependencies", []), list) else []:
+            if not isinstance(dep, str):
+                f.add("errors", "DEPENDENCY_REF_TYPE", f"{did}: dependency references must be strings")
+            elif dep not in deliverables:
+                f.add("errors", "DEPENDENCY_REF", f"{did}: missing deliverable dependency {dep}")
+            elif deliverables[dep][:2] >= deliverables[did][:2]:
+                f.add("errors", "DEPENDENCY_ORDER", f"{did}: dependency {dep} is scheduled later")
+    for edge in refs.hard_order:
+        source, target = edge.get("source"), edge.get("target")
+        # Certified `depends_on` edges point from the dependent to its
+        # prerequisite, so the target must be scheduled before the source.
+        if edge.get("relation_type") == "depends_on":
+            prerequisite, dependent = target, source
+        else:
+            prerequisite, dependent = source, target
+        prerequisite_positions = package_positions.get(prerequisite, work_positions.get(prerequisite, []))
+        dependent_positions = package_positions.get(dependent, work_positions.get(dependent, []))
+        if prerequisite_positions and dependent_positions and max(prerequisite_positions) >= min(dependent_positions):
+            f.…982 tokens truncated…ems():
+            if row.get("disposition") in {"BLOCKED", "DECISION_DEPENDENT", "UNPLANNED"} and (not isinstance(row.get("reason"),str) or not row.get("reason").strip()):
+                f.add("errors", "SCOPE_REASON", f"{work_id}: blocked/unplanned work needs a reason")
+    elif set(refs.work) - set(coverage_index):
+        f.add("blockers", "SCOPE_INCOMPLETE", f"proposal has {len(set(refs.work)-set(coverage_index))} unaccounted canonical Task/Subtask items")
+
+    unplanned = plan.get("unplanned_work")
+    if not isinstance(unplanned, list):
+        f.add("errors", "UNPLANNED_TYPE", "unplanned_work must be a list")
         unplanned = []
     unplanned_index: dict[str, dict[str, Any]] = {}
     for row in unplanned:
@@ -535,6 +570,21 @@ class SkillContractTests(unittest.TestCase):
         self.assertIn('Recommend an order and explain tradeoffs',self.text)
         self.assertIn('let the owner choose before commitment',self.text)
         self.assertIn('Do not turn that open preference into a project-wide blocker',self.text)
+    def test_s14_every_graph_edge_is_classified_and_dependency_direction_is_explicit(self):
+        self.assertIn('Iterate every serialized edge in the canonical Task graph and combined graph',self.text)
+        self.assertIn('Crosswalk overlay rows to their serialized graph edges',self.text)
+        self.assertIn('the source is the dependent/after work and the target is its prerequisite; therefore schedule the target first',self.text)
+        self.assertIn('`CONTRACT_ORDER` means the named contract must be ready',self.text)
+    def test_s15_full_task_level_weekly_coverage_and_counts(self):
+        self.assertIn('covers all approved in-scope remaining work through the planned endpoint',self.text)
+        self.assertIn('count of independently allocated `TASK` refs, `SUBTASK` refs, and total units',self.text)
+        self.assertIn('every remaining allocatable unit must be scheduled once',self.text)
+        self.assertIn('do not force it into the week or repeat its ID across weeks',self.text)
+    def test_s16_project_manager_role_and_owner_data_requests(self):
+        self.assertIn('planner, project manager, and decision-support partner',self.text)
+        self.assertIn('Make the planning decisions within the Skill’s authority',self.text)
+        self.assertIn('Do not ask again for information already supplied',self.text)
+        self.assertIn('names the unknown, why it matters, affected Task/Subtask IDs',self.text)
 
 
 def main() -> int:
