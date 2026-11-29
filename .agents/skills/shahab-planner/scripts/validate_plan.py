@@ -651,6 +651,17 @@ class SkillContractTests(unittest.TestCase):
         self.assertIn('Unless the owner explicitly requests a bounded tranche',self.text)
         self.assertIn('the full approved Phase 2 scope that remains',self.text)
         self.assertIn('Never present a partial first tranche as the complete project plan',self.text)
+    def test_s20_owner_input_form_precedes_analysis(self):
+        section=self.text.split('### Owner input and decision forms',1)[1].split('### INITIAL PLAN',1)[0]
+        self.assertIn('Before source analysis or calculation, show one concise **Owner input form**',section)
+        self.assertIn('Do not begin source, code, graph, estimate, or schedule analysis until the owner has answered the initial form',section)
+        self.assertIn('request_user_input_async',section)
+        self.assertIn('A suggested or preselected option is not the owner’s answer',section)
+    def test_s21_owner_decision_form_blocks_dependent_analysis(self):
+        section=self.text.split('### Owner input and decision forms',1)[1].split('### INITIAL PLAN',1)[0]
+        self.assertIn('During analysis, if a new owner-reserved choice, approval, or permission becomes necessary, stop the affected analysis',section)
+        self.assertIn('Wait for the owner before continuing dependent analysis or calculation',section)
+        self.assertIn('Continue only work independent of that answer',section)
 
 
 def main() -> int:
