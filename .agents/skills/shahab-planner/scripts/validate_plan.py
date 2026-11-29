@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 11982)
-Total output lines: 669
-
 #!/usr/bin/env python3
 """Deterministic, bounded checks for a SHAHAB weekly-plan JSON document."""
 from __future__ import annotations
@@ -343,7 +340,63 @@ def validate_plan(plan: Any, refs: ReferenceIndex) -> Findings:
         prerequisite_positions = package_positions.get(prerequisite, work_positions.get(prerequisite, []))
         dependent_positions = package_positions.get(dependent, work_positions.get(dependent, []))
         if prerequisite_positions and dependent_positions and max(prerequisite_positions) >= min(dependent_positions):
-            f.…982 tokens truncated…ems():
+            f.add("errors", "HARD_ORDER", f"{prerequisite} must precede dependent {dependent}", str(edge.get("locator", "")))
+    for relation in refs.uncertain_relations:
+        endpoints = {relation.get("source"), relation.get("target")}
+        if any(pkg in endpoints for pkg in package_positions):
+            f.add("blockers", "UNRESOLVED_RELATION", "scheduled work touches an unresolved source relation; do not assume order or parallel safety",
+                  str(relation.get("locator", "")))
+
+    coverage = plan.get("work_coverage")
+    coverage_index: dict[str, dict[str, Any]] = {}
+    if not isinstance(coverage, list):
+        f.add("errors", "COVERAGE", "work_coverage must be a list of canonical work items and dispositions")
+        coverage = []
+    allowed_dispositions = {"ALLOCATED", "COMPLETED", "BLOCKED", "DECISION_DEPENDENT", "UNPLANNED", "OUT_OF_SCOPE"}
+    for i, row in enumerate(coverage):
+        if not isinstance(row, dict):
+            f.add("errors", "COVERAGE_ROW", f"work_coverage[{i}] must be an object")
+            continue
+        work_id, disposition = row.get("work_ref"), row.get("disposition")
+        if not isinstance(work_id, str):
+            f.add("errors", "COVERAGE_REF_TYPE", f"work_coverage[{i}].work_ref must be a string")
+            continue
+        if work_id not in refs.work:
+            f.add("errors", "COVERAGE_REF", f"work_coverage contains unknown work_ref {work_id!r}")
+        if work_id in coverage_index:
+            f.add("errors", "DUP_COVERAGE", f"work_coverage repeats {work_id}")
+        coverage_index[work_id] = row
+        if not isinstance(disposition, str) or disposition not in allowed_dispositions:
+            f.add("errors", "COVERAGE_DISPOSITION", f"{work_id}: invalid work disposition")
+        if disposition == "ALLOCATED" and work_id not in allocation:
+            f.add("errors", "COVERAGE_ALLOCATION", f"{work_id}: marked allocated but not assigned to a deliverable")
+        if disposition == "ALLOCATED" and work_id in allocation and row.get("deliverable_id") != allocation[work_id][1]:
+            f.add("errors", "COVERAGE_DELIVERABLE", f"{work_id}: coverage deliverable_id does not match allocation")
+        if disposition == "OUT_OF_SCOPE" and not row.get("evidence"):
+            f.add("errors", "SCOPE_EVIDENCE", f"{work_id}: out-of-scope requires evidence")
+        if disposition == "COMPLETED" and not row.get("evidence"):
+            f.add("errors", "COMPLETION_EVIDENCE", f"{work_id}: completion requires evidence")
+        if disposition == "DECISION_DEPENDENT":
+            refs_list=row.get("open_decision_blockers")
+            if not isinstance(refs_list,list) or not refs_list:
+                f.add("errors", "DECISION_SCOPE", f"{work_id}: decision-dependent scope requires exact open decision refs")
+            else:
+                known_graph_ids={item.get("open_decision_id") for group in refs.work_blockers.values() for item in group}
+                for decision_id in refs_list:
+                    if not isinstance(decision_id,str) or (decision_id not in refs.decisions and decision_id not in known_graph_ids):
+                        f.add("errors", "UNKNOWN_DECISION", f"{work_id}: unknown open decision {decision_id}")
+    for work_id in allocation:
+        row = coverage_index.get(work_id)
+        if row and row.get("disposition") != "ALLOCATED":
+            f.add("errors", "COVERAGE_CONFLICT", f"{work_id}: allocated work has conflicting coverage disposition")
+    if mode == "COMMITTED":
+        missing = set(refs.work) - set(coverage_index)
+        extra = set(coverage_index) - set(refs.work)
+        if missing:
+            f.add("errors", "SCOPE_UNACCOUNTED", f"committed plan omits {len(missing)} canonical Task/Subtask items")
+        if extra:
+            f.add("errors", "SCOPE_UNKNOWN", f"committed plan includes {len(extra)} non-canonical work items")
+        for work_id, row in coverage_index.items():
             if row.get("disposition") in {"BLOCKED", "DECISION_DEPENDENT", "UNPLANNED"} and (not isinstance(row.get("reason"),str) or not row.get("reason").strip()):
                 f.add("errors", "SCOPE_REASON", f"{work_id}: blocked/unplanned work needs a reason")
     elif set(refs.work) - set(coverage_index):
