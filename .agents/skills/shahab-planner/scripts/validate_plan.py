@@ -587,7 +587,7 @@ class SkillContractTests(unittest.TestCase):
         self.assertTrue(self.text.startswith('---\nname: shahab-planner\ndescription:'))
         self.assertIn('\n---\n',self.text)
     def test_s02_required_resources_exist(self):
-        for path in ('docs/phase5/planning-contract/PHASE_5_EXECUTION_CONTRACT.md','docs/phase4/task-map-graph/new-project-task-graph.json','docs/phase4/task-map-graph/task-map-mapping.json','docs/phase5/planning-contract/decision-register.json'):
+        for path in ('docs/phase5/planning-contract/PHASE_5_EXECUTION_CONTRACT.md','docs/phase4/task-map-graph/new-project-task-graph.json','docs/phase4/task-map-graph/task-map-graph.json','docs/phase4/task-map-graph/task-map-mapping.json','docs/phase5/planning-contract/decision-register.json','docs/phase5/planning-contract/source-policy-trace.csv','docs/phase5/planning-contract/planning-knowledge-registry.json','docs/phase5/planning-contract/phase4-graph-knowledge-registry.json','docs/phase5/planning-contract/phase4-artifact-consumption.csv','docs/phase5/planning-contract/BLUEPRINT_PLANNING_KNOWLEDGE.md','docs/phase5/planning-contract/PHASE_4_COMBINED_GRAPH_UNDERSTANDING.md','docs/SHAHAB_PHASE_2_IMPLEMENTATION_PLAN.md','docs/SHAHAB_PHASE_2_DEVELOPMENT_BLUEPRINT.md','docs/SHAHAB_DIGITAL_WALLET.md','docs/SHAHAB_PROJECT_DEVELOPMENT_CANONICAL_GUIDE.md'):
             self.assertTrue((self.root/path).is_file(),path)
     def test_s03_initial_plan_contract(self): self.assertIn('### INITIAL PLAN',self.text)
     def test_s04_replan_preserves_commit(self):
@@ -613,6 +613,55 @@ class SkillContractTests(unittest.TestCase):
         self.assertIn('version diff',self.text)
     def test_s10_committed_plan_requires_permission(self):
         self.assertIn('Never overwrite a committed plan without explicit owner approval',self.text)
+    def test_s11_knowledge_indexes_resolve_to_governing_source_text(self):
+        self.assertIn('follow its locator to the cited canonical document/line',self.text)
+        self.assertIn('These summaries and coverage records guide retrieval; they do not replace the governing source text',self.text)
+    def test_s12_graph_is_used_for_task_level_planning(self):
+        for phrase in ('Parse the complete `docs/phase4/task-map-graph/new-project-task-graph.json`','task-map-graph.json','stage4_relation_overlay','independently allocatable unit','exact Task/Subtask refs'):
+            self.assertIn(phrase,self.text)
+    def test_s13_planner_recommends_without_claiming_owner_priority(self):
+        self.assertIn('Recommend an order and explain tradeoffs',self.text)
+        self.assertIn('let the owner choose before commitment',self.text)
+        self.assertIn('Do not turn that open preference into a project-wide blocker',self.text)
+    def test_s14_every_graph_edge_is_classified_and_dependency_direction_is_explicit(self):
+        self.assertIn('Iterate every serialized edge in the canonical Task graph and combined graph',self.text)
+        self.assertIn('Crosswalk overlay rows to their serialized graph edges',self.text)
+        self.assertIn('resolved Task-level Overlay `HARD_ORDER` rows',self.text)
+        self.assertIn('the source is the dependent/after work and the target is its prerequisite; therefore schedule the target first',self.text)
+        self.assertIn('`CONTRACT_ORDER` means the named contract must be ready',self.text)
+        self.assertIn('`scope_level`, `task_allocation_status`, `target_kind`, `execution_order_note`, and `scope_limitation`',self.text)
+    def test_s15_full_task_level_weekly_coverage_and_counts(self):
+        self.assertIn('the full approved Phase 2 scope that remains',self.text)
+        self.assertIn('count of independently allocated `TASK` refs, `SUBTASK` refs, and total units',self.text)
+        self.assertIn('every remaining allocatable unit must be scheduled once',self.text)
+        self.assertIn('do not force it into the week or repeat its ID across weeks',self.text)
+    def test_s16_project_manager_role_and_owner_data_requests(self):
+        self.assertIn('planner, project manager, and decision-support partner',self.text)
+        self.assertIn('Make the planning decisions within the Skill’s authority',self.text)
+        self.assertIn('Do not ask again for information already supplied',self.text)
+        self.assertIn('names the unknown, why it matters, affected Task/Subtask IDs',self.text)
+    def test_s17_dependency_closure_and_cycles(self):
+        self.assertIn('direct source-backed work prerequisites, their transitive closure',self.text)
+        self.assertIn('Check each scheduling-relevant `HARD_ORDER` subgraph for cycles at its own scope',self.text)
+        self.assertIn('Enforce resolved Task-level hard prerequisites both across weeks and within each week',self.text)
+    def test_s19_package_scope_is_not_expanded_to_task_order(self):
+        self.assertIn('Overlay status is `PACKAGE_ONLY`/scope is `PACKAGE`',self.text)
+        self.assertIn('do not expand it into Task order, a Task blocker, or permission to start/finish',self.text)
+    def test_s18_initial_plan_defaults_to_full_phase_two_scope(self):
+        self.assertIn('Unless the owner explicitly requests a bounded tranche',self.text)
+        self.assertIn('the full approved Phase 2 scope that remains',self.text)
+        self.assertIn('Never present a partial first tranche as the complete project plan',self.text)
+    def test_s20_owner_input_form_precedes_analysis(self):
+        section=self.text.split('### Owner input and decision forms',1)[1].split('### INITIAL PLAN',1)[0]
+        self.assertIn('Before source analysis or calculation, show one concise **Owner input form**',section)
+        self.assertIn('Do not begin source, code, graph, estimate, or schedule analysis until the owner has answered the initial form',section)
+        self.assertIn('request_user_input_async',section)
+        self.assertIn('A suggested or preselected option is not the owner’s answer',section)
+    def test_s21_owner_decision_form_blocks_dependent_analysis(self):
+        section=self.text.split('### Owner input and decision forms',1)[1].split('### INITIAL PLAN',1)[0]
+        self.assertIn('During analysis, if a new owner-reserved choice, approval, or permission becomes necessary, stop the affected analysis',section)
+        self.assertIn('Wait for the owner before continuing dependent analysis or calculation',section)
+        self.assertIn('Continue only work independent of that answer',section)
 
 
 def main() -> int:
