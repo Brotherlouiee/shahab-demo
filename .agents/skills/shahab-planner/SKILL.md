@@ -9,10 +9,10 @@ Interpret the request as INITIAL PLAN, REPLAN, VALIDATE, or EXPLAIN. Treat this 
 
 ## Governing rules
 
-1. Read the Phase 5 execution contract first. Resolve policies, owner approvals, decision scope, source locators, and the canonical output through the contract registries. An owner recommendation is not an approval.
+1. Read `docs/phase5/planning-contract/PHASE_5_EXECUTION_CONTRACT.md` first, then use the existing `decision-register.json`, `source-policy-trace.csv`, `acceptance-gates.json`, `planning-contract-schema.json`, `planning-contract-validation.json`, and `output-artifact-registry.json` in that directory for owner status, approved policy locators, acceptance, output scope, and deterministic contract constraints. Read `planning-knowledge-registry.json`, `BLUEPRINT_PLANNING_KNOWLEDGE.md`, `PHASE_4_COMBINED_GRAPH_UNDERSTANDING.md`, `phase4-graph-knowledge-registry.json`, `phase4-artifact-consumption.csv`, and `source-reading-coverage.csv` as the existing knowledge and evidence index. These summaries and coverage records guide retrieval; they do not replace the governing source text or approve a policy. For each material planning rule or disputed finding, follow its locator to the cited canonical document/line and verify approval state in the policy trace or decision register. Reuse valid recorded review evidence; inspect only the source passages and current evidence needed for this plan. An owner recommendation is not an approval.
 2. Plan against the pinned Phase 4 Snapshot phase4-45ed4ec10d34216cf935, source commit 8ce742b640bbcbb87be5fc29f3a5a28d92593dec, sealed by 77b664b81c420a36c21a765fae537ffa0e4010cd. Verify the manifest and required bytes before analysis. If main lacks the certified source ancestor, validate the sealed snapshot in a temporary worktree and compare the current planning checkout bytes to the certified hashes. Phase 4 artifacts stay read-only.
 3. Treat the certified graph as the planning model, not as a package list:
-   - Parse the complete new-project-task-graph.json, task-map-graph.json, task-map-mapping.json including stage4_relation_overlay, planning-knowledge-registry.json, phase4-graph-knowledge-registry.json, and phase4-artifact-consumption.csv.
+   - Parse the complete `docs/phase4/task-map-graph/new-project-task-graph.json`, `task-map-graph.json`, and `task-map-mapping.json` including `stage4_relation_overlay`; use the exact snapshot manifest and recorded artifact-consumption evidence to verify their identity and limits.
    - Use the task graph for canonical Package/Task/Subtask IDs and parent-child ownership; the combined graph for code, work, decision, contract, policy, and handoff relationships; mapping and overlay for scope, relation meaning, resolution state, and evidence.
    - Check graph IDs and endpoints against the mapping and source locators. Preserve overlay scope limitations, unresolved obligations, C05A, R02, H04:003, and the distinction between serialized rows and independent semantic relations.
    - A contains edge means hierarchy only. NEW_IMPLEMENTATION means no code mapping, not an estimate. Mapping does not mean completion. Missing edges do not prove independence or parallel safety.
@@ -33,20 +33,20 @@ Perform the planning analysis before reporting blockers. Do not ask the owner to
 
 ### 1. Read and reconcile the whole scope
 
-1. Verify the current main SHA, snapshot identity, and graph/input provenance.
+1. Resolve the latest available `main` SHA (refresh `origin/main` when repository access permits); state the SHA actually inspected. If refresh is unavailable, distinguish the checked-out revision from the last known remote `main` and disclose that limit. Verify snapshot identity and graph/input provenance before using planning evidence.
 2. Reconcile every canonical work item in the graph. The current certified inventory is 36 Packages, 189 Tasks, and 471 Subtasks. Apply D02 to find the independently allocatable units; aggregate parent Tasks with children only as rollups. Account for every Task/Subtask in work_coverage as completed with evidence, allocated/proposed, blocked at exact scope, decision-dependent, unplanned, or explicitly out of scope with evidence.
-3. For each independently allocatable unit, extract its outcome, entry conditions, prerequisite edges, contract/policy needs, open-decision scope, acceptance criteria, test references, relevant code mappings, source locators, and current implementation evidence.
+3. For each independently allocatable unit, follow its `plan_refs` into `docs/SHAHAB_PHASE_2_IMPLEMENTATION_PLAN.md` and its linked source locators into the canonical Blueprint, Wallet, or Canonical Guide where relevant. Extract its outcome, entry conditions, prerequisite edges, contract/policy needs, open-decision scope, acceptance criteria, test references, relevant code mappings, source locators, and current implementation evidence. Use the registries to find and interpret the evidence; do not treat an unverified summary as the source of a constraint.
 4. Inspect current code/tests for mapped work. Do not presume 0 or 100 percent complete. Where evidence cannot resolve completion, state UNKNOWN and identify the exact evidence needed.
 
 ### 2. Make planning judgments from the graph
 
-Choose and explain a proposed order; do not hand the owner an inventory and ask them to do the prioritization.
+Do the analysis and propose a defensible order; do not hand the owner a raw inventory or ask them to prioritize every Task.
 
 Use this evidence in order:
 1. Non-negotiable policy, security, financial, release, and owner-approved scope constraints.
 2. Confirmed Task/Subtask HARD_ORDER and required contracts or prerequisites at their evidenced scope.
 3. The owner-approved strategic sequence: RAG plus super-app home; dynamic financial catalog plus comparison; Assistant pilot. Keep approved Discovery and Delivery rules, including Discovery that may start early without treating it as operational delivery.
-4. Among work that is ready, compare user-visible value, release of downstream dependencies, risk reduction, learning value, reuse, acceptance readiness, and estimated effort/uncertainty. Explain tradeoffs in plain language; do not invent numeric weights or use a solver.
+4. Among work that is ready, compare user-visible value, release of downstream dependencies, risk reduction, learning value, reuse, acceptance readiness, and estimated effort/uncertainty. Recommend an order and explain tradeoffs in plain language; do not invent numeric weights or use a solver. If materially different owner-priority choices remain, show the small set of feasible choices and their schedule impact, identify your recommended default as a Codex proposal, and let the owner choose before commitment. Do not turn that open preference into a project-wide blocker or ask for a general ranking of all work.
 5. Prefer a small usable/testable outcome that unlocks the next graph-connected work. Combine work across Packages only when the combined outcome and dependency evidence support it.
 
 Every proposed placement must say why it is there, what it unlocks, what blocks it, and which graph/source evidence supports that judgment. Keep approved policy, graph fact, Codex planning judgment, and owner decision visibly distinct.
