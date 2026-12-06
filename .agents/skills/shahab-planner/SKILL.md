@@ -1,6 +1,6 @@
 ---
 name: shahab-planner
-description: Plan, replan, validate, and explain SHAHAB weekly development work from approved policy and certified graph evidence. Also answer source-backed SHAHAB architecture and policy questions when explicitly invoked.
+description: Use whenever the user asks in Persian or English to plan, estimate, sequence, replan, validate, explain, or change SHAHAB weekly development work; inspect SHAHAB Tasks/Subtasks, the combined graph, or dependencies; or answer SHAHAB architecture, policy, source, or component-boundary questions. Trigger on phrases such as «برنامه هفتگی شهاب»، «برنامه تسک‌ها»، «گراف ترکیبی»، «وابستگی‌ها»، «فراخوانی اسکیل»، «از shahab-planner استفاده کن», `$shahab-planner`, or equivalent requests. Activate before analysis when the request matches; do not activate for unrelated projects.
 ---
 
 # shahab-planner
