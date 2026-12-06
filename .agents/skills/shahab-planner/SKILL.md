@@ -136,6 +136,17 @@ When the owner invokes this Skill with a numbered list of SHAHAB architecture, p
 
 Always mark missing values `UNKNOWN`. Never invent data or evidence; distinguish confirmed facts from planning judgments.
 
+## Owner-approved MCP retrieval clarifications
+
+For EXPLAIN requests about MCP retrieval, apply the following owner-approved rules as settled policy. The owner approved these clarifications on 2026-12-06; they are also recorded in `docs/SHAHAB_PHASE_2_DEVELOPMENT_BLUEPRINT.md`, section 3.2.1, on this branch. Do not reopen them as undecided or present them as Codex recommendations.
+
+1. **Related links:** Query Understanding determines the information need; Retrieval Router selects which discovered links to follow. An MCP tool may retrieve selected links in the same call only when the destination and method are authorized and the request budget permits it. This does not authorize recursive crawling or independent search expansion. If selection or authorization is unclear, return link metadata without fetching.
+2. **Read-only POST:** POST is not inherently read-only. Permit it only for a specific documented endpoint and operation whose behavior is verified to have no state-changing side effect, and only when destination, operation, and request controls are authorized. Unknown, ambiguous, or side-effecting POST operations are not permitted.
+3. **Out-of-scope sources:** A tool may report a discovered source as metadata with status `discovered / not fetched / unverified`. Discovery does not establish trust, add the source to an allowlist, or grant fetch permission. Another adapter may fetch it only if that adapter has independent authorization for the destination and method.
+4. **Shared package name:** The owner-approved name is **«جعبه‌ابزار MCP» (MCP Toolkit)**. It means reusable shared code and contracts; it is not Shahab Core, a central service, an independent retrieval engine, or a replacement for bank-specific adapters.
+
+When answering, label these as owner-approved decisions and separate them from architectural inference. Mark exact budgets, allowlist administration, endpoint-specific verification procedures, deployment topology, or other details as `OPEN / UNDECIDED` unless a governing source expressly settles them. Do not infer that documenting a policy means the corresponding MCP implementation is complete.
+
 ## Plan and validation behavior
 
 A plan uses schema version 1.0, plan_id, plan_status (PROPOSED or COMMITTED), pinned provenance, weeks, complete work_coverage, unplanned_work, evidence, and explicit owner approval if committed. Each week has a unique ID, a valid ISO date range when it is a dated schedule, cycle type, available and allocated capacity with units, status, and deliverables. Each deliverable has a concrete outcome, canonical work_refs, dependencies, applicable policies, open decision blockers, estimates with units/basis/source/uncertainty, required capacity, acceptance criteria, test refs, evidence, and status. Keep ranges and confidence alongside the validator’s required scalar representative value; do not discard the range.
