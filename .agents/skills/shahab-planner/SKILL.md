@@ -1,6 +1,6 @@
 ---
 name: shahab-planner
-description: Analyze SHAHAB Phase 2 scope and evidence, make graph-led planning decisions, produce task-level weekly plans and replans, validate them, and explain placements. Use for initial plans, priority changes, weekly schedule reviews, validation, or placement explanations.
+description: Plan, replan, validate, and explain SHAHAB weekly development work from approved policy and certified graph evidence. Also answer source-backed SHAHAB architecture and policy questions when explicitly invoked.
 ---
 
 # shahab-planner
@@ -130,7 +130,11 @@ Read-only by default. If the target plan is ambiguous and no default artifact ex
 
 ### EXPLAIN
 
-If the request does not identify the deliverable or Task/Subtask, show a short Owner input form to select it before inspecting or explaining placements. Otherwise explain why that item is placed, deferred, blocked, or ordered as shown. Cite the exact graph relation, policy/decision, estimate basis, acceptance/test, code evidence, and source locator. If the explanation exposes an owner-reserved decision, show a Decision form before analyzing dependent alternatives or changing the plan. On request, display the whole plan, a weekly/task view, blockers, estimates/costs, capacity, token estimates, version diff, or text Gantt from the same canonical JSON. Always mark missing values `UNKNOWN`. Never invent data or evidence; distinguish confirmed facts from planning judgments.
+If the request does not identify the deliverable or Task/Subtask, show a short Owner input form to select it before inspecting or explaining placements. Otherwise explain why that item is placed, deferred, blocked, or ordered as shown. Cite the exact graph relation, policy/decision, estimate basis, acceptance/test, code evidence, and source locator. If the explanation exposes an owner-reserved decision, show a Decision form before analyzing dependent alternatives or changing the plan. On request, display the whole plan, a weekly/task view, blockers, estimates/costs, capacity, token estimates, version diff, or text Gantt from the same canonical JSON.
+
+When the owner invokes this Skill with a numbered list of SHAHAB architecture, policy, source, component-boundary, or dependency questions rather than asking about a plan placement, handle it as a source-backed EXPLAIN request. Answer every numbered question; cite the governing document and exact section/line locator for each material answer; label each conclusion as approved, direct architectural definition, bounded inference, or undecided. Use `DECIDED` or `OPEN / UNDECIDED` explicitly. Do not start a weekly-plan workflow, request capacity/date inputs, estimate work, assign Task IDs to weeks, or create/update a plan for this question type. If the necessary source or certified artifact cannot be accessed, identify the exact missing source/evidence and mark only the affected answer blocked; do not imply that reading this Skill substitutes for source evidence.
+
+Always mark missing values `UNKNOWN`. Never invent data or evidence; distinguish confirmed facts from planning judgments.
 
 ## Plan and validation behavior
 
