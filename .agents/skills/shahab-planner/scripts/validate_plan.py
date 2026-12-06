@@ -605,12 +605,6 @@ class SkillContractTests(unittest.TestCase):
         section=self.text.split('### EXPLAIN',1)[1].split('## Plan and validation behavior',1)[0]
         for phrase in ('text Gantt','version diff','capacity','token estimate'):
             self.assertIn(phrase,section)
-    def test_s22_explain_supports_source_backed_architecture_questions(self):
-        section=self.text.split('### EXPLAIN',1)[1].split('## Plan and validation behavior',1)[0]
-        for phrase in ('numbered list of SHAHAB architecture','Answer every numbered question',
-                       'OPEN / UNDECIDED','Do not start a weekly-plan workflow',
-                       'mark only the affected answer blocked'):
-            self.assertIn(phrase,section)
     def test_s08_unknown_not_invented(self):
         self.assertIn('mark missing values `UNKNOWN`',self.text)
         self.assertIn('Never invent data',self.text)

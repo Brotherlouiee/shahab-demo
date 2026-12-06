@@ -13,35 +13,12 @@ def run(*args: str) -> subprocess.CompletedProcess[str]:
 
 def is_document(path: str) -> bool:
     normalized = path.replace("\\", "/")
-    return (
-        normalized.startswith(("docs/", ".agents/skills/"))
-        or PurePosixPath(normalized).suffix.casefold()
-        in {".md", ".mdx", ".rst", ".adoc"}
-    )
-
-
-def is_docs_only_scope(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    return is_document(normalized) or normalized == "scripts/ci/classify_changes.py"
-
-
-def validate_classifier_rules() -> None:
-    cases = {
-        "docs/phase5/contract.md": (True, True),
-        ".agents/skills/shahab-planner/SKILL.md": (True, True),
-        ".agents/skills/shahab-planner/scripts/validate_plan.py": (True, True),
-        "AGENTS.md": (True, True),
-        "scripts/ci/classify_changes.py": (False, True),
-        "backend/app/main.py": (False, False),
-        "frontend/src/main.js": (False, False),
+    return normalized.startswith("docs/") or PurePosixPath(normalized).suffix.casefold() in {
+        ".md",
+        ".mdx",
+        ".rst",
+        ".adoc",
     }
-    for path, expected in cases.items():
-        actual = (is_document(path), is_docs_only_scope(path))
-        if actual != expected:
-            raise RuntimeError(
-                f"CI classifier policy regression for {path}: "
-                f"expected {expected}, received {actual}"
-            )
 
 
 def is_frontend(path: str) -> bool:
@@ -108,8 +85,7 @@ def main() -> int:
             else:
                 paths = [line for line in diff.stdout.splitlines() if line]
 
-    validate_classifier_rules()
-    docs_only = bool(paths) and all(is_docs_only_scope(path) for path in paths)
+    docs_only = bool(paths) and all(is_document(path) for path in paths)
     full_product = not docs_only
     frontend = full_product and (
         force_full or "<classification-failed>" in paths or any(is_frontend(path) for path in paths)
@@ -134,7 +110,6 @@ def main() -> int:
     print("Changed paths:")
     for path in paths:
         print(f"  {path}")
-    print("Classifier policy self-check: PASS")
     print("CI scope:", ", ".join(f"{key}={str(value).lower()}" for key, value in outputs.items()))
     return 0
 
