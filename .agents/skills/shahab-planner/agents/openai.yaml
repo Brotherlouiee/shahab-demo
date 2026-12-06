@@ -1,0 +1,7 @@
+interface:
+  display_name: "برنامه‌ریز شهاب"
+  short_description: "برنامه‌ریزی هفتگی و پاسخ‌گویی مستند دربارهٔ شهاب"
+  default_prompt: "درخواست شهاب را با مهارت shahab-planner انجام بده؛ ابتدا نوع کار را تشخیص بده و فقط ورودی‌های ضروری مالک را بپرس."
+
+policy:
+  allow_implicit_invocation: true
