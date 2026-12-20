@@ -1,0 +1,183 @@
+import asyncio
+import unittest
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from uuid import uuid4
+
+from backend.app.accounts.access import AccountAccess, MockOtpProvider
+from backend.app.accounts.public_read import Denied, ReadPolicyV1, ReadScope, Route
+from backend.app.application.source_access import Retrieval
+
+
+class PublicRead(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.now = 0
+        self.access = AccountAccess(MockOtpProvider())
+        code = self.access.request_code("09000000000", "local")
+        self.token = self.access.verify_code(code, "123456")
+        self.actor = uuid4()
+        self.access.bind_account(self.token, self.actor)
+        self.a = Route("banking", "fixture", "index", "https://example.invalid/index", ())
+        self.b = replace(self.a, tool="detail", destination="https://example.invalid/detail")
+        self.routes = frozenset((self.a, self.b))
+        self.policy = ReadPolicyV1(
+            self.actor, uuid4(), "reader", "fixture", "adviser.public", "v1", self.routes,
+            True, 10**11, 10**11, 10**10, 2, 6, 2, 1,
+        )
+        self.events = []
+        self.calls = []
+        self.cleanup = 0
+        self.mode = ""
+
+    @asynccontextmanager
+    async def source(self, route, limit):
+        self.calls.append((route, limit))
+
+        async def chunks():
+            if self.mode == "disconnect":
+                raise OSError("private")
+            if self.mode == "slow":
+                await asyncio.sleep(10)
+            if self.mode == "cancel":
+                raise asyncio.CancelledError
+            if self.mode == "revoked":
+                self.policy = None
+            yield b"abc"
+
+        try:
+            yield chunks()
+        finally:
+            self.cleanup += 1
+
+    def retrieval(self):
+        self.scope = ReadScope(self.access, self.token, lambda actor: self.policy, lambda: self.now)
+        return Retrieval(self.scope, self.routes, dict.fromkeys(self.routes, 1), self.source, self.events.append)
+
+    async def test_rotation(self):
+        async with self.retrieval() as read:
+            result = await read.read(self.a)
+            self.assertEqual((result.source, result.raw), (self.a.destination, b"abc"))
+            first = self.scope.session
+            self.now += self.policy.ttl_ns
+            await read.read(self.b)
+            self.assertNotEqual(first, self.scope.session)
+        self.assertEqual(self.calls, [(self.a, 6), (self.b, 3)])
+        self.assertEqual(self.events[-1].received, 6)
+        self.assertEqual(self.cleanup, 2)
+        self.assertIsNone(self.scope.session)
+
+    async def test_no_authority(self):
+        initial = self.policy
+        for changes in (
+            dict(execution_allowed=False), dict(consent_until=0), dict(authority_until=0),
+            dict(actor=uuid4()), dict(routes=frozenset()), dict(renewals=-1), dict(cost_limit=0),
+            dict(requests=0), dict(byte_limit=0), dict(purpose="transfer"),
+        ):
+            self.policy = replace(initial, **changes)
+            with self.assertRaises(Denied):
+                async with self.retrieval() as read:
+                    await read.read(self.a)
+        self.assertFalse(self.calls)
+
+    async def test_forgery(self):
+        for changes in (
+            dict(domain="other"), dict(bank="other"), dict(tool="write"),
+            dict(destination="https://other.invalid"), dict(arguments=(("token", "private"),)),
+        ):
+            with self.assertRaises(Denied):
+                async with self.retrieval() as read:
+                    await read.read(replace(self.a, **changes))
+        self.assertFalse(self.calls)
+        self.assertNotIn("private", repr(self.events))
+
+    async def test_change(self):
+        initial = self.policy
+        for changes in (dict(role="other"), dict(plan="other"), dict(revision="2"), dict(tenant=uuid4())):
+            self.policy = initial
+            with self.assertRaisesRegex(Denied, "policy_changed"):
+                async with self.retrieval() as read:
+                    await read.read(self.a)
+                    self.policy = replace(initial, **changes)
+                    await read.read(self.b)
+        self.assertEqual(len(self.calls), 4)
+
+    async def test_logout(self):
+        with self.assertRaisesRegex(Denied, "identity"):
+            async with self.retrieval() as read:
+                await read.read(self.a)
+                self.access.revoke(self.token)
+                await read.read(self.b)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_limits(self):
+        initial = self.policy
+        for changes, reason in (
+            (dict(requests=1), "budget"), (dict(byte_limit=3), "budget"), (dict(cost_limit=1), "cost"),
+            (dict(renewals=0), "session_expired"), (dict(consent_until=10**10), "expired"),
+        ):
+            self.now = 0
+            self.policy = replace(initial, **changes)
+            with self.assertRaisesRegex(Denied, reason):
+                async with self.retrieval() as read:
+                    await read.read(self.a)
+                    self.now = 10**10
+                    await read.read(self.b)
+        self.assertEqual(len(self.calls), 5)
+
+    async def test_interrupt(self):
+        for mode, reason in (("revoked", "unauthorized"), ("disconnect", "source_failure"), ("slow", "timeout")):
+            self.mode = mode
+            if mode == "slow":
+                self.policy = replace(self.policy, ttl_ns=10**7)
+            previous = self.policy
+            with self.assertRaisesRegex(Denied, reason):
+                async with self.retrieval() as read:
+                    await read.read(self.a)
+            self.policy = previous
+            with self.assertRaises(Denied):
+                await read.read(self.a)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.cleanup, 3)
+        self.assertNotIn("private", repr(self.events))
+
+    async def test_cancel(self):
+        self.mode = "cancel"
+        with self.assertRaises(asyncio.CancelledError):
+            async with self.retrieval() as read:
+                await read.read(self.a)
+        self.assertEqual(self.cleanup, 1)
+        self.assertTrue(self.scope.closed)
+        self.assertEqual(self.events[-1].status, "cancelled")
+
+    async def test_duplicate(self):
+        with self.assertRaisesRegex(Denied, "duplicate"):
+            async with self.retrieval() as read:
+                await read.read(self.a)
+                await read.read(self.a)
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_oversize(self):
+        self.policy = replace(self.policy, byte_limit=2)
+        with self.assertRaisesRegex(Denied, "oversize"):
+            async with self.retrieval() as read:
+                await read.read(self.a)
+        self.assertEqual(self.events[-1].received, 3)
+        self.assertEqual(self.cleanup, 1)
+
+    async def test_scope_cannot_reset_budget(self):
+        async with self.retrieval():
+            with self.assertRaisesRegex(Denied, "closed"):
+                async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, self.events.append):
+                    self.fail("double claim")
+
+    async def test_revoke_before_dispatch(self):
+        def revoke(event):
+            self.events.append(event)
+            self.policy = None
+
+        self.retrieval()
+        with self.assertRaisesRegex(Denied, "unauthorized"):
+            async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, revoke) as read:
+                await read.read(self.a)
+        self.assertFalse(self.calls)
+        self.assertTrue(self.scope.closed)
