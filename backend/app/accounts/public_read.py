@@ -99,8 +99,13 @@ class ReadScope:
         if not route.destination.startswith("https://") or "@" in route.destination:
             raise Denied("scope")
         limits = (
-            policy.ttl_ns, policy.requests, policy.byte_limit, policy.cost_limit,
-            policy.authority_until, policy.consent_until, policy.renewals,
+            policy.ttl_ns,
+            policy.requests,
+            policy.byte_limit,
+            policy.cost_limit,
+            policy.authority_until,
+            policy.consent_until,
+            policy.renewals,
         )
         if any(type(n) is not int or n < 0 for n in limits) or not policy.ttl_ns:
             raise Denied("invalid_limits")
