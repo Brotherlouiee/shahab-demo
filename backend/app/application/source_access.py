@@ -88,7 +88,10 @@ class Retrieval:
                 self._stop()
 
     async def read(self, proposal: Route) -> AcquisitionV1:
-        if self._owner is None or self._owner is not asyncio.current_task() or self._busy:
+        owner = asyncio.current_task()
+        if owner is None:
+            raise Denied("inactive")
+        if self._owner is not owner or self._busy:
             raise Denied("inactive")
         self._busy = True
         status = "source_failure"
@@ -109,7 +112,7 @@ class Retrieval:
             self._cost += price
             self._record("reserved")
             _, remaining = self._scope.check(route, starting=False)
-            if self._owner.cancelling():
+            if owner.cancelling():
                 raise asyncio.CancelledError
             body = bytearray()
             complete = False
@@ -130,7 +133,7 @@ class Retrieval:
             # An adapter may suppress exceptions in __aexit__. Only normal EOF is evidence.
             if timer.expired():
                 raise TimeoutError
-            if cancelled or self._owner.cancelling():
+            if cancelled or owner.cancelling():
                 raise asyncio.CancelledError
             if not complete or not body:
                 raise Denied("incomplete")
@@ -138,7 +141,7 @@ class Retrieval:
             result = AcquisitionV1(route.destination, self._scope.clock(), sha256(body).hexdigest(), bytes(body))
             self._record("received")
             self._scope.check(route, starting=False)
-            if self._owner.cancelling():
+            if owner.cancelling():
                 raise asyncio.CancelledError
             status = "received"
             return result
