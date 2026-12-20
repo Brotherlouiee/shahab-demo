@@ -21,8 +21,21 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
         self.b = replace(self.a, tool="detail", destination="https://example.invalid/detail")
         self.routes = frozenset((self.a, self.b))
         self.policy = ReadPolicyV1(
-            self.actor, uuid4(), "reader", "fixture", "adviser.public", "v1", self.routes,
-            True, 10**11, 10**11, 10**10, 2, 6, 2, 1,
+            self.actor,
+            uuid4(),
+            "reader",
+            "fixture",
+            "adviser.public",
+            "v1",
+            self.routes,
+            True,
+            10**11,
+            10**11,
+            10**10,
+            2,
+            6,
+            2,
+            1,
         )
         self.events = []
         self.calls = []
@@ -69,9 +82,16 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
     async def test_no_authority(self):
         initial = self.policy
         for changes in (
-            dict(execution_allowed=False), dict(consent_until=0), dict(authority_until=0),
-            dict(actor=uuid4()), dict(routes=frozenset()), dict(renewals=-1), dict(cost_limit=0),
-            dict(requests=0), dict(byte_limit=0), dict(purpose="transfer"),
+            dict(execution_allowed=False),
+            dict(consent_until=0),
+            dict(authority_until=0),
+            dict(actor=uuid4()),
+            dict(routes=frozenset()),
+            dict(renewals=-1),
+            dict(cost_limit=0),
+            dict(requests=0),
+            dict(byte_limit=0),
+            dict(purpose="transfer"),
         ):
             self.policy = replace(initial, **changes)
             with self.assertRaises(Denied):
@@ -81,8 +101,11 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
 
     async def test_forgery(self):
         for changes in (
-            dict(domain="other"), dict(bank="other"), dict(tool="write"),
-            dict(destination="https://other.invalid"), dict(arguments=(("token", "private"),)),
+            dict(domain="other"),
+            dict(bank="other"),
+            dict(tool="write"),
+            dict(destination="https://other.invalid"),
+            dict(arguments=(("token", "private"),)),
         ):
             with self.assertRaises(Denied):
                 async with self.retrieval() as read:
@@ -112,8 +135,11 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
     async def test_limits(self):
         initial = self.policy
         for changes, reason in (
-            (dict(requests=1), "budget"), (dict(byte_limit=3), "budget"), (dict(cost_limit=1), "cost"),
-            (dict(renewals=0), "session_expired"), (dict(consent_until=10**10), "expired"),
+            (dict(requests=1), "budget"),
+            (dict(byte_limit=3), "budget"),
+            (dict(cost_limit=1), "cost"),
+            (dict(renewals=0), "session_expired"),
+            (dict(consent_until=10**10), "expired"),
         ):
             self.now = 0
             self.policy = replace(initial, **changes)
