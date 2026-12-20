@@ -64,7 +64,12 @@ class Retrieval:
         return self
 
     def _record(self, status: str) -> None:
-        self._audit(Event(self._id, self._scope.generation, len(self._seen), self._bytes, self._cost, status))
+        event = Event(self._id, self._scope.generation, len(self._seen), self._bytes, self._cost, status)
+        try:
+            self._audit(event)
+        except Exception:
+            if status != "cancelled":
+                raise Denied("audit") from None
 
     def _stop(self) -> None:
         if not self._scope.closed:
@@ -83,7 +88,7 @@ class Retrieval:
                 self._stop()
 
     async def read(self, proposal: Route) -> AcquisitionV1:
-        if self._owner is not asyncio.current_task() or self._busy:
+        if self._owner is None or self._owner is not asyncio.current_task() or self._busy:
             raise Denied("inactive")
         self._busy = True
         status = "source_failure"
@@ -104,17 +109,37 @@ class Retrieval:
             self._cost += price
             self._record("reserved")
             _, remaining = self._scope.check(route, starting=False)
+            if self._owner.cancelling():
+                raise asyncio.CancelledError
             body = bytearray()
-            async with asyncio.timeout(remaining / 1_000_000_000):
+            complete = False
+            cancelled = False
+            async with asyncio.timeout(remaining / 1_000_000_000) as timer:
                 async with self._source(route, available) as stream:
-                    async for chunk in stream:
-                        self._bytes += len(chunk)
-                        if self._bytes > policy.byte_limit:
-                            raise Denied("oversize")
-                        self._scope.check(route, starting=False)
-                        body.extend(chunk)
+                    try:
+                        async for chunk in stream:
+                            self._bytes += len(chunk)
+                            if self._bytes > policy.byte_limit:
+                                raise Denied("oversize")
+                            self._scope.check(route, starting=False)
+                            body.extend(chunk)
+                        complete = True
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
+            # An adapter may suppress exceptions in __aexit__. Only normal EOF is evidence.
+            if timer.expired():
+                raise TimeoutError
+            if cancelled or self._owner.cancelling():
+                raise asyncio.CancelledError
+            if not complete or not body:
+                raise Denied("incomplete")
             self._scope.check(route, starting=False)
             result = AcquisitionV1(route.destination, self._scope.clock(), sha256(body).hexdigest(), bytes(body))
+            self._record("received")
+            self._scope.check(route, starting=False)
+            if self._owner.cancelling():
+                raise asyncio.CancelledError
             status = "received"
             return result
         except asyncio.CancelledError:
@@ -130,18 +155,16 @@ class Retrieval:
             status = "source_failure"
         finally:
             self._busy = False
-            try:
-                self._record(status)
-            except Exception:
-                self._stop()
-                raise Denied("audit") from None
-            finally:
-                if status != "received":
+            if status != "received":
+                try:
+                    if status != "audit":
+                        self._record(status)
+                finally:
                     self._stop()
         raise Denied(status)
 
 
 REASONS = frozenset(
     "unauthorized policy_changed scope expired session_expired context invalid_limits "
-    "not_accepted duplicate budget cost oversize closed".split()
+    "not_accepted duplicate budget cost oversize closed incomplete audit unpublished no_live_need".split()
 )

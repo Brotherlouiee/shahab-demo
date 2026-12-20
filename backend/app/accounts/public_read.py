@@ -19,6 +19,8 @@ class Route:
     tool: str
     destination: str
     arguments: tuple[tuple[str, str], ...]
+    service: str
+    capability: str
 
 
 @dataclass(frozen=True, repr=False)
@@ -44,6 +46,12 @@ class ReadPolicyV1:
     byte_limit: int
     cost_limit: int
     renewals: int
+    domain: str
+    experience_mode: str
+    published: frozenset[Route]
+    live_need: frozenset[Route]
+    plan_entitled: bool
+    source_permitted: bool
 
 
 PolicyReader = Callable[[UUID], ReadPolicyV1 | None]
@@ -56,7 +64,7 @@ class ReadScope:
         self,
         access: AccountAccess,
         token: str,
-        current: PolicyReader,
+        current: PolicyReader | None = None,
         clock: Callable[[], int] = monotonic_ns,
     ) -> None:
         self._actor = lambda: access.actor(token)
@@ -85,7 +93,7 @@ class ReadScope:
         if self.closed or not self._claimed:
             raise Denied("closed")
         actor = self._actor()
-        policy = self._current(actor)
+        policy = self._current(actor) if self._current is not None else None
         now = self.clock()
         if policy is None or policy.actor != actor or policy.execution_allowed is not True:
             raise Denied("unauthorized")
@@ -93,9 +101,18 @@ class ReadScope:
             raise Denied("policy_changed")
         if not all((policy.tenant, policy.role, policy.plan, policy.revision)) or policy.purpose != "adviser.public":
             raise Denied("context")
-        fields = (route.bank, route.domain, route.tool, route.destination, policy.role, policy.plan)
-        if route not in policy.routes or any(not item or "*" in item for item in fields):
+        if policy.experience_mode != "adviser" or policy.domain != route.domain:
+            raise Denied("context")
+        if policy.plan_entitled is not True or policy.source_permitted is not True:
+            raise Denied("unauthorized")
+        fields = (route.bank, route.domain, route.tool, route.destination, route.service, route.capability)
+        context = (policy.role, policy.plan, policy.revision)
+        if route not in policy.routes or any(not item or "*" in item for item in fields + context):
             raise Denied("scope")
+        if route not in policy.published:
+            raise Denied("unpublished")
+        if route not in policy.live_need:
+            raise Denied("no_live_need")
         if not route.destination.startswith("https://") or "@" in route.destination:
             raise Denied("scope")
         limits = (

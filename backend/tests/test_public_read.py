@@ -17,7 +17,7 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
         self.token = self.access.verify_code(code, "123456")
         self.actor = uuid4()
         self.access.bind_account(self.token, self.actor)
-        self.a = Route("banking", "fixture", "index", "https://example.invalid/index", ())
+        self.a = Route("banking", "fixture", "index", "https://example.invalid/index", (), "products", "read")
         self.b = replace(self.a, tool="detail", destination="https://example.invalid/detail")
         self.routes = frozenset((self.a, self.b))
         self.policy = ReadPolicyV1(
@@ -36,6 +36,12 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
             6,
             2,
             1,
+            "banking",
+            "adviser",
+            self.routes,
+            self.routes,
+            True,
+            True,
         )
         self.events = []
         self.calls = []
@@ -205,5 +211,164 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Denied, "unauthorized"):
             async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, revoke) as read:
                 await read.read(self.a)
+        self.assertFalse(self.calls)
+        self.assertTrue(self.scope.closed)
+
+    async def test_suppressed_errors_never_release_prefix(self):
+        for failure in (OSError("private"), asyncio.CancelledError(), TimeoutError()):
+
+            @asynccontextmanager
+            async def suppressing(route, limit, error=failure):
+                async def chunks():
+                    yield b"prefix"
+                    raise error
+
+                try:
+                    yield chunks()
+                except BaseException:
+                    return
+
+            self.source = suppressing
+            expected = asyncio.CancelledError if isinstance(failure, asyncio.CancelledError) else Denied
+            with self.assertRaises(expected):
+                async with self.retrieval() as read:
+                    await read.read(self.a)
+            self.assertTrue(self.scope.closed)
+            self.assertNotIn("received", [event.status for event in self.events])
+
+    async def test_revoke_at_receipt(self):
+        def revoke(event):
+            self.events.append(event)
+            if event.status == "received":
+                self.policy = None
+
+        self.retrieval()
+        with self.assertRaisesRegex(Denied, "unauthorized"):
+            async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, revoke) as read:
+                await read.read(self.a)
+        self.assertTrue(self.scope.closed)
+        self.assertEqual(self.events[-1].status, "unauthorized")
+
+    async def test_audit_error_on_close(self):
+        def broken(event):
+            raise RuntimeError("private")
+
+        self.retrieval()
+        with self.assertRaisesRegex(Denied, "^audit$"):
+            async with Retrieval(self.scope, self.routes, {}, self.source, broken):
+                pass
+        self.assertTrue(self.scope.closed)
+
+    async def test_cancel_survives_audit_error(self):
+        def broken(event):
+            if event.status == "cancelled":
+                raise RuntimeError("private")
+
+        self.mode = "cancel"
+        self.retrieval()
+        with self.assertRaises(asyncio.CancelledError):
+            async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, broken) as read:
+                await read.read(self.a)
+        self.assertTrue(self.scope.closed)
+        self.assertEqual(self.cleanup, 1)
+
+    async def test_no_read_from_login_or_catalog_alone(self):
+        for changes, reason in (
+            (dict(published=frozenset()), "unpublished"),
+            (dict(live_need=frozenset()), "no_live_need"),
+            (dict(experience_mode="assistant"), "context"),
+            (dict(domain="another"), "context"),
+            (dict(plan_entitled=False), "unauthorized"),
+            (dict(source_permitted=False), "unauthorized"),
+        ):
+            initial = self.policy
+            self.policy = replace(initial, **changes)
+            with self.assertRaisesRegex(Denied, reason):
+                async with self.retrieval() as read:
+                    await read.read(self.a)
+            self.policy = initial
+        self.assertFalse(self.calls)
+
+    async def test_untrusted_text_never_extends_permissions(self):
+        @asynccontextmanager
+        async def untrusted(route, limit):
+            async def chunks():
+                yield b"write!"
+
+            yield chunks()
+
+        self.source = untrusted
+        async with self.retrieval() as read:
+            result = await read.read(self.a)
+            self.assertNotIn("write!", repr(result))
+            with self.assertRaisesRegex(Denied, "not_accepted"):
+                await read.read(replace(self.a, capability="write"))
+        self.assertNotIn("write!", repr(self.events))
+
+    async def test_cancel_running_worker(self):
+        started = asyncio.Event()
+
+        @asynccontextmanager
+        async def stalled(route, limit):
+            async def chunks():
+                started.set()
+                await asyncio.Event().wait()
+                yield b"never"
+
+            try:
+                yield chunks()
+            finally:
+                self.cleanup += 1
+
+        async def worker():
+            async with self.retrieval() as read:
+                await read.read(self.a)
+
+        self.source = stalled
+        task = asyncio.create_task(worker())
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(self.scope.closed)
+        self.assertEqual(self.cleanup, 1)
+        self.assertEqual(self.events[-1].status, "cancelled")
+
+    async def test_other_task_cannot_borrow_scope(self):
+        async with self.retrieval() as read:
+            with self.assertRaisesRegex(Denied, "inactive"):
+                await asyncio.create_task(read.read(self.a))
+            self.assertFalse(self.calls)
+
+    async def test_revoke_after_partial_body(self):
+        @asynccontextmanager
+        async def changed(route, limit):
+            async def chunks():
+                yield b"a"
+                self.policy = replace(self.policy, execution_allowed=False)
+                yield b"b"
+
+            yield chunks()
+
+        self.source = changed
+        with self.assertRaisesRegex(Denied, "unauthorized"):
+            async with self.retrieval() as read:
+                await read.read(self.a)
+        self.assertEqual(self.events[-1].received, 2)
+        self.assertNotIn("received", [event.status for event in self.events])
+
+    async def test_cancel_during_reservation(self):
+        def cancel(event):
+            self.events.append(event)
+            if event.status == "reserved":
+                asyncio.current_task().cancel()
+
+        async def worker():
+            self.retrieval()
+            async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, cancel) as read:
+                await read.read(self.a)
+
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(worker())
         self.assertFalse(self.calls)
         self.assertTrue(self.scope.closed)

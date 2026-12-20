@@ -30,6 +30,28 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
           HEAD_SHA: ${{ github.sha }}
         run: python scripts/ci/validate_markdown.py
+  adviser-read:
+    name: Adviser read boundaries
+    needs: change-scope
+    if: needs.change-scope.outputs.run_quality == 'true' && github.base_ref == 'phase2/integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[test,quality]"
+      - run: python -m unittest -v backend.tests.test_public_read
+      - run: python scripts/validate_import_boundaries.py
+      - name: Check changed Python modules
+        run: |
+          files=(backend/app/accounts/public_read.py backend/app/application/source_access.py
+                 backend/tests/test_public_read.py backend/tests/test_account_access_postgresql.py)
+          python -m ruff format --check "${files[@]}"
+          python -m ruff check "${files[@]}"
+      - run: python -m mypy backend/app
   quality:
     name: Quality gates
     needs: change-scope
