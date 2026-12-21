@@ -144,7 +144,20 @@ class SessionV2:
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
         if self.bank.read_contract is None:
-            require(args["method"] == "GET" and args["exact_url"] == route.destination)
+            require(args["method"] == "GET")
+            matches = [
+                candidate
+                for candidate in self.prices
+                if candidate.tool == route.tool
+                and candidate.bank == route.bank
+                and candidate.service == route.service
+                and candidate.capability == route.capability
+                and candidate.domain == route.domain
+                and dict(candidate.arguments) == dict(route.arguments)
+                and candidate.destination == args["exact_url"]
+            ]
+            require(len(matches) == 1)
+            remaining = self._check(matches[0])
         else:
             rule = self.runtime.parse(self.bank.read_contract)
             require(rule["steps"][-1]["url"] == route.destination and args["operation"] == route.tool)
@@ -174,6 +187,11 @@ class SessionV2:
             return base.handle(host, owner, method, args)
 
         return type("C02BoundHostV2", (base,), {"handle": handle})
+
+    @staticmethod
+    def _response_ceiling(profile_limit: int, ceiling: int) -> int:
+        require(type(profile_limit) is int and min(profile_limit, ceiling) >= 1024)
+        return min(profile_limit, ceiling)
 
     def _issue(self, folder: Path) -> tuple[Any, dict[Path, str]]:
         runtime, bank = self.runtime, self.bank
@@ -205,6 +223,7 @@ class SessionV2:
         self._wire_limit = max(65536, ceiling)
         expires = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
         cfg = profile["runtime"]
+        cfg["max_response_bytes"] = self._response_ceiling(cfg["max_response_bytes"], ceiling)
         cfg.update(cache_ttl_seconds=0, max_redirects=0, state_dir="state", evidence_dir="evidence")
         require(not cfg.get("replay_directory"))
         domains = profile["official_domains"]
@@ -419,7 +438,8 @@ class SessionV2:
         require(self.owner is asyncio.current_task() and not self.closed and self.current is None)
         try:
             choices = [r for r in self.prices if self.prefix + r.tool == tool and dict(r.arguments) == arguments]
-            require(len(choices) == 1 and self.calls < self.bank.calls)
+            require(choices and self.calls < self.bank.calls)
+            require(len({(r.service, r.capability, r.domain, self.prices[r]) for r in choices}) == 1)
             route = choices[0]
             args = dict(route.arguments)
             policy, remaining = self.scope.check(route, starting=False)
@@ -514,15 +534,20 @@ class SessionV2:
 
     async def _finish(self) -> None:
         cleanup = asyncio.create_task(self._close())
-        try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            self.cancel()
+        cancelled = False
+        while not cleanup.done():
             try:
-                await cleanup
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                self.cancel()
+                cancelled = True
             except Exception:
+                break
+        if cancelled:
+            if not cleanup.cancelled() and cleanup.exception() is not None:
                 self.failed = True
-            raise
+            raise asyncio.CancelledError
+        cleanup.result()
 
     async def __aexit__(self, *exc: object) -> None:
         self.failed |= exc[0] is not None

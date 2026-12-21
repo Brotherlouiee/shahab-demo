@@ -184,3 +184,44 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(AccessFailure):
             session.scope.check(self.route, starting=True)
         self.assertIsNone(session.scope.session)
+
+    def test_lower_response_limit_never_expands_host(self):
+        self.assertEqual(SessionV2._response_ceiling(4096, 2048), 2048)
+        self.assertEqual(SessionV2._response_ceiling(2048, 4096), 2048)
+        with self.assertRaises(Denied):
+            SessionV2._response_ceiling(4096, 1023)
+
+    async def test_repeated_cancel_cannot_interrupt_settlement(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        settled = asyncio.Event()
+
+        async def settle():
+            entered.set()
+            await release.wait()
+            settled.set()
+
+        self.session.failed = True
+        with patch.object(self.session, "_settle", settle):
+            task = asyncio.create_task(self.session._finish())
+            await entered.wait()
+            for _ in range(3):
+                task.cancel()
+                await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(settled.is_set())
+        self.assertTrue(self.session.scope.closed)
+
+    async def test_multi_destination_requires_same_tool_and_current_permission(self):
+        extra = replace(self.route, destination="https://example.invalid/second")
+        routes = frozenset((self.route, extra))
+        self.fixture.policy = replace(self.fixture.policy, routes=routes, published=routes, live_need=routes)
+        self.session.prices[extra] = 1
+        host = self.bind()
+        args = self.args | dict(exact_url=extra.destination)
+        self.assertTrue(await asyncio.to_thread(host.handle, "w", "reserve", args))
+        self.fixture.policy = replace(self.fixture.policy, live_need=frozenset((self.route,)))
+        self.assertFalse(await asyncio.to_thread(host.handle, "w", "reserve", args))
+        self.assertEqual(host.events, ["reserve"])
