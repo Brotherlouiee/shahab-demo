@@ -1,13 +1,11 @@
 """R02 single-hop source boundary. No production transport is registered."""
 
 import asyncio
-import json
-import re
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from hashlib import sha256
-from pathlib import Path
+from typing import Protocol
 from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccessFailure
@@ -30,8 +28,6 @@ class Event:
     received: int
     reserved_cost: int
     status: str
-    host_dispatches: int = 0
-    host_ceiling: int = 0
 
 
 # Trusted port: one public read, no redirects/retries, bounded decoding,
@@ -39,19 +35,60 @@ class Event:
 Source = Callable[[Route, int], AbstractAsyncContextManager[AsyncIterator[bytes]]]
 
 
-@dataclass(frozen=True)
-class HostBinding:
-    """Trusted R02 mapping from reviewed host policy. Never model input."""
+class DiscoveryResult(Protocol):
+    @property
+    def isError(self) -> bool: ...
 
-    route: Route
-    run: str
-    mission: str
-    operation: str
-    method: str
-    size: int
-    body_hash: str
-    audit_dir: Path
-    sign: Callable[[bytes], bytes] = field(repr=False)
+    @property
+    def structuredContent(self) -> dict[str, object] | None: ...
+
+
+@dataclass(frozen=True)
+class Availability:
+    """Inventory evidence only. No session handles, authorization or inferred success."""
+
+    get_sessions: int
+    exact_posts: int
+
+
+def _availability(result: DiscoveryResult, route: Route) -> Availability:
+    reply = result.structuredContent
+    if result.isError is not False or not isinstance(reply, dict) or reply.get("status") != "ok":
+        raise Denied("discovery_failed")
+    data = reply.get("data")
+    if not isinstance(data, dict) or data.get("active_get", False) is not None:
+        raise Denied("unavailable")
+    gets, posts = data.get("get_sessions"), data.get("post_actions")
+    if not isinstance(gets, list) or not isinstance(posts, list):
+        raise Denied("discovery_failed")
+    if data.get("bank_dispatch_enabled") is False:
+        return Availability(0, 0)
+    sessions: set[str] = set()
+    for row in gets:
+        if not isinstance(row, dict) or row.get("bank_id") != route.bank:
+            continue
+        key, tools = row.get("session_id"), row.get("tools")
+        if not isinstance(key, str) or not key or not isinstance(tools, list):
+            raise Denied("discovery_failed")
+        for tool in tools:
+            if isinstance(tool, dict) and tool.get("name") == route.tool:
+                if key in sessions or not isinstance(tool.get("input_schema"), dict):
+                    raise Denied("ambiguous")
+                sessions.add(key)
+    arguments = dict(route.arguments)
+    if len(arguments) != len(route.arguments):
+        raise Denied("ambiguous")
+    matches = [
+        item
+        for item in posts
+        if isinstance(item, dict)
+        and item.get("bank_id") == route.bank
+        and item.get("tool") == route.tool
+        and item.get("arguments") == arguments
+    ]
+    if len(matches) > 1 or (matches and sessions):
+        raise Denied("ambiguous")
+    return Availability(len(sessions), len(matches))
 
 
 class Retrieval:
@@ -75,85 +112,6 @@ class Retrieval:
         self._cost = self._bytes = 0
         self._owner: asyncio.Task[object] | None = None
         self._busy = False
-        self._current: Route | None = None
-        self._dispatches = self._ceilings = 0
-        self._charged: set[Route] = set()
-        self._indices: dict[str, int] = {}
-
-    def answer_host(self, binding: HostBinding, folder: Path) -> None:
-        """Respond only inside the owning source iterator, once per host index.
-
-        Charge full network ceilings until settlement is available. Host
-        dispatches share one price per exact route and cannot renew a scope.
-        """
-        owner = asyncio.current_task()
-        route = binding.route
-        if owner is None or owner is not self._owner or owner.cancelling() or self._current != route:
-            raise Denied("inactive")
-        if folder.parent != binding.audit_dir or not re.fullmatch(r"c02-[a-z0-9_]+", folder.name):
-            raise Denied("scope")
-        check = folder / "check.json"
-        if folder.is_symlink() or folder.is_junction() or check.is_symlink() or not check.is_file():
-            raise Denied("scope")
-        with check.open("rb") as stream:
-            raw = stream.read(4097)
-        if len(raw) > 4096:
-            raise Denied("oversize")
-        challenge = json.loads(raw)
-        nonce = challenge["nonce"]
-        ceiling = challenge["ceiling"]
-        index = self._indices.get(binding.run, 0) + 1
-        expected = dict(
-            protocol="c02-v1",
-            nonce=nonce,
-            run=binding.run,
-            mission=binding.mission,
-            bank=route.bank,
-            index=index,
-            operation=binding.operation,
-            method=binding.method,
-            size=binding.size,
-            ceiling=ceiling,
-            destination=sha256(route.destination.encode()).hexdigest(),
-            body_hash=binding.body_hash,
-        )
-        payload = json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
-        if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
-            raise Denied("scope")
-        if json.dumps(challenge, sort_keys=True, separators=(",", ":")).encode() != payload:
-            raise Denied("scope")
-        policy, _ = self._scope.check(route, starting=False)
-        if type(ceiling) is not int or ceiling <= 0 or self._ceilings + ceiling > policy.byte_limit:
-            raise Denied("budget")
-        if self._dispatches >= policy.requests:
-            raise Denied("budget")
-        if route in self._charged:
-            price = self._prices[route]
-            if self._cost + price > policy.cost_limit:
-                raise Denied("cost")
-            self._cost += price
-        self._charged.add(route)
-        self._indices[binding.run] = index
-        self._dispatches += 1
-        self._ceilings += ceiling
-        self._record("host_reserved")
-        self._scope.check(route, starting=False)
-        signature = binding.sign(payload)
-        if len(signature) != 64:
-            raise Denied("scope")
-        pending = folder / "reply.tmp"
-        with pending.open("xb") as stream:
-            self._scope.check(route, starting=False)
-            if owner.cancelling():
-                raise asyncio.CancelledError
-            stream.write(signature)
-        try:
-            self._scope.check(route, starting=False)
-            if owner.cancelling():
-                raise asyncio.CancelledError
-            pending.replace(folder / "continue.sig")
-        finally:
-            pending.unlink(missing_ok=True)
 
     async def __aenter__(self) -> "Retrieval":
         if self._owner or self._scope.closed:
@@ -163,16 +121,7 @@ class Retrieval:
         return self
 
     def _record(self, status: str) -> None:
-        event = Event(
-            self._id,
-            self._scope.generation,
-            len(self._seen),
-            self._bytes,
-            self._cost,
-            status,
-            self._dispatches,
-            self._ceilings,
-        )
+        event = Event(self._id, self._scope.generation, len(self._seen), self._bytes, self._cost, status)
         try:
             self._audit(event)
         except Exception:
@@ -183,8 +132,6 @@ class Retrieval:
         if not self._scope.closed:
             self._scope.close()
             self._seen.clear()
-            self._charged.clear()
-            self._indices.clear()
             self._prices.clear()
             self._accepted = frozenset()
             self._owner = None
@@ -196,6 +143,45 @@ class Retrieval:
                 self._record("cancelled" if exc[0] is asyncio.CancelledError else "closed")
             finally:
                 self._stop()
+
+    async def inspect_launcher(
+        self,
+        proposal: Route,
+        call_tool: Callable[[str, dict[str, object]], Awaitable[DiscoveryResult]],
+    ) -> Availability:
+        """Terminal preflight for one accepted need. Never fall back to another source."""
+        owner = asyncio.current_task()
+        if owner is None or self._owner is not owner or self._busy or self._seen:
+            raise Denied("inactive")
+        self._busy = True
+        status = "discovery_failed"
+        try:
+            if type(proposal) is not Route or proposal not in self._accepted or proposal not in self._prices:
+                raise Denied("not_accepted")
+            _, remaining = self._scope.check(proposal, starting=True)
+            async with asyncio.timeout(remaining / 1_000_000_000) as timer:
+                reply = await call_tool("list_routes", {})
+            if owner.cancelling():
+                raise asyncio.CancelledError
+            if timer.expired():
+                raise Denied("timeout")
+            evidence = _availability(reply, proposal)
+            self._scope.check(proposal, starting=False)
+            status = "inventory_only"
+            return evidence
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Denied:
+            raise
+        except Exception:
+            raise Denied("discovery_failed") from None
+        finally:
+            try:
+                self._record(status)
+            finally:
+                self._stop()
+                self._busy = False
 
     async def read(self, proposal: Route) -> AcquisitionV1:
         owner = asyncio.current_task()
@@ -228,22 +214,18 @@ class Retrieval:
             complete = False
             cancelled = False
             async with asyncio.timeout(remaining / 1_000_000_000) as timer:
-                self._current = route
-                try:
-                    async with self._source(route, available) as stream:
-                        try:
-                            async for chunk in stream:
-                                self._bytes += len(chunk)
-                                if self._bytes > policy.byte_limit:
-                                    raise Denied("oversize")
-                                self._scope.check(route, starting=False)
-                                body.extend(chunk)
-                            complete = True
-                        except asyncio.CancelledError:
-                            cancelled = True
-                            raise
-                finally:
-                    self._current = None
+                async with self._source(route, available) as stream:
+                    try:
+                        async for chunk in stream:
+                            self._bytes += len(chunk)
+                            if self._bytes > policy.byte_limit:
+                                raise Denied("oversize")
+                            self._scope.check(route, starting=False)
+                            body.extend(chunk)
+                        complete = True
+                    except asyncio.CancelledError:
+                        cancelled = True
+                        raise
             # An adapter may suppress exceptions in __aexit__. Only normal EOF is evidence.
             if timer.expired():
                 raise TimeoutError
@@ -271,7 +253,6 @@ class Retrieval:
         except Exception:
             status = "source_failure"
         finally:
-            self._current = None
             self._busy = False
             if status != "received":
                 try:

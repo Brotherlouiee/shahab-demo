@@ -1,16 +1,13 @@
 import asyncio
-import json
-import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from hashlib import sha256
-from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 from backend.app.accounts.access import AccountAccess, MockOtpProvider
 from backend.app.accounts.public_read import Denied, ReadPolicyV1, ReadScope, Route
-from backend.app.application.source_access import HostBinding, Retrieval
+from backend.app.application.source_access import Availability, Retrieval
 
 
 class PublicRead(unittest.IsolatedAsyncioTestCase):
@@ -377,60 +374,49 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
         self.assertTrue(self.scope.closed)
 
-    async def test_host_veto(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            folder = root / "c02-test"
-            folder.mkdir()
-            check = folder / "check.json"
-            reply = folder / "continue.sig"
-            empty = sha256(b"").hexdigest()
-            binding = HostBinding(self.a, "run", "mission", "read_source", "GET", 0, empty, root, lambda _: b"s" * 64)
-            challenge = dict(
-                protocol="c02-v1",
-                run="run",
-                mission="mission",
-                bank="fixture",
-                index=1,
-                nonce="a" * 32,
-                operation="read_source",
-                method="GET",
-                size=0,
-                ceiling=3,
-                body_hash=empty,
-                destination=sha256(self.a.destination.encode()).hexdigest(),
-            )
+    async def test_bank_inventory_is_not_a_grant(self):
+        for bank in ("fixture", "another"):
+            route = replace(self.a, bank=bank)
+            self.routes = frozenset((route,))
+            self.policy = replace(self.policy, routes=self.routes, published=self.routes, live_need=self.routes)
+            calls = []
 
-            @asynccontextmanager
-            async def source(route, limit):
-                async def chunks():
-                    for delta in (
-                        dict(method="POST"),
-                        dict(run="other"),
-                        dict(ceiling=7),
-                        dict(index=2),
-                        dict(body_hash="0" * 64),
-                    ):
-                        check.write_text(json.dumps(challenge | delta))
-                        with self.assertRaises(Denied):
-                            retrieval.answer_host(binding, folder)
-                        self.assertFalse(reply.exists())
-                    check.write_text(json.dumps(challenge))
-                    retrieval.answer_host(binding, folder)
-                    self.assertEqual(reply.read_bytes(), b"s" * 64)
-                    reply.unlink()
-                    with self.assertRaises(Denied):
-                        retrieval.answer_host(binding, folder)
-                    check.write_text(json.dumps(challenge | dict(index=2, nonce="b" * 32)))
-                    self.policy = None
-                    retrieval.answer_host(binding, folder)
-                    yield b"unreachable"
-                yield chunks()
+            async def discover(name, args, bank=bank, calls=calls):
+                calls.append((name, args))
+                tools = [dict(name="index", input_schema={})]
+                rows = [dict(bank_id=b, session_id="one", tools=tools) for b in (bank, "unrelated")]
+                data = dict(active_get=None, get_sessions=rows, post_actions=[])
+                return SimpleNamespace(isError=False, structuredContent=dict(status="ok", data=data))
 
-            self.source = source
             async with self.retrieval() as retrieval:
-                with self.assertRaisesRegex(Denied, "unauthorized"):
-                    await retrieval.read(self.a)
-            self.assertFalse(reply.exists())
-            with self.assertRaisesRegex(Denied, "inactive"):
-                retrieval.answer_host(binding, folder)
+                self.assertEqual(await retrieval.inspect_launcher(route, discover), Availability(1, 0))
+                with self.assertRaises(Denied):
+                    await retrieval.read(route)
+            self.assertEqual(calls, [("list_routes", {})])
+            self.assertEqual(self.events[-1].status, "inventory_only")
+            self.assertFalse(self.calls)
+
+    async def test_exact_post_inventory_and_revocation(self):
+        route = replace(self.a, arguments=(("city", "1"),))
+        self.routes = frozenset((route,))
+        self.policy = replace(self.policy, routes=self.routes, published=self.routes, live_need=self.routes)
+        data = dict(active_get=None, get_sessions=[], post_actions=[])
+
+        async def discover(name, args):
+            return SimpleNamespace(isError=False, structuredContent=dict(status="ok", data=data))
+
+        for city in ("1", "2"):
+            data["post_actions"] = [dict(bank_id=route.bank, tool=route.tool, arguments=dict(city=city))]
+            async with self.retrieval() as retrieval:
+                result = await retrieval.inspect_launcher(route, discover)
+                self.assertEqual(result, Availability(0, int(city == "1")))
+
+        async def revoke(name, args):
+            self.policy = None
+            return await discover(name, args)
+
+        async with self.retrieval() as retrieval:
+            with self.assertRaisesRegex(Denied, "unauthorized"):
+                await retrieval.inspect_launcher(route, revoke)
+        self.assertTrue(self.scope.closed)
+        self.assertFalse(self.calls)
