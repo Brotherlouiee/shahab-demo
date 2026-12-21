@@ -49,6 +49,7 @@ class HostBinding:
     operation: str
     method: str
     size: int
+    body_hash: str
     audit_dir: Path
     sign: Callable[[bytes], bytes] = field(repr=False)
 
@@ -103,9 +104,18 @@ class Retrieval:
         ceiling = challenge["ceiling"]
         index = self._indices.get(binding.run, 0) + 1
         expected = dict(
-            protocol="c02-v1", nonce=nonce, run=binding.run, mission=binding.mission, bank=route.bank,
-            index=index, operation=binding.operation, method=binding.method, size=binding.size, ceiling=ceiling,
+            protocol="c02-v1",
+            nonce=nonce,
+            run=binding.run,
+            mission=binding.mission,
+            bank=route.bank,
+            index=index,
+            operation=binding.operation,
+            method=binding.method,
+            size=binding.size,
+            ceiling=ceiling,
             destination=sha256(route.destination.encode()).hexdigest(),
+            body_hash=binding.body_hash,
         )
         payload = json.dumps(expected, sort_keys=True, separators=(",", ":")).encode()
         if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
@@ -154,8 +164,14 @@ class Retrieval:
 
     def _record(self, status: str) -> None:
         event = Event(
-            self._id, self._scope.generation, len(self._seen), self._bytes, self._cost, status,
-            self._dispatches, self._ceilings,
+            self._id,
+            self._scope.generation,
+            len(self._seen),
+            self._bytes,
+            self._cost,
+            status,
+            self._dispatches,
+            self._ceilings,
         )
         try:
             self._audit(event)
@@ -167,6 +183,8 @@ class Retrieval:
         if not self._scope.closed:
             self._scope.close()
             self._seen.clear()
+            self._charged.clear()
+            self._indices.clear()
             self._prices.clear()
             self._accepted = frozenset()
             self._owner = None
@@ -211,18 +229,21 @@ class Retrieval:
             cancelled = False
             async with asyncio.timeout(remaining / 1_000_000_000) as timer:
                 self._current = route
-                async with self._source(route, available) as stream:
-                    try:
-                        async for chunk in stream:
-                            self._bytes += len(chunk)
-                            if self._bytes > policy.byte_limit:
-                                raise Denied("oversize")
-                            self._scope.check(route, starting=False)
-                            body.extend(chunk)
-                        complete = True
-                    except asyncio.CancelledError:
-                        cancelled = True
-                        raise
+                try:
+                    async with self._source(route, available) as stream:
+                        try:
+                            async for chunk in stream:
+                                self._bytes += len(chunk)
+                                if self._bytes > policy.byte_limit:
+                                    raise Denied("oversize")
+                                self._scope.check(route, starting=False)
+                                body.extend(chunk)
+                            complete = True
+                        except asyncio.CancelledError:
+                            cancelled = True
+                            raise
+                finally:
+                    self._current = None
             # An adapter may suppress exceptions in __aexit__. Only normal EOF is evidence.
             if timer.expired():
                 raise TimeoutError

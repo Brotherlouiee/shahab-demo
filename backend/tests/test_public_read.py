@@ -384,17 +384,33 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
             folder.mkdir()
             check = folder / "check.json"
             reply = folder / "continue.sig"
-            binding = HostBinding(self.a, "run", "mission", "read_source", "GET", 0, root, lambda _: b"s" * 64)
+            empty = sha256(b"").hexdigest()
+            binding = HostBinding(self.a, "run", "mission", "read_source", "GET", 0, empty, root, lambda _: b"s" * 64)
             challenge = dict(
-                protocol="c02-v1", run="run", mission="mission", bank="fixture", index=1, nonce="a" * 32,
-                operation="read_source", method="GET", size=0, ceiling=3,
+                protocol="c02-v1",
+                run="run",
+                mission="mission",
+                bank="fixture",
+                index=1,
+                nonce="a" * 32,
+                operation="read_source",
+                method="GET",
+                size=0,
+                ceiling=3,
+                body_hash=empty,
                 destination=sha256(self.a.destination.encode()).hexdigest(),
             )
 
             @asynccontextmanager
             async def source(route, limit):
                 async def chunks():
-                    for delta in (dict(method="POST"), dict(run="other"), dict(ceiling=7), dict(index=2)):
+                    for delta in (
+                        dict(method="POST"),
+                        dict(run="other"),
+                        dict(ceiling=7),
+                        dict(index=2),
+                        dict(body_hash="0" * 64),
+                    ):
                         check.write_text(json.dumps(challenge | delta))
                         with self.assertRaises(Denied):
                             retrieval.answer_host(binding, folder)
