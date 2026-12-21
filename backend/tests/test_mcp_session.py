@@ -36,7 +36,7 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
         self.profile = json.dumps(dict(bank_id="fixture", official_domains=["bank.example.org"], runtime={})).encode()
-        self.bank = PublishedBank(self.profile, sha256(self.profile).hexdigest(), {}, {}, 2, 6, 8, 2)
+        self.bank = PublishedBank(self.profile, sha256(self.profile).hexdigest(), {}, {}, 2, 6, 25, 2)
         self.fixture.policy = replace(self.fixture.policy, mcp_binding=self.bank.binding())
         self.session = self.new_session()
         self.args = dict(
@@ -122,10 +122,217 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(tools), ["fixture_index"])
             return "unverified"
 
-        with patch.object(self.session, "_start", start), patch.object(self.session, "remaining", return_value=2):
+        with (
+            patch.object(self.session, "_start", start),
+            patch.object(self.session, "operation_remaining", return_value=2),
+        ):
             with self.assertRaisesRegex(Denied, "incomplete"):
                 await retrieve_mcp(self.session, "natural question", decide)
         self.assertTrue(self.session.scope.closed)
+
+    async def test_expired_worker_renews_automatically_with_cumulative_budgets(self):
+        starts = []
+        limits = []
+        rpc_calls = []
+        session = self.session
+        session.runtime.SPECS = {"index": SimpleNamespace(json_schema=lambda: {})}
+        session.runtime.Draft202012Validator = lambda schema: SimpleNamespace(is_valid=lambda args: True)
+
+        async def start(folder):
+            policy, _ = session.scope.check(self.route, starting=True)
+            session.identifier = session.scope.session
+            session._generation_calls = 0
+            limits.append(session._generation_limits(policy))
+            starts.append(session.identifier)
+            session.prefix = "fixture_"
+            session.host = SimpleNamespace(
+                remaining=lambda: 10,
+                requests=0,
+                used=0,
+                failure=False,
+                active=False,
+                reserved=False,
+                flows=[],
+            )
+
+        async def settle(*, renewing=False):
+            host = session.host
+            if host is not None:
+                session._total_requests += host.requests
+                session._total_bytes += host.used
+
+        async def rpc(method, params, *, notify=False):
+            if method == "tools/call":
+                rpc_calls.append((params["name"], params["arguments"]))
+                session.host.requests += 1
+                session.host.used += 3
+                return {"isError": False, "structuredContent": {
+                    "status": "ok", "freshness": "live", "sources": [
+                        {"freshness": "live", "tls_verification": "verified", "status_code": 200}
+                    ]
+                }}
+            return {}
+
+        async def decide(question, tools, call):
+            self.assertEqual(question, "need live data")
+            self.assertEqual(set(tools), {"fixture_index"})
+            first = await call("fixture_index", {})
+            self.assertEqual(first["status"], "ok")
+            self.fixture.now = self.fixture.policy.ttl_ns
+            second = await call("fixture_index", {})
+            self.assertEqual(second["status"], "ok")
+            return "answer"
+
+        with (
+            patch.object(session, "_start", start),
+            patch.object(session, "_settle", settle),
+            patch.object(session, "_rpc", rpc),
+        ):
+            answer = await retrieve_mcp(session, "need live data", decide)
+
+        self.assertEqual(answer, "answer")
+        self.assertEqual(len(starts), 2)
+        self.assertNotEqual(starts[0], starts[1])
+        self.assertEqual(limits, [(2, 6), (1, 3)])
+        self.assertEqual(rpc_calls, [("fixture_index", {}), ("fixture_index", {})])
+        self.assertEqual(session.calls, 2)
+        self.assertEqual(session._total_requests, 2)
+        self.assertEqual(session._total_bytes, 6)
+
+    async def test_renewal_limit_denies_before_another_tool_dispatch(self):
+        starts = []
+        rpc_calls = []
+        session = self.session
+        session.bank = replace(session.bank, calls=3)
+        self.fixture.policy = replace(self.fixture.policy, mcp_binding=session.bank.binding())
+        session.runtime.SPECS = {"index": SimpleNamespace(json_schema=lambda: {})}
+        session.runtime.Draft202012Validator = lambda schema: SimpleNamespace(is_valid=lambda args: True)
+
+        async def start(folder):
+            session.scope.check(self.route, starting=True)
+            starts.append(session.scope.generation)
+            session.identifier = session.scope.session
+            session.prefix = "fixture_"
+            session.host = SimpleNamespace(
+                remaining=lambda: 10,
+                requests=0,
+                used=0,
+                failure=False,
+                active=False,
+                reserved=False,
+                flows=[],
+            )
+
+        async def settle(*, renewing=False):
+            pass
+
+        async def rpc(method, params, *, notify=False):
+            if method == "tools/call":
+                rpc_calls.append(method)
+                session.host.requests += 1
+            return {"isError": False, "structuredContent": {
+                "status": "ok", "freshness": "live", "sources": [
+                    {"freshness": "live", "tls_verification": "verified", "status_code": 200}
+                ]
+            }}
+
+        with (
+            patch.object(session, "_start", start),
+            patch.object(session, "_settle", settle),
+            patch.object(session, "_rpc", rpc),
+        ):
+            with self.assertRaisesRegex(Denied, "incomplete"):
+                async with session:
+                    await session.call("fixture_index", {})
+                    self.fixture.now = self.fixture.policy.ttl_ns
+                    await session.call("fixture_index", {})
+                    self.fixture.now = self.fixture.policy.ttl_ns * 2
+                    with self.assertRaisesRegex(Denied, "session_expired"):
+                        await session.call("fixture_index", {})
+
+        self.assertEqual(starts, [1, 2])
+        self.assertEqual(len(rpc_calls), 2)
+
+    async def test_expiry_during_dispatch_is_not_replayed_or_renewed(self):
+        starts = []
+        rpc_calls = []
+        session = self.session
+        session.runtime.SPECS = {"index": SimpleNamespace(json_schema=lambda: {})}
+        session.runtime.Draft202012Validator = lambda schema: SimpleNamespace(is_valid=lambda args: True)
+
+        async def start(folder):
+            session.scope.check(self.route, starting=True)
+            starts.append(session.scope.generation)
+            session.identifier = session.scope.session
+            session.prefix = "fixture_"
+            session.host = SimpleNamespace(
+                remaining=lambda: 10,
+                requests=0,
+                used=0,
+                failure=False,
+                active=False,
+                reserved=False,
+                flows=[],
+            )
+
+        async def settle(*, renewing=False):
+            pass
+
+        async def rpc(method, params, *, notify=False):
+            if method == "tools/call":
+                rpc_calls.append(method)
+                session.host.requests += 1
+                self.fixture.now = self.fixture.policy.ttl_ns
+            return {"isError": False, "structuredContent": {
+                "status": "ok", "freshness": "live", "sources": [
+                    {"freshness": "live", "tls_verification": "verified", "status_code": 200}
+                ]
+            }}
+
+        with (
+            patch.object(session, "_start", start),
+            patch.object(session, "_settle", settle),
+            patch.object(session, "_rpc", rpc),
+        ):
+            with self.assertRaisesRegex(Denied, "incomplete"):
+                async with session:
+                    with self.assertRaisesRegex(Denied, "session_expired"):
+                        await session.call("fixture_index", {})
+
+        self.assertEqual(starts, [1])
+        self.assertEqual(rpc_calls, ["tools/call"])
+
+    async def test_policy_revocation_at_expiry_does_not_start_new_generation(self):
+        starts = []
+        session = self.session
+
+        async def start(folder):
+            session.scope.check(self.route, starting=True)
+            starts.append(session.scope.generation)
+            session.identifier = session.scope.session
+            session.prefix = "fixture_"
+            session.host = SimpleNamespace(
+                remaining=lambda: 10,
+                requests=0,
+                used=0,
+                failure=False,
+                active=False,
+                reserved=False,
+                flows=[],
+            )
+
+        async def settle(*, renewing=False):
+            pass
+
+        with patch.object(session, "_start", start), patch.object(session, "_settle", settle):
+            with self.assertRaisesRegex(Denied, "incomplete"):
+                async with session:
+                    self.fixture.now = self.fixture.policy.ttl_ns
+                    self.fixture.policy = None
+                    with self.assertRaisesRegex(Denied, "unauthorized"):
+                        await session.call("fixture_index", {})
+
+        self.assertEqual(starts, [1])
 
     async def test_final_revoke_prevents_answer_and_clears_state(self):
         self.bind()
@@ -162,7 +369,10 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         async def decide(question, tools, call):
             await asyncio.Event().wait()
 
-        with patch.object(self.session, "_start", start), patch.object(self.session, "remaining", return_value=0):
+        with (
+            patch.object(self.session, "_start", start),
+            patch.object(self.session, "operation_remaining", return_value=0),
+        ):
             with self.assertRaises(TimeoutError):
                 await retrieve_mcp(self.session, "question", decide)
         self.assertTrue(self.session.scope.closed)

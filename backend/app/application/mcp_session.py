@@ -106,6 +106,9 @@ class SessionV2:
         self.identifier = uuid4()
         self.cancelled = threading.Event()
         self.calls = self.cost = self.sequence = 0
+        self._generation_calls = 0
+        self._total_requests = self._total_bytes = 0
+        self._started_ns: int | None = None
         self.started = self.closed = False
         self.failed = False
         self._wire_limit = 0
@@ -216,10 +219,12 @@ class SessionV2:
             require(type(limit) is int and limit > 0)
         require(bank.calls <= get.MAX_CALLS and bank.requests <= get.MAX_REQUESTS)
         require(bank.decoded_bytes <= get.MAX_BYTES and bank.seconds <= get.MAX_SECONDS)
-        seconds = min(bank.seconds, remaining // 1_000_000_000)
-        requests = min(bank.requests, policy.requests)
-        ceiling = min(bank.decoded_bytes, policy.byte_limit)
+        seconds = min(bank.seconds, remaining // 1_000_000_000, int(self._bank_remaining()))
+        requests, ceiling = self._generation_limits(policy)
         require(min(seconds, requests, ceiling) > 0)
+        require(self.scope.session is not None)
+        self.identifier = self.scope.session
+        self._generation_calls = 0
         self._wire_limit = max(65536, ceiling)
         expires = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
         cfg = profile["runtime"]
@@ -415,6 +420,49 @@ class SessionV2:
         ttl = min(self._check(route) for route in self.prices) / 1e9
         return min(ttl, float(self.host.remaining()))
 
+    def _generation_limits(self, policy: Any) -> tuple[int, int]:
+        """Keep policy and published bank budgets cumulative across worker generations."""
+        return (
+            min(self.bank.requests - self._total_requests, policy.requests - self._total_requests),
+            min(self.bank.decoded_bytes - self._total_bytes, policy.byte_limit - self._total_bytes),
+        )
+
+    def _bank_remaining(self) -> float:
+        if self._started_ns is None:
+            return float(self.bank.seconds)
+        until = self._started_ns + self.bank.seconds * 1_000_000_000
+        return max(0.0, (until - self.scope.clock()) / 1_000_000_000)
+
+    def operation_remaining(self) -> float:
+        """Bound the complete agent decision across policy-permitted generations."""
+        policy, remaining = self.scope.check(next(iter(self.prices)), starting=False)
+        hard_end = min(policy.consent_until, policy.authority_until)
+        hard_remaining = (hard_end - self.scope.clock()) / 1_000_000_000
+        current = min(remaining / 1_000_000_000, float(self.host.remaining()))
+        additional = max(0, policy.renewals - max(0, self.scope.generation - 1))
+        generation_window = min(self.bank.seconds, policy.ttl_ns / 1_000_000_000)
+        return min(hard_remaining, self._bank_remaining(), current + additional * generation_window)
+
+    async def _renew(self, route: Route) -> None:
+        """Rotate an expired technical worker before dispatching the next chosen call."""
+        require(self.current is None and not self.cancelled.is_set() and not self.failed and not self.closed)
+        await self._settle(renewing=True)
+        if self._temp is not None:
+            self._temp.cleanup()
+        self.child = self.host = self.job = None
+        self.folder = None
+        self._temp = tempfile.TemporaryDirectory(dir=self.private, prefix="r02-")
+        self.folder = Path(self._temp.name)
+        try:
+            bank_remaining = self._bank_remaining()
+            require(bank_remaining > 0)
+            async with asyncio.timeout(bank_remaining):
+                await self._start(self.folder)
+            self._check(route)
+        except BaseException:
+            self.failed = True
+            raise
+
     async def __aenter__(self) -> "SessionV2":
         require(not self.started and not self.closed and not self.cancelled.is_set())
         self.scope.claim()
@@ -422,6 +470,7 @@ class SessionV2:
         self.owner = asyncio.current_task()
         try:
             require(self.private.is_absolute() and self.private.resolve(strict=True) == self.private)
+            self._started_ns = self.scope.clock()
             self._temp = tempfile.TemporaryDirectory(dir=self.private, prefix="r02-")
             self.folder = Path(self._temp.name)
             async with asyncio.timeout(self.bank.seconds):
@@ -442,11 +491,18 @@ class SessionV2:
             require(len({(r.service, r.capability, r.domain, self.prices[r]) for r in choices}) == 1)
             route = choices[0]
             args = dict(route.arguments)
-            policy, remaining = self.scope.check(route, starting=False)
+            try:
+                policy, remaining = self.scope.check(route, starting=False)
+            except Denied as error:
+                if str(error) != "session_expired":
+                    raise
+                await self._renew(route)
+                policy, remaining = self.scope.check(route, starting=False)
             require(self.cost + self.prices[route] <= policy.cost_limit)
             spec = self.runtime.SPECS[route.tool]
             require(self.runtime.Draft202012Validator(spec.json_schema()).is_valid(args))
             self.calls += 1
+            self._generation_calls += 1
             self.cost += self.prices[route]
             self.current = route
             self._check(route)
@@ -488,7 +544,7 @@ class SessionV2:
             if self._temp is not None:
                 self._temp.cleanup()
 
-    async def _settle(self) -> None:
+    async def _settle(self, *, renewing: bool = False) -> None:
         child, host = self.child, self.host
         try:
             if child is not None:
@@ -508,6 +564,8 @@ class SessionV2:
                 if host is not None:
                     await asyncio.to_thread(host.close)
                     settled = not (host.failure or host.active or host.reserved or host.flows)
+                    self._total_requests += host.requests
+                    self._total_bytes += host.used
                     completed = bool(
                         settled
                         and not self.failed
@@ -522,7 +580,7 @@ class SessionV2:
                             self.identifier,
                             host.p["bank_id"],
                             self.bank.profile_digest,
-                            self.calls,
+                            self._generation_calls,
                             host.requests,
                             host.used,
                             self.runtime.get.authority.digest(host.audit),
@@ -530,7 +588,9 @@ class SessionV2:
                             completed,
                         )
                     )
-                    self.failed |= not completed
+                    if not (renewing and settled and not host.requests and not self.failed):
+                        self.failed |= not completed
+                    self.child = self.host = self.job = None
 
     async def _finish(self) -> None:
         cleanup = asyncio.create_task(self._close())
