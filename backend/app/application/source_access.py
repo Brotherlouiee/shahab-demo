@@ -159,26 +159,37 @@ class Retrieval:
             if type(proposal) is not Route or proposal not in self._accepted or proposal not in self._prices:
                 raise Denied("not_accepted")
             _, remaining = self._scope.check(proposal, starting=True)
+            if owner.cancelling():
+                raise asyncio.CancelledError
             async with asyncio.timeout(remaining / 1_000_000_000) as timer:
-                reply = await call_tool("list_routes", {})
+                try:
+                    reply = await call_tool("list_routes", {})
+                except Exception:
+                    raise Denied("discovery_failed") from None
             if owner.cancelling():
                 raise asyncio.CancelledError
             if timer.expired():
                 raise Denied("timeout")
             evidence = _availability(reply, proposal)
             self._scope.check(proposal, starting=False)
-            status = "inventory_only"
+            self._record("inventory_only")
+            self._scope.check(proposal, starting=False)
+            if owner.cancelling():
+                raise asyncio.CancelledError
+            status = "done"
             return evidence
         except asyncio.CancelledError:
             status = "cancelled"
             raise
-        except Denied:
+        except Denied as error:
+            status = str(error) if str(error) in REASONS else "discovery_failed"
             raise
         except Exception:
             raise Denied("discovery_failed") from None
         finally:
             try:
-                self._record(status)
+                if status not in ("done", "audit"):
+                    self._record(status)
             finally:
                 self._stop()
                 self._busy = False

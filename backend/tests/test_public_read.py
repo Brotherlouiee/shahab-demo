@@ -420,3 +420,47 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
                 await retrieval.inspect_launcher(route, revoke)
         self.assertTrue(self.scope.closed)
         self.assertFalse(self.calls)
+
+    async def test_inventory_revoke_at_audit(self):
+        def revoke(event):
+            self.events.append(event)
+            if event.status == "inventory_only":
+                self.policy = None
+
+        async def discover(name, args):
+            data = dict(active_get=None, get_sessions=[], post_actions=[])
+            return SimpleNamespace(isError=False, structuredContent=dict(status="ok", data=data))
+
+        self.retrieval()
+        async with Retrieval(self.scope, self.routes, {self.a: 1}, self.source, revoke) as read:
+            with self.assertRaisesRegex(Denied, "unauthorized"):
+                await read.inspect_launcher(self.a, discover)
+        self.assertTrue(self.scope.closed)
+        self.assertEqual(self.events[-1].status, "unauthorized")
+
+    async def test_inventory_failure_and_cancellation(self):
+        async def failure(name, args):
+            raise Denied("private")
+
+        async with self.retrieval() as read:
+            with self.assertRaisesRegex(Denied, "^discovery_failed$"):
+                await read.inspect_launcher(self.a, failure)
+        self.assertTrue(self.scope.closed)
+        entered = asyncio.Event()
+
+        async def waiting(name, args):
+            entered.set()
+            await asyncio.Event().wait()
+
+        async def run():
+            async with self.retrieval() as read:
+                await read.inspect_launcher(self.a, waiting)
+
+        task = asyncio.create_task(run())
+        await entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(self.scope.closed)
+        self.assertEqual(self.events[-1].status, "cancelled")
+        self.assertFalse(self.calls)
