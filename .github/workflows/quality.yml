@@ -45,12 +45,13 @@ jobs:
           cache: pip
       - run: python -m pip install -e ".[test,quality]"
       - run: python -m unittest discover -s tests/ci -p test_adviser_scope.py
-      - run: python -m unittest -v backend.tests.test_public_read
+      - run: python -m unittest -v backend.tests.test_public_read backend.tests.test_mcp_session
       - run: python -m scripts.export_api_docs --check
       - run: python scripts/validate_import_boundaries.py
       - name: Check changed Python modules
         run: |
           files=(scripts/ci/classify_changes.py tests/ci/test_adviser_scope.py
+                 backend/app/application/mcp_session.py backend/tests/test_mcp_session.py
                  backend/app/accounts/public_read.py backend/app/application/source_access.py
                  backend/tests/test_public_read.py backend/tests/test_account_access_postgresql.py)
           python -m ruff format --check "${files[@]}"

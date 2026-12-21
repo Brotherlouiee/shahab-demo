@@ -52,6 +52,7 @@ class ReadPolicyV1:
     live_need: frozenset[Route]
     plan_entitled: bool
     source_permitted: bool
+    mcp_binding: str | None = None
 
 
 PolicyReader = Callable[[UUID], ReadPolicyV1 | None]

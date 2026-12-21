@@ -55,6 +55,8 @@ def is_frontend(path: str) -> bool:
 # Only these backend modules and their checks are isolated from the phase-one
 # frontend and shipping images. A mixed or unrecognized change runs both suites.
 ADVISER_FILES = {
+    "backend/app/application/mcp_session.py",
+    "backend/tests/test_mcp_session.py",
     "backend/app/accounts/public_read.py",
     "backend/app/application/source_access.py",
     "backend/tests/test_public_read.py",

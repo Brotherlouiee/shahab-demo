@@ -10,6 +10,7 @@ from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccessFailure
 from backend.app.accounts.public_read import Denied, ReadScope, Route
+from backend.app.application.mcp_session import SessionV2
 
 
 @dataclass(frozen=True)
@@ -278,3 +279,26 @@ REASONS = frozenset(
     "unauthorized policy_changed scope expired session_expired context invalid_limits "
     "not_accepted duplicate budget cost oversize closed incomplete audit unpublished no_live_need".split()
 )
+
+
+async def retrieve_mcp(
+    session: SessionV2,
+    question: str,
+    decide: Callable[
+        [str, dict[str, object], Callable[[str, dict[str, str]], Awaitable[dict[str, object]]]],
+        Awaitable[str],
+    ],
+) -> str:
+    """R01 supplies the need and the agent. R02 exposes no host controls to it."""
+    if not isinstance(question, str) or not question.strip():
+        raise Denied("invalid_need")
+    async with session:
+        tools = {
+            session.prefix + route.tool: session.runtime.SPECS[route.tool].json_schema() for route in session.prices
+        }
+        answer = await decide(question, tools, session.call)
+        if not session.calls or not isinstance(answer, str) or not answer.strip():
+            raise Denied("incomplete")
+        for route in session.prices:
+            session._check(route)
+    return answer
