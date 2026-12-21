@@ -1,12 +1,16 @@
 import asyncio
+import json
+import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
 from uuid import uuid4
 
 from backend.app.accounts.access import AccountAccess, MockOtpProvider
 from backend.app.accounts.public_read import Denied, ReadPolicyV1, ReadScope, Route
-from backend.app.application.source_access import Retrieval
+from backend.app.application.source_access import HostBinding, Retrieval
 
 
 class PublicRead(unittest.IsolatedAsyncioTestCase):
@@ -372,3 +376,45 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
             await asyncio.create_task(worker())
         self.assertFalse(self.calls)
         self.assertTrue(self.scope.closed)
+
+    async def test_host_veto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "c02-test"
+            folder.mkdir()
+            check = folder / "check.json"
+            reply = folder / "continue.sig"
+            binding = HostBinding(self.a, "run", "mission", "read_source", "GET", 0, root, lambda _: b"s" * 64)
+            challenge = dict(
+                protocol="c02-v1", run="run", mission="mission", bank="fixture", index=1, nonce="a" * 32,
+                operation="read_source", method="GET", size=0, ceiling=3,
+                destination=sha256(self.a.destination.encode()).hexdigest(),
+            )
+
+            @asynccontextmanager
+            async def source(route, limit):
+                async def chunks():
+                    for delta in (dict(method="POST"), dict(run="other"), dict(ceiling=7), dict(index=2)):
+                        check.write_text(json.dumps(challenge | delta))
+                        with self.assertRaises(Denied):
+                            retrieval.answer_host(binding, folder)
+                        self.assertFalse(reply.exists())
+                    check.write_text(json.dumps(challenge))
+                    retrieval.answer_host(binding, folder)
+                    self.assertEqual(reply.read_bytes(), b"s" * 64)
+                    reply.unlink()
+                    with self.assertRaises(Denied):
+                        retrieval.answer_host(binding, folder)
+                    check.write_text(json.dumps(challenge | dict(index=2, nonce="b" * 32)))
+                    self.policy = None
+                    retrieval.answer_host(binding, folder)
+                    yield b"unreachable"
+                yield chunks()
+
+            self.source = source
+            async with self.retrieval() as retrieval:
+                with self.assertRaisesRegex(Denied, "unauthorized"):
+                    await retrieval.read(self.a)
+            self.assertFalse(reply.exists())
+            with self.assertRaisesRegex(Denied, "inactive"):
+                retrieval.answer_host(binding, folder)
