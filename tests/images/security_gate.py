@@ -51,6 +51,8 @@ def assess_runtime_inventory(report, name):
     expected = {"zlib": "1.4-r0", "musl": "1.2.6-r3", "musl-utils": "1.2.6-r3"}
     if name == "api":
         expected["krb5-libs"] = "1.22.5-r0"
+        expected["busybox"] = "1.37.0-r35"
+        expected["sqlite-libs"] = "3.54.1-r1"
         if any(package.get("Name") == "pip" for package in packages):
             raise ValueError("Runtime API image contains the removed installer")
     elif name == "web":
@@ -59,6 +61,9 @@ def assess_runtime_inventory(report, name):
         expected["libxslt"] = "1.1.43-r4"
         expected["libxml2"] = "2.13.9-r5"
         expected["nginx"] = "1.30.7-r1"
+        expected["busybox"] = "1.37.0-r35"
+        expected["libcrypto3"] = "3.5.10-r0"
+        expected["libssl3"] = "3.5.10-r0"
     else:
         raise ValueError("Unknown runtime image")
     os_packages = [

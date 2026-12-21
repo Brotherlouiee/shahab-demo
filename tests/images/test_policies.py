@@ -139,6 +139,10 @@ class ScanPolicyTests(unittest.TestCase):
             {"Name": "libxml2", "Version": "2.13.9-r5"},
             {"Name": "nginx", "Version": "1.30.7-r1"},
             {"Name": "krb5-libs", "Version": "1.22.5-r0"},
+            {"Name": "busybox", "Version": "1.37.0-r35"},
+            {"Name": "sqlite-libs", "Version": "3.54.1-r1"},
+            {"Name": "libcrypto3", "Version": "3.5.10-r0"},
+            {"Name": "libssl3", "Version": "3.5.10-r0"},
             {"Name": "musl", "Version": "1.2.6-r3"},
             {"Name": "musl-utils", "Version": "1.2.6-r3"},
         ]
@@ -150,10 +154,13 @@ class ScanPolicyTests(unittest.TestCase):
             ("api", "missing"),
             ("api", "old-zlib"),
             ("api", "old-krb5"),
+            ("api", "old-busybox"),
+            ("api", "old-sqlite"),
             ("web", "old-xpm"),
             ("web", "old-libxslt"),
             ("web", "old-libxml2"),
             ("web", "old-nginx"),
+            ("web", "old-openssl"),
         ]:
             bad = copy.deepcopy(report)
             if mutate == "installer":
@@ -164,6 +171,9 @@ class ScanPolicyTests(unittest.TestCase):
                 package_name = {
                     "old-zlib": "zlib",
                     "old-krb5": "krb5-libs",
+                    "old-busybox": "busybox",
+                    "old-sqlite": "sqlite-libs",
+                    "old-openssl": "libcrypto3",
                     "old-xpm": "libxpm",
                     "old-libxslt": "libxslt",
                     "old-libxml2": "libxml2",
@@ -189,6 +199,10 @@ class ScanPolicyTests(unittest.TestCase):
                             ("libxml2", "2.13.9-r5"),
                             ("nginx", "1.30.7-r1"),
                             ("krb5-libs", "1.22.5-r0"),
+                            ("busybox", "1.37.0-r35"),
+                            ("sqlite-libs", "3.54.1-r1"),
+                            ("libcrypto3", "3.5.10-r0"),
+                            ("libssl3", "3.5.10-r0"),
                             ("musl", "1.2.6-r3"),
                             ("musl-utils", "1.2.6-r3"),
                         )
@@ -213,6 +227,10 @@ class ScanPolicyTests(unittest.TestCase):
                     ("libxml2", "2.13.9-r5"),
                     ("nginx", "1.30.7-r1"),
                     ("krb5-libs", "1.22.5-r0"),
+                    ("busybox", "1.37.0-r35"),
+                    ("sqlite-libs", "3.54.1-r1"),
+                    ("libcrypto3", "3.5.10-r0"),
+                    ("libssl3", "3.5.10-r0"),
                     ("musl", "1.2.6-r3"),
                     ("musl-utils", "1.2.6-r3"),
                 )
