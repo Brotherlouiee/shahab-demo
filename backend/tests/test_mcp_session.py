@@ -166,11 +166,14 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
                 rpc_calls.append((params["name"], params["arguments"]))
                 session.host.requests += 1
                 session.host.used += 3
-                return {"isError": False, "structuredContent": {
-                    "status": "ok", "freshness": "live", "sources": [
-                        {"freshness": "live", "tls_verification": "verified", "status_code": 200}
-                    ]
-                }}
+                return {
+                    "isError": False,
+                    "structuredContent": {
+                        "status": "ok",
+                        "freshness": "live",
+                        "sources": [{"freshness": "live", "tls_verification": "verified", "status_code": 200}],
+                    },
+                }
             return {}
 
         async def decide(question, tools, call):
@@ -230,11 +233,14 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
             if method == "tools/call":
                 rpc_calls.append(method)
                 session.host.requests += 1
-            return {"isError": False, "structuredContent": {
-                "status": "ok", "freshness": "live", "sources": [
-                    {"freshness": "live", "tls_verification": "verified", "status_code": 200}
-                ]
-            }}
+            return {
+                "isError": False,
+                "structuredContent": {
+                    "status": "ok",
+                    "freshness": "live",
+                    "sources": [{"freshness": "live", "tls_verification": "verified", "status_code": 200}],
+                },
+            }
 
         with (
             patch.object(session, "_start", start),
@@ -283,11 +289,14 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
                 rpc_calls.append(method)
                 session.host.requests += 1
                 self.fixture.now = self.fixture.policy.ttl_ns
-            return {"isError": False, "structuredContent": {
-                "status": "ok", "freshness": "live", "sources": [
-                    {"freshness": "live", "tls_verification": "verified", "status_code": 200}
-                ]
-            }}
+            return {
+                "isError": False,
+                "structuredContent": {
+                    "status": "ok",
+                    "freshness": "live",
+                    "sources": [{"freshness": "live", "tls_verification": "verified", "status_code": 200}],
+                },
+            }
 
         with (
             patch.object(session, "_start", start),

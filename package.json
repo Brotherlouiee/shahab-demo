@@ -43,7 +43,7 @@
     "@vitejs/plugin-react": "latest",
     "react": "latest",
     "react-dom": "latest",
-    "vite": "8.3.3"
+    "vite": "8.4.5"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0"

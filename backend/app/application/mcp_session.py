@@ -222,8 +222,10 @@ class SessionV2:
         seconds = min(bank.seconds, remaining // 1_000_000_000, int(self._bank_remaining()))
         requests, ceiling = self._generation_limits(policy)
         require(min(seconds, requests, ceiling) > 0)
-        require(self.scope.session is not None)
-        self.identifier = self.scope.session
+        session_id = self.scope.session
+        if session_id is None:
+            raise Denied("session_expired")
+        self.identifier = session_id
         self._generation_calls = 0
         self._wire_limit = max(65536, ceiling)
         expires = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
