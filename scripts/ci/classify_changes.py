@@ -39,10 +39,7 @@ def validate_classifier_rules() -> None:
     for path, expected in cases.items():
         actual = (is_document(path), is_docs_only_scope(path))
         if actual != expected:
-            raise RuntimeError(
-                f"CI classifier policy regression for {path}: "
-                f"expected {expected}, received {actual}"
-            )
+            raise RuntimeError(f"CI classifier policy regression for {path}: expected {expected}, received {actual}")
 
 
 def is_frontend(path: str) -> bool:
