@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from backend.app.accounts.public_read import Denied, ReadScope, Route
+from backend.app.accounts.access import AccountAccess
+from backend.app.accounts.public_read import Denied, PolicyReader, ReadScope, Route
 
 
 @dataclass(frozen=True)
@@ -101,12 +102,29 @@ class SessionV2:
         self.host: Any = None
         self.job: Any = None
         self.folder: Path | None = None
+        self._temp: tempfile.TemporaryDirectory[str] | None = None
         self.identifier = uuid4()
         self.cancelled = threading.Event()
         self.calls = self.cost = self.sequence = 0
         self.started = self.closed = False
         self.failed = False
         self._wire_limit = 0
+
+    @classmethod
+    def from_backend(
+        cls,
+        access: AccountAccess,
+        token: str,
+        current: PolicyReader,
+        accepted: Mapping[Route, int],
+        bank: PublishedBank,
+        runtime: Any,
+        private: Path,
+        audit: Callable[[ReceiptV2], None],
+    ) -> "SessionV2":
+        """Construct only from the authenticated backend request and published R01 inputs."""
+        scope = ReadScope(access, token, current)
+        return cls(scope, accepted, bank, runtime, private, audit)
 
     def cancel(self) -> None:
         """Fence new calls and reserves. Keep accounting alive for in-flight traffic."""
@@ -184,7 +202,7 @@ class SessionV2:
         requests = min(bank.requests, policy.requests)
         ceiling = min(bank.decoded_bytes, policy.byte_limit)
         require(min(seconds, requests, ceiling) > 0)
-        self._wire_limit = ceiling
+        self._wire_limit = max(65536, ceiling)
         expires = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
         cfg = profile["runtime"]
         cfg.update(cache_ttl_seconds=0, max_redirects=0, state_dir="state", evidence_dir="evidence")
@@ -203,7 +221,9 @@ class SessionV2:
             require(len(routes) == 1 and bank.calls == 1 and rule["operation"] == first.tool == "branches")
             require(rule["effect"] == "public_read_only" and rule["evidence"] != "synthetic-search-reviewed")
             require(get.runner.selection(rule) == dict(first.arguments))
-            require(not parents and bank.seed and not rule.get("paging") and rule["pages"] == 1)
+            if not bank.seed:
+                raise Denied("missing_seed")
+            require(not parents and not rule.get("paging") and rule["pages"] == 1)
             seeds = [bank.seed]
             steps = rule["steps"]
             require(steps[-1]["url"] == first.destination and steps[-1]["method"] == "POST")
@@ -372,6 +392,10 @@ class SessionV2:
         require(len(names) == len(set(names)) and set(names) == {self.prefix + n for n in self.runtime.SPECS})
         require(not self.host.requests and not self.host.failure)
 
+    def remaining(self) -> float:
+        ttl = min(self._check(route) for route in self.prices) / 1e9
+        return min(ttl, float(self.host.remaining()))
+
     async def __aenter__(self) -> "SessionV2":
         require(not self.started and not self.closed and not self.cancelled.is_set())
         self.scope.claim()
@@ -379,14 +403,15 @@ class SessionV2:
         self.owner = asyncio.current_task()
         try:
             require(self.private.is_absolute() and self.private.resolve(strict=True) == self.private)
-            self.folder = Path(tempfile.mkdtemp(dir=self.private, prefix="r02-"))
+            self._temp = tempfile.TemporaryDirectory(dir=self.private, prefix="r02-")
+            self.folder = Path(self._temp.name)
             async with asyncio.timeout(self.bank.seconds):
                 await self._start(self.folder)
             self._check(next(iter(self.prices)))
             return self
         except BaseException:
             self.failed = True
-            await self._close()
+            await self._finish()
             raise
 
     async def call(self, tool: str, arguments: dict[str, str]) -> dict[str, Any]:
@@ -410,8 +435,14 @@ class SessionV2:
             self._check(route)
             require(not self.host.failure and not self.host.active and not self.host.reserved)
             require(result.get("isError", False) is False)
-            content = result["structuredContent"]
-            require(isinstance(content, dict) and content.get("status") in ("ok", "partial", "not_found"))
+            content = result.get("structuredContent")
+            if not isinstance(content, dict):
+                raise Denied("invalid_response")
+            require(content.get("status") in ("ok", "partial", "not_found"))
+            require(content.get("freshness") == "live" and content.get("sources"))
+            for source in content["sources"]:
+                require(source["freshness"] == "live" and source["tls_verification"] == "verified")
+                require(200 <= source["status_code"] < 300)
             return dict(content)
         except BaseException:
             self.failed = True
@@ -424,7 +455,20 @@ class SessionV2:
         if self.closed:
             return
         self.closed = True
-        self.scope.close()
+        try:
+            await self._settle()
+            if not self.failed:
+                for route in self.prices:
+                    self.scope.check(route, starting=False)
+                require(not self.cancelled.is_set() and self.owner is not None and not self.owner.cancelling())
+        finally:
+            self.scope.close()
+            self.prices.clear()
+            self.owner = None
+            if self._temp is not None:
+                self._temp.cleanup()
+
+    async def _settle(self) -> None:
         child, host = self.child, self.host
         try:
             if child is not None:
@@ -467,17 +511,25 @@ class SessionV2:
                         )
                     )
                     self.failed |= not completed
-                self.prices.clear()
-                self.owner = None
 
-    async def __aexit__(self, *exc: object) -> None:
-        self.failed |= exc[0] is not None
+    async def _finish(self) -> None:
         cleanup = asyncio.create_task(self._close())
         try:
             await asyncio.shield(cleanup)
         except asyncio.CancelledError:
             self.cancel()
-            await cleanup
+            try:
+                await cleanup
+            except Exception:
+                self.failed = True
             raise
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.failed |= exc[0] is not None
+        try:
+            await self._finish()
+        except Exception:
+            if exc[0] is not asyncio.CancelledError:
+                raise
         if exc[0] is None and self.failed:
             raise Denied("incomplete")

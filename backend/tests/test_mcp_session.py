@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from backend.app.accounts.access import AccessFailure
 from backend.app.accounts.public_read import Denied, ReadScope
 from backend.app.application.mcp_session import PublishedBank, SessionV2
 from backend.app.application.source_access import retrieve_mcp
@@ -121,7 +122,65 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(list(tools), ["fixture_index"])
             return "unverified"
 
-        with patch.object(self.session, "_start", start):
+        with patch.object(self.session, "_start", start), patch.object(self.session, "remaining", return_value=2):
             with self.assertRaisesRegex(Denied, "incomplete"):
                 await retrieve_mcp(self.session, "natural question", decide)
         self.assertTrue(self.session.scope.closed)
+
+    async def test_final_revoke_prevents_answer_and_clears_state(self):
+        self.bind()
+        self.session.current = None
+
+        async def revoke():
+            self.fixture.policy = None
+
+        with patch.object(self.session, "_settle", revoke):
+            with self.assertRaisesRegex(Denied, "unauthorized"):
+                await self.session.__aexit__(None, None, None)
+        self.assertTrue(self.session.scope.closed)
+        self.assertFalse(self.session.prices)
+        self.assertIsNone(self.session.owner)
+
+    async def test_audit_failure_cleans_private_directory(self):
+        async def start(folder):
+            self.session.scope.check(self.route, starting=True)
+            (folder / "test").write_text("private")
+
+        with patch.object(self.session, "_start", start), patch.object(self.session, "_settle", side_effect=OSError):
+            with self.assertRaises(OSError):
+                async with self.session:
+                    self.assertTrue(self.session.folder.exists())
+        self.assertFalse(self.session.folder.exists())
+        self.assertTrue(self.session.scope.closed)
+
+    async def test_stalled_decision_is_cancelled(self):
+        async def start(folder):
+            self.session.scope.check(self.route, starting=True)
+            self.session.prefix = "fixture_"
+            self.session.runtime.SPECS = {"index": SimpleNamespace(json_schema=lambda: {})}
+
+        async def decide(question, tools, call):
+            await asyncio.Event().wait()
+
+        with patch.object(self.session, "_start", start), patch.object(self.session, "remaining", return_value=0):
+            with self.assertRaises(TimeoutError):
+                await retrieve_mcp(self.session, "question", decide)
+        self.assertTrue(self.session.scope.closed)
+        self.assertFalse(self.session.folder.exists())
+
+    async def test_identity_required_without_manual_session(self):
+        session = SessionV2.from_backend(
+            self.fixture.access,
+            "unknown",
+            lambda actor: self.fixture.policy,
+            {self.route: 1},
+            self.bank,
+            self.session.runtime,
+            self.root,
+            Mock(),
+        )
+        self.assertIsNone(session.scope.session)
+        session.scope.claim()
+        with self.assertRaises(AccessFailure):
+            session.scope.check(self.route, starting=True)
+        self.assertIsNone(session.scope.session)

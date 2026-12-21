@@ -296,7 +296,10 @@ async def retrieve_mcp(
         tools = {
             session.prefix + route.tool: session.runtime.SPECS[route.tool].json_schema() for route in session.prices
         }
-        answer = await decide(question, tools, session.call)
+        async with asyncio.timeout(session.remaining()) as deadline:
+            answer = await decide(question, tools, session.call)
+        if deadline.expired():
+            raise Denied("timeout")
         if not session.calls or not isinstance(answer, str) or not answer.strip():
             raise Denied("incomplete")
         for route in session.prices:
