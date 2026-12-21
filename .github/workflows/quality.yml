@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       run_quality: ${{ steps.scope.outputs.run_quality }}
+      run_phase_one: ${{ steps.scope.outputs.run_phase_one }}
       run_us13: ${{ steps.scope.outputs.run_us13 }}
       has_docs: ${{ steps.scope.outputs.has_docs }}
     steps:
@@ -43,11 +44,14 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: python -m pip install -e ".[test,quality]"
+      - run: python -m unittest discover -s tests/ci -p test_adviser_scope.py
       - run: python -m unittest -v backend.tests.test_public_read
+      - run: python -m scripts.export_api_docs --check
       - run: python scripts/validate_import_boundaries.py
       - name: Check changed Python modules
         run: |
-          files=(backend/app/accounts/public_read.py backend/app/application/source_access.py
+          files=(scripts/ci/classify_changes.py tests/ci/test_adviser_scope.py
+                 backend/app/accounts/public_read.py backend/app/application/source_access.py
                  backend/tests/test_public_read.py backend/tests/test_account_access_postgresql.py)
           python -m ruff format --check "${files[@]}"
           python -m ruff check "${files[@]}"
@@ -55,7 +59,7 @@ jobs:
   quality:
     name: Quality gates
     needs: change-scope
-    if: needs.change-scope.outputs.run_quality == 'true'
+    if: needs.change-scope.outputs.run_phase_one == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -126,7 +130,7 @@ jobs:
   loan-details-e2e:
     name: Loan details browser verification
     needs: change-scope
-    if: needs.change-scope.outputs.run_quality == 'true'
+    if: needs.change-scope.outputs.run_phase_one == 'true'
     env:
       SHAHAB_BOOKMARK_BASELINE_DIR: /tmp/shahab-bookmark-baseline
       SHAHAB_BOOKMARK_BASELINE_URL: http://127.0.0.1:4175
@@ -173,7 +177,7 @@ jobs:
   profile-live-e2e:
     name: Profile OTP real API browser verification
     needs: change-scope
-    if: needs.change-scope.outputs.run_quality == 'true'
+    if: needs.change-scope.outputs.run_phase_one == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
