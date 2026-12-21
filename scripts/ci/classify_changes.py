@@ -63,6 +63,8 @@ ADVISER_FILES = {
     "backend/tests/test_account_access_postgresql.py",
 }
 ADVISER_CHECKS = {
+    "scripts/phase2_host.py",
+    "scripts/phase2_probe.py",
     "scripts/ci/classify_changes.py",
     "tests/ci/test_adviser_scope.py",
     ".github/workflows/quality.yml",

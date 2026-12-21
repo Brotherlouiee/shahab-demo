@@ -36,6 +36,14 @@ class Event:
 Source = Callable[[Route, int], AbstractAsyncContextManager[AsyncIterator[bytes]]]
 
 
+class SDKDiscoveryResult(Protocol):
+    @property
+    def is_error(self) -> bool: ...
+
+    @property
+    def structured_content(self) -> dict[str, object] | None: ...
+
+
 class DiscoveryResult(Protocol):
     @property
     def isError(self) -> bool: ...
@@ -52,14 +60,28 @@ class Availability:
     exact_posts: int
 
 
-def _availability(result: DiscoveryResult, route: Route) -> Availability:
-    reply = result.structuredContent
-    if result.isError is not False or not isinstance(reply, dict) or reply.get("status") != "ok":
+def launcher_inventory(result: DiscoveryResult | SDKDiscoveryResult) -> dict[str, object]:
+    """Decode either SDK 2.3 or wire naming. Reject mixed or missing error indicators."""
+    sdk = hasattr(result, "is_error") or hasattr(result, "structured_content")
+    wire = hasattr(result, "isError") or hasattr(result, "structuredContent")
+    if sdk == wire:
+        raise Denied("discovery_failed")
+    failed = getattr(result, "is_error" if sdk else "isError", None)
+    reply = getattr(result, "structured_content" if sdk else "structuredContent", None)
+    if failed is not False or not isinstance(reply, dict) or reply.get("status") != "ok":
         raise Denied("discovery_failed")
     data = reply.get("data")
     if not isinstance(data, dict) or data.get("active_get", False) is not None:
         raise Denied("unavailable")
     gets, posts = data.get("get_sessions"), data.get("post_actions")
+    if not isinstance(gets, list) or not isinstance(posts, list):
+        raise Denied("discovery_failed")
+    return data
+
+
+def _availability(result: DiscoveryResult | SDKDiscoveryResult, route: Route) -> Availability:
+    data = launcher_inventory(result)
+    gets, posts = data["get_sessions"], data["post_actions"]
     if not isinstance(gets, list) or not isinstance(posts, list):
         raise Denied("discovery_failed")
     if data.get("bank_dispatch_enabled") is False:
@@ -148,7 +170,7 @@ class Retrieval:
     async def inspect_launcher(
         self,
         proposal: Route,
-        call_tool: Callable[[str, dict[str, object]], Awaitable[DiscoveryResult]],
+        call_tool: Callable[[str, dict[str, object]], Awaitable[DiscoveryResult | SDKDiscoveryResult]],
     ) -> Availability:
         """Terminal preflight for one accepted need. Never fall back to another source."""
         owner = asyncio.current_task()

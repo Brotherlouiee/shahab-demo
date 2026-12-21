@@ -51,6 +51,7 @@ jobs:
       - name: Check changed Python modules
         run: |
           files=(scripts/ci/classify_changes.py tests/ci/test_adviser_scope.py
+                 scripts/phase2_host.py scripts/phase2_probe.py
                  backend/app/application/mcp_session.py backend/tests/test_mcp_session.py
                  backend/app/accounts/public_read.py backend/app/application/source_access.py
                  backend/tests/test_public_read.py backend/tests/test_account_access_postgresql.py)
@@ -128,6 +129,30 @@ jobs:
         run: python -m unittest backend.tests.test_operations_postgresql
       - name: Verify protected operations tool with least-privilege PostgreSQL
         run: python -m unittest backend.tests.test_operations_tool_postgresql
+      - name: Phase 2 locked loopback backend against disposable PostgreSQL
+        if: github.base_ref == 'phase2/integration'
+        run: |
+          set -euo pipefail
+          export SHAHAB_DATABASE_URL="$SHAHAB_TEST_DATABASE_URL"
+          python -m alembic upgrade head
+          python -m venv "$RUNNER_TEMP/phase2"
+          py="$RUNNER_TEMP/phase2/bin/python"
+          "$py" -I -m pip install --only-binary=:all: --require-hashes -r requirements/image-runtime.lock
+          "$py" -I -m pip check
+          host() { "$py" -I -B scripts/phase2_host.py "$@"; }
+          host start &
+          child=$!
+          trap 'host stop' EXIT
+          for i in {1..60}; do
+            if host health; then break; fi
+            sleep 0.5
+          done
+          host health
+          host start
+          host stop
+          wait "$child"
+          host stop
+          if host health; then exit 1; fi
   loan-details-e2e:
     name: Loan details browser verification
     needs: change-scope

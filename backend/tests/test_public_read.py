@@ -464,3 +464,23 @@ class PublicRead(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.scope.closed)
         self.assertEqual(self.events[-1].status, "cancelled")
         self.assertFalse(self.calls)
+
+    async def test_sdk_inventory_and_mixed_fields(self):
+        data = dict(active_get=None, get_sessions=[], post_actions=[], bank_dispatch_enabled=False)
+        reply = SimpleNamespace(is_error=False, structured_content=dict(status="ok", data=data))
+
+        async def discover(name, args):
+            return reply
+
+        async with self.retrieval() as read:
+            self.assertEqual(await read.inspect_launcher(self.a, discover), Availability(0, 0))
+        reply.isError = True
+        async with self.retrieval() as read:
+            with self.assertRaisesRegex(Denied, "discovery_failed"):
+                await read.inspect_launcher(self.a, discover)
+        del reply.isError
+        reply.is_error = True
+        async with self.retrieval() as read:
+            with self.assertRaisesRegex(Denied, "discovery_failed"):
+                await read.inspect_launcher(self.a, discover)
+        self.assertFalse(self.calls)
