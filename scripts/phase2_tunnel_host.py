@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import os
 import sys
 from pathlib import Path
 
@@ -15,6 +16,7 @@ def main() -> int:
     parser.add_argument("--runtime-scripts", required=True, type=Path)
     parser.add_argument("--runtime-site-packages", required=True, type=Path)
     parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--without-state-backends", action="store_true")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8769, type=int)
     args = parser.parse_args()
@@ -35,6 +37,10 @@ def main() -> int:
             load_dotenv(env_file, override=False)
     except ImportError:
         pass
+
+    if args.without_state_backends:
+        os.environ.pop("SHAHAB_DATABASE_URL", None)
+        os.environ.pop("SHAHAB_REDIS_URL", None)
 
     runtime = importlib.import_module("unified_local_runtime")
     from backend.app.core.config import AppEnvironment, get_settings
