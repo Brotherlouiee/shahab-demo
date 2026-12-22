@@ -9,6 +9,7 @@ class AgentLauncherBridge(unittest.IsolatedAsyncioTestCase):
     async def test_agent_selects_tools_repeatedly_and_backend_closes_session(self):
         class Route:
             bank = "saman"
+            arguments = ()
 
             def __init__(self, tool):
                 self.tool = tool
