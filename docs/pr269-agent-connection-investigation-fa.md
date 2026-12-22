@@ -177,6 +177,225 @@ flowchart LR
 
 PR269 همچنان Draft و ادغام‌نشده است.
 
+## Runbook بازتولید از checkout تمیز
+
+این بخش ترتیب عملیاتی را از ابتدا می‌دهد تا اپراتور برای پیدا کردن ترتیب فرمان‌ها، نام فایل‌ها یا نشانهٔ موفقیت مجبور به حدس‌زدن نباشد. مسیرهای اختصاصی نصب باید از همان محیط حاضر خوانده شوند؛ هیچ مقدار secret، token، cookie، nonce یا محتوای فایل کلید در log یا گزارش چاپ نشود.
+
+### مرحلهٔ ۰: انتخاب checkout و تثبیت نسخه
+
+1. checkout PR269 را در مسیر worktree خودش باز کن: `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo`.
+2. branch باید `feat/adviser-scoped-public-read` باشد و base، `phase2/integration` باشد.
+3. قبل از شروع، `git status --short` را بخوان. تغییرات کاربر را پاک نکن و روی آن‌ها reset نزن.
+4. HEAD مورد تأیید گزارش اجرای قبلی `9d01867b725347c14765845b120fd738fce69ad7` بود؛ commitهای مستندات بعدی کد اجرایی را عوض نکردند.
+5. اگر branch یا فایل‌های runtime از revision دیگری هستند، آزمون زنده را شروع نکن؛ اول revision را با PR تطبیق بده.
+
+نمونهٔ کنترل checkout (فرمان‌های خواندنی):
+
+```powershell
+Set-Location 'C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo'
+git branch --show-current
+git rev-parse HEAD
+git status --short
+```
+
+انتظار: branch بالا، HEAD متعلق به PR269، و هیچ تغییر ناشناخته‌ای که execution را عوض کند.
+
+### مرحلهٔ ۱: بررسی command مؤثر Codex بدون چاپ راز
+
+1. فایل تنظیمی که Codex همین محیط بار می‌کند را پیدا کن؛ صرفاً فایل دیگری با نام `config.toml` را فرض نکن.
+2. فقط بلوک `shahab-local` را بررسی کن: `command`, `args`, working directory و environment variable **نام‌ها**.
+3. مقدارهای `token`, `key`, `secret`, `password`, cookie و header را هرگز در console چاپ نکن.
+4. `--discovery-only` باید غایب باشد. اگر وجود دارد، discovery-only را به‌عنوان runtime اجرایی قبول نکن.
+5. command باید به MCP/Host فاز 2 موردنظر اشاره کند؛ به `unified_local_runtime.py` یا manifest نشست ثابت برنگردد.
+6. هر تغییر config محلی را محدود به server `shahab-local` نگه دار؛ تنظیم FigCraft را لمس نکن.
+7. بعد از هر تغییر config، Codex را واقعاً reload کن؛ مشاهدهٔ فایل روی دیسک به‌تنهایی ثابت نمی‌کند process جدید config تازه را بار کرده است.
+
+نشانهٔ درست در مرحلهٔ بعدی `mode=BACKEND_V2` است. اگر `DISCOVERY_ONLY` دیده شود، همین‌جا توقف کن؛ POST/GET را از آن نشست امتحان نکن.
+
+### مرحلهٔ ۲: بررسی endpoint محلی و اشغال پورت
+
+Host فاز 2 این شاخه به‌صورت پیش‌فرض روی loopback (`127.0.0.1`) است و پورت CLI پیش‌فرض فایل Host `8769` است؛ اجرای مشاهده‌شده در این پرونده روی `8770` استفاده شد. این دو عدد را با command process حاضر تطبیق بده و هیچ‌یک را صرفاً از روی گزارش قدیمی کپی نکن.
+
+قبل از start:
+
+```powershell
+Get-NetTCPConnection -State Listen -LocalPort 8769,8770 -ErrorAction SilentlyContinue |
+  Select-Object LocalAddress,LocalPort,OwningProcess
+```
+
+اگر پورت اشغال است، PID را با command line بررسی کن:
+
+```powershell
+Get-CimInstance Win32_Process |
+  Where-Object ProcessId -eq <PID> |
+  Select-Object ProcessId,ExecutablePath,CommandLine
+```
+
+قانون تصمیم:
+
+- اگر PID دقیقاً Host قدیمیِ همین پروژه و همین پورت است، ثبتش کن و فقط همان فرایند قدیمی را متوقف کن.
+- اگر process identity یا مالک پورت روشن نیست، terminate نکن و Host دوم را روی پورت تصادفی بالا نیاور؛ ابتدا علت collision را مشخص کن.
+- هیچ دستور broad مثل stop کردن همهٔ `python.exe`ها یا همهٔ listenerها اجرا نکن.
+
+### مرحلهٔ ۳: پارامترهای Host فاز 2
+
+فایل `scripts/phase2_tunnel_host.py` این CLI را تعریف می‌کند:
+
+| پارامتر | اجباری | نقش |
+|---|---:|---|
+| `--runtime-scripts` | بله | مسیر `scripts` متعلق به runtime/venv نصب‌شده که Backend برای importهای واقعی استفاده می‌کند. |
+| `--runtime-site-packages` | بله | `site-packages` همان runtime. نباید از packageهای تصادفی user-global استفاده شود. |
+| `--runtime-base-site-packages` | خیر | مسیر base packages وقتی runtime نصب‌شدهٔ کاربر از آن استفاده می‌کند. |
+| `--env-file` | خیر | فایل env مجاز؛ مقدار آن را چاپ نکن و از repo/commit نکن. |
+| `--without-state-backends` | خیر | فقط برای Host فاز 2‌ای که رسماً این mode را پشتیبانی می‌کند؛ سرویس‌های پروژهٔ فاز 1 را بالا نیاور. |
+| `--local-owner-20q` | خیر | mode محلی owner/20q؛ فقط وقتی acceptance plan همین mode را می‌خواهد. |
+| `--adviser-profile` | خیر | profile اجرایی Adviser، اگر اجرای منتخب آن را لازم دارد. |
+| `--adviser-private` | خیر | ریشهٔ state/evidence خصوصی و محدود ACL؛ مسیر و محتوای خصوصی را به گزارش عمومی نبر. |
+| `--host` | خیر | default برابر `127.0.0.1`; به interface عمومی bind نکن. |
+| `--port` | خیر | default برابر `8769`; با tunnel target باید یکی باشد. |
+
+اجرای مشاهده‌شدهٔ این پرونده، Host را روی `127.0.0.1:8770` گذاشت. مقدارهای دقیق runtime scripts/site-packages باید از process/runtime نصب‌شدهٔ همان دستگاه بیاید؛ نباید حدسی از venv دیگری برداشته شود.
+
+### مرحلهٔ ۴: شروع و readiness Host
+
+1. Host را با Python همان environment که MCP Core/SDK مرجع دارد اجرا کن.
+2. `--runtime-scripts` و `--runtime-site-packages` را از همان environment پر کن.
+3. Host را فقط روی loopback و پورت یگانه‌ای bind کن.
+4. اگر command می‌میرد، اول stderr/exit code محدود و بدون secret را بخوان؛ دوباره‌کاری با venv دیگر نکن تا خطای import/ABI مشخص شود.
+5. healthz و readyz را جداگانه بررسی کن. healthz به معنی readiness نیست؛ readyz به معنی دسترسی به بانک هم نیست.
+6. ثبت کن کدام PID، command line و پورت واقعاً فعال هستند.
+
+نمونهٔ probe فقط برای health/readiness:
+
+```powershell
+Invoke-WebRequest -Uri 'http://127.0.0.1:<PORT>/healthz' -Method Get
+Invoke-WebRequest -Uri 'http://127.0.0.1:<PORT>/readyz' -Method Get
+```
+
+انتظار: هر دو 200 و process فعال. این مرحله transport محلی را می‌سنجد؛ بانک‌خوانی هنوز انجام نشده است.
+
+### مرحلهٔ ۵: اتصال به tunnel موجود
+
+1. از admin profile و tunnel ID موجود همین محیط استفاده کن؛ secret را در command literal ننویس.
+2. اگر management tool tunnel-client را executable تشخیص نداد، ابتدا path واقعی exe را از filesystem تأیید کن و ابزار را با آن path صدا بزن. فایل یا binary جایگزین نساز.
+3. runtime target باید به `127.0.0.1:<PORT>` همین Host اشاره کند؛ پورت tunnel و Host باید دقیقاً منطبق باشد.
+4. channel فعلی را نگه دار؛ اتصال FigCraft جدا و دست‌نخورده بماند.
+5. در Tunnel MCP وضعیت process/health/ready و channel را بخوان.
+6. اگر tunnel runtime process قدیمی را گزارش می‌دهد، `list_routes` را success حساب نکن؛ command target را با process واقعی تطبیق بده.
+7. بعد از تغییر target، runtime را reload/reconnect کن و دوباره process/health/ready را بخوان.
+
+انتظار از transport: tunnel process به Host همین checkout وصل باشد، نه manifest ثابت و منقضی.
+
+### مرحلهٔ ۶: reload تنظیم Codex و کنترل discovery
+
+1. Codex MCP server را reload کن؛ مطمئن شو PID/connection جدید است.
+2. از خود Agent/Launcher ابزار `list_routes` را بخوان.
+3. پاسخ باید `BACKEND_V2` باشد. `DISCOVERY_ONLY` یعنی config قدیمی هنوز در process است یا target اشتباه است.
+4. در حالت idle ممکن است `get_sessions=[]`, `active_get=null`, `post_actions=[]` دیده شود. این پاسخ فقط وضعیت فعلی است؛ برای session inventory باید درخواست Backend واقعی آغاز شود.
+5. `post_actions=[]` در حالت idle به‌تنهایی ثابت نمی‌کند هیچ قرارداد POSTی در profile نیست؛ بررسی profile فعال لازم است. پس از شروع درخواست، اگر action همچنان خالی باشد، علت را در قرارداد/اختیار فعال بررسی کن.
+
+### مرحلهٔ ۷: درخواست زنده از خود Agent
+
+برای GET acceptance، از سؤال عمومی و بدون دادهٔ حساب/ورود استفاده کن. Agent باید درخواست را تفسیر کند، از ابزارهای منتشرشده خودش انتخاب کند و آرگومان دقیق بدهد. Test harness نباید از پیش `tourism_services` را call کند و بعد آن را به Agent نسبت دهد.
+
+مشاهدهٔ trace باید این زنجیره را مشخص کند:
+
+1. سؤال وارد Agent شد.
+2. Agent inventory ابزارهای نشست را خواند.
+3. Agent ابزار و آرگومان را انتخاب کرد.
+4. `open_get` نشست را باز کرد.
+5. `call_get` با handle/tool/args متعلق به همان نشست انجام شد.
+6. پاسخ از launcher/tunnel/backend به tool result برگشت.
+7. Backend نشست را بست و settled receipt را تأیید کرد.
+
+برای شاهد GET قبلی گردشگری: `tourism_services`, HTTP 200, TLS verified, freshness live, یک فراخوانی، یک درخواست HTTP، 55,965 بایت و `GET_ACCOUNTING_PASS`.
+
+### مرحلهٔ ۸: معیار پذیرش POST (فقط در صورت action فعال)
+
+درخواست POST را شروع نکن تا همهٔ شروط زیر هم‌زمان برقرار باشند:
+
+1. Backend برای همان بانک و نشست، exact read-contract را از منبع معتبر فعال بار کند.
+2. نشست محدودیت‌های مسیر، اثر read-only، schema آرگومان، budgets، TLS، redirect و زمان انقضا را تأیید کند.
+3. Launcher در inventory همان نشست action مشخصی با bank/tool/arguments منتشر کند.
+4. Agent خودش آن action را انتخاب کند.
+5. Backend دقیقاً همان bank/tool/args را به `call_post` بپذیرد.
+6. پاسخ واقعی HTTP و receiptهای کامل/settled ثبت شوند.
+
+اگر یکی از شروط نباشد، اقدام را اجرا نکن. خطای `scope`, action خالی، policy غایب یا قرارداد Draft را با دست‌کاری profile/manifest دور نزن.
+
+### مرحلهٔ ۹: تفکیک خطا با اولین نشانه
+
+| نشانه | لایهٔ محتمل | بررسی بعدی |
+|---|---|---|
+| نام ابزارها هستند ولی `DISCOVERY_ONLY` | Codex config/Runtime selection | command و args بارشده را بررسی و server را reload کن. |
+| Tunnel status process قدیمی را نشان می‌دهد | tunnel target | target/channel را با PID و command line Host تطبیق بده. |
+| healthz fail | Host startup/bind | port owner، argv، Python env، stderr و exit code را بررسی کن. |
+| healthz پاس، readyz fail | Host initialization/dependency | import/runtime package paths را بررسی کن؛ bank request نفرست. |
+| `BACKEND_V2`, ولی session inventory خالی بعد از شروع request | Backend/PolicyReader/request path | بررسی کن درخواست به همان `AdviserTunnel` رسیده و Backend اختیار معتبر خوانده است. |
+| GET action موجود، `call_get` با scope رد می‌شود | session handle, bank, tool یا args mismatch | درخواست مجدد با data تازه/همان inventory؛ هیچ handle قدیمی را replay نکن. |
+| tool result آمده، ولی close fail | settlement/receipt | call دوم نفرست؛ receipt، worker final state و cancellation path را بررسی کن. |
+| POST actions خالی | profile/policy active contract | `read_contracts` و current authorization را بررسی کن؛ draft را active تلقی نکن. |
+| مانیفست hash یا session ثابت لازم می‌شود | target legacy | runtime target اشتباه است؛ به runtime Backend V2 برگرد. |
+| بانک پاسخ 4xx/5xx یا freshness non-live | منبع/transport/response contract | نتیجه را failure/partial ثبت کن؛ retry خودکار ممنوع. |
+
+### مرحلهٔ ۱۰: خروجی ثبت‌شده و پاک‌سازی
+
+1. فقط request correlation ID، نام ابزار، status/freshness، HTTP status، شمارنده‌ها و نتیجهٔ settlement را ثبت کن.
+2. cookie، nonce، token، raw body خصوصی، account fields یا secrets را log نکن.
+3. برای trace چندپرسشی، هر سؤال باید correlation/receipt مستقل داشته باشد؛ یک receipt را به چند سؤال نسبت نده.
+4. نشست را با close path Backend تمام کن. اگر process در میانه قطع شد، وضعیت را نامعلوم/مصرف‌شده فرض کن و همان bundle/session را replay نکن.
+5. Host را پس از آزمون زنده طبق lifecycle همین محیط stop کن؛ tunnel ID را حذف نکن.
+6. پیش از commit فقط فایل‌های موردنظر PR را stage کن؛ `outputs/` خصوصی یا محلی را به‌صورت دسته‌ای اضافه نکن.
+
+## جدول ورودی/خروجی برای بازتولید
+
+| گام | ورودی | خروجی قابل انتظار | خطای توقف |
+|---|---|---|---|
+| checkout | branch/commit PR269 | revision مشخص و working tree شناخته‌شده | branch یا artifact نامنطبق |
+| config | effective `shahab-local` block | executable command بدون discovery-only | config بارشده قابل شناسایی نیست |
+| port | `PORT` و owning process | Host فقط یک‌بار روی loopback | listener ناشناخته |
+| Host start | runtime scripts/site-packages | healthz=200 و readyz=200 | import/runtime mismatch یا bind failure |
+| tunnel | موجود tunnel ID/channel و `PORT` | tunnel target به همان Host | tunnel به legacy process می‌رود |
+| Launcher | reload بعد از Host start | `BACKEND_V2` | `DISCOVERY_ONLY` |
+| Agent GET | سؤال عمومی و tools inventory | Agent-selected tool call + real response | هیچ tool call یا پاسخ mock/replay |
+| settlement | close path | همه receiptها complete و settled | outstanding receipt یا failed accounting |
+| Agent POST | فعال بودن exact contract و action | Agent-selected exact action + real POST | `post_actions=[]`, DRAFT authority یا route mismatch |
+
+## حد تضمین و شیوهٔ استفاده از این runbook
+
+این runbook ترتیب و پیش‌شرط‌ها را تا حدی که از محیط، کد و شواهد قابل مشاهده بوده‌اند مشخص می‌کند و ابهام‌های رخداد قبلی را حذف می‌کند. «بدون هیچ آزمون و خطایی» را نمی‌توان صرفاً از روی سند تضمین کرد، چون tunnel state، owner approval، دسترسی شبکه و پاسخ سایت ممکن است پس از زمان مشاهده تغییر کنند. این Runbook برای جلوگیری از حدس و retries ناایمن است: هر check یک pass/fail دارد و failure به همان لایه محدود می‌شود؛ پاسخ خطا هرگز با موفقیت ساختگی جایگزین نمی‌شود.
+
+## فهرست آدرس‌های مطلق روی همین سیستم
+
+این مسیرها برای بازکردن مستقیم فایل‌ها از دستگاه ویندوز ثبت شده‌اند. مسیرهای بیرون از checkout فقط برای خواندن شواهد بررسی شده‌اند؛ گزارش حاضر آن‌ها را تغییر نمی‌دهد.
+
+| موضوع | مسیر مطلق |
+|---|---|
+| همین گزارش تفصیلی | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\docs\pr269-agent-connection-investigation-fa.md` |
+| سند قراردادی Adviser public read | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\docs\adviser-public-read.md` |
+| تنظیم Codex کاربر | `C:\Users\Seven Computer\.codex\config.toml` |
+| Host تونل فاز 2 | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\scripts\phase2_tunnel_host.py` |
+| bridge بین Launcher و session | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\backend\app\application\tunnel_session.py` |
+| SessionV2 و ساخت درخواست | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\backend\app\application\mcp_session.py` |
+| API/dispatch source | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\backend\app\application\source_access.py` |
+| آزمون lifecycle نشست | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\backend\tests\test_mcp_session.py` |
+| آزمون scope/اختیار | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\backend\tests\test_public_read.py` |
+| آزمون انتخاب ابزار از Launcher | `C:\Users\Seven Computer\.codex\worktrees\shahab-session-auto\shahab-demo\backend\tests\test_tunnel_session.py` |
+| checkout محلی بررسی‌شدهٔ PR23 | `E:\shahab-mcp\live-pr23-final` |
+| قرارداد کاندید Tourism | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\owner\tourism\bank.json` |
+| policy کاندید Tourism (DRAFT) | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\owner\tourism\policy.json` |
+| plan کاندید Tourism (DRAFT) | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\owner\tourism\plan.json` |
+| approval placeholder کاندید Tourism (DRAFT) | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\owner\tourism\approval.json` |
+| شاهد owner-run POST Tourism، 15 دسامبر | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\owner\tourism\LIVE_POST_EVIDENCE_20261215.json` |
+| شاهد installed owner-run Tourism، 16 دسامبر | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\owner\tourism\LIVE_INSTALLED_MCP_EVIDENCE_20261216.json` |
+| گزارش محدودیت‌های POST Tourism | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\LIVE_POST_STABILIZATION_CLOSEOUT.md` |
+| درس‌های اجرای دستی POST Tourism | `E:\shahab-mcp\live-pr23-final\mcp core\reports\POST-READ-UNIFIED\LIVE_POST_STABILIZATION_LESSONS.md` |
+| پذیرش محلی Launcher PR23 و مرز IL06 | `E:\shahab-mcp\live-pr23-final\mcp core\reports\INDEPENDENT-MCP-LAUNCHER\LOCAL_LIVE_ACCEPTANCE.md` |
+
+### مسیر دسترسی به گزارش از PR
+
+نسخهٔ GitHub همین سند در PR269 این مسیر repository-relative را دارد: `docs/pr269-agent-connection-investigation-fa.md`. لینک در توضیحات PR قرار داده شده است. اگر صفحهٔ وب باز نشد، روی همین سیستم مسیر مطلق ردیف اول این جدول را در File Explorer یا editor باز کن؛ برای فایل‌های E: نیز مسیرهای جدول به checkout شواهد اشاره می‌کنند.
+
 ## ضمیمهٔ جزئیات رخدادها و مسیر تشخیص
 
 ### واژه‌های وضعیت در این گزارش
