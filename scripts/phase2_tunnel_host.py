@@ -43,8 +43,6 @@ def main() -> int:
     settings = get_settings()
     if settings.environment not in (AppEnvironment.LOCAL, AppEnvironment.TEST):
         parser.error("the local Adviser tunnel is disabled outside local and test environments")
-    if not settings.database_url_value:
-        parser.error("Backend database configuration is unavailable")
     if not 1024 <= args.port <= 65535:
         parser.error("invalid port")
 
