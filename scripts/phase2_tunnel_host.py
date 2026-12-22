@@ -14,6 +14,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-scripts", required=True, type=Path)
     parser.add_argument("--runtime-site-packages", required=True, type=Path)
+    parser.add_argument("--env-file", type=Path)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8769, type=int)
     args = parser.parse_args()
@@ -23,10 +24,14 @@ def main() -> int:
 
     sys.path.insert(0, str(args.runtime_site_packages))
     sys.path.insert(0, str(args.runtime_scripts))
+    env_file = args.env_file or ROOT / ".env"
+    if args.env_file and (not env_file.is_absolute() or not env_file.is_file() or env_file.is_symlink()):
+        parser.error("env file must be a trusted absolute file")
     try:
         from dotenv import load_dotenv
 
-        load_dotenv(ROOT / ".env", override=False)
+        if env_file.is_file() and not env_file.is_symlink():
+            load_dotenv(env_file, override=False)
     except ImportError:
         pass
 
