@@ -508,8 +508,7 @@ class SessionV2:
             choices = [
                 route
                 for route in self.prices
-                if self.prefix + route.tool == tool
-                and (not route.arguments or dict(route.arguments) == arguments)
+                if self.prefix + route.tool == tool and (not route.arguments or dict(route.arguments) == arguments)
             ]
             require(choices and self.calls < self.bank.calls)
             require(len({(r.service, r.capability, r.domain, self.prices[r]) for r in choices}) == 1)
