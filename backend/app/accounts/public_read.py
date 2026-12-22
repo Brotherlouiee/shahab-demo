@@ -18,9 +18,29 @@ class Route:
     bank: str
     tool: str
     destination: str
-    arguments: tuple[tuple[str, str], ...]
+    arguments: tuple[tuple[str, object], ...]
     service: str
     capability: str
+
+    def __hash__(self) -> int:
+        def freeze(value: object) -> object:
+            if isinstance(value, dict):
+                return tuple(sorted((key, freeze(item)) for key, item in value.items()))
+            if isinstance(value, (list, tuple)):
+                return tuple(freeze(item) for item in value)
+            return value
+
+        return hash(
+            (
+                self.domain,
+                self.bank,
+                self.tool,
+                self.destination,
+                freeze(self.arguments),
+                self.service,
+                self.capability,
+            )
+        )
 
 
 @dataclass(frozen=True, repr=False)

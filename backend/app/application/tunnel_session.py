@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import math
 from typing import Any
 from uuid import uuid4
 
@@ -9,7 +10,20 @@ from backend.app.accounts.public_read import Denied
 from backend.app.application.mcp_session import ReceiptV2, SessionV2
 from backend.app.application.source_access import retrieve_mcp
 
-Call = Callable[[str, dict[str, str]], Awaitable[dict[str, object]]]
+Call = Callable[[str, dict[str, Any]], Awaitable[dict[str, object]]]
+
+
+def _json_value(value: object) -> bool:
+    """Accept only finite JSON values supplied to a published tool schema."""
+    if value is None or type(value) in (str, int, bool):
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+    if type(value) is list:
+        return all(_json_value(item) for item in value)
+    if type(value) is dict:
+        return all(type(key) is str and _json_value(item) for key, item in value.items())
+    return False
 
 
 class TunnelRead:
@@ -22,7 +36,7 @@ class TunnelRead:
         self.handle = uuid4().hex
         self.bank = next(iter(session.prices)).bank
         self.ready = asyncio.Event()
-        self.commands: asyncio.Queue[tuple[str, dict[str, str], asyncio.Future[dict[str, object]]] | None] = (
+        self.commands: asyncio.Queue[tuple[str, dict[str, Any], asyncio.Future[dict[str, object]]] | None] = (
             asyncio.Queue(maxsize=1)
         )
         self.schemas: dict[str, object] = {}
@@ -83,7 +97,7 @@ class AdviserTunnel:
         correlation: str,
         receipts: list[ReceiptV2],
     ) -> str:
-        if self.pending is not None or session.bank.read_contract is not None:
+        if self.pending is not None:
             raise Denied("unavailable")
         read = TunnelRead(session, correlation, receipts)
         self.pending = read
@@ -104,16 +118,46 @@ class AdviserTunnel:
             else:
                 for route in read.session.prices:
                     read.session._check(route)
-                tools = [dict(name=name, input_schema=schema) for name, schema in read.schemas.items()]
-                rows.append(
-                    dict(
-                        session_id=read.handle,
-                        bank_id=read.bank,
-                        mode="get",
-                        tools=tools,
+                if read.session.bank.read_contract is None:
+                    tools = [
+                        dict(
+                            name=name,
+                            input_schema=schema,
+                            accepted_arguments=[
+                                dict(route.arguments)
+                                for route in read.session.prices
+                                if read.session.prefix + route.tool == name
+                            ],
+                        )
+                        for name, schema in read.schemas.items()
+                    ]
+                    rows.append(
+                        dict(
+                            session_id=read.handle,
+                            bank_id=read.bank,
+                            mode="get",
+                            tools=tools,
+                        )
                     )
+        posts: list[dict[str, Any]] = []
+        read = self.pending
+        if (
+            read
+            and read.ready.is_set()
+            and read.task
+            and not read.task.done()
+            and read.session.bank.read_contract is not None
+            and not self.opened
+        ):
+            route, = read.session.prices
+            posts.append(
+                dict(
+                    bank_id=read.bank,
+                    tool=route.tool,
+                    arguments=dict(route.arguments),
                 )
-        return dict(mode="BACKEND_V2", get_sessions=rows, active_get=active, post_actions=[])
+            )
+        return dict(mode="BACKEND_V2", get_sessions=rows, active_get=active, post_actions=posts)
 
     def match(self, handle: str, bank: str) -> TunnelRead:
         read = self.pending
@@ -132,7 +176,7 @@ class AdviserTunnel:
 
     async def call_get(self, handle: str, bank: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         read = self.match(handle, bank)
-        if not self.opened or tool not in read.schemas or not all(type(v) is str for v in args.values()):
+        if not self.opened or tool not in read.schemas or not _json_value(args):
             raise Denied("scope")
         reply = asyncio.get_running_loop().create_future()
         read.commands.put_nowait((tool, args, reply))
@@ -168,5 +212,39 @@ class AdviserTunnel:
             technical="GET_ACCOUNTING_PASS",
         )
 
-    async def call_post(self, *_: object) -> None:
-        raise Denied("scope")
+    async def call_post(self, bank: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        read = self.pending
+        if (
+            not read
+            or read.session.bank.read_contract is None
+            or self.opened
+            or bank != read.bank
+            or not isinstance(tool, str)
+            or type(args) is not dict
+            or not _json_value(args)
+        ):
+            raise Denied("scope")
+        route, = read.session.prices
+        if tool != route.tool or args != dict(route.arguments):
+            raise Denied("scope")
+        reply = asyncio.get_running_loop().create_future()
+        read.commands.put_nowait((read.session.prefix + tool, args, reply))
+        result = await read.wait_for(reply)
+        read.commands.put_nowait(None)
+        await asyncio.shield(read.task)
+        if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
+            raise Denied("incomplete")
+        return dict(
+            status="result",
+            bank_id=bank,
+            tool=tool,
+            result=result,
+            correlation_id=read.correlation,
+            accounting={
+                "calls": sum(r.calls for r in read.receipts),
+                "requests": sum(r.requests for r in read.receipts),
+                "decoded_bytes": sum(r.decoded_bytes for r in read.receipts),
+                "generations": len(read.receipts),
+                "settled": True,
+            },
+        )

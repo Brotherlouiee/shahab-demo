@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccessFailure
@@ -307,7 +307,7 @@ async def retrieve_mcp(
     session: SessionV2,
     question: str,
     decide: Callable[
-        [str, dict[str, object], Callable[[str, dict[str, str]], Awaitable[dict[str, object]]]],
+        [str, dict[str, object], Callable[[str, dict[str, Any]], Awaitable[dict[str, object]]]],
         Awaitable[str],
     ],
 ) -> str:

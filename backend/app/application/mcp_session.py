@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccountAccess
@@ -148,6 +149,22 @@ class SessionV2:
         require(args["bank_id"] == route.bank)
         if self.bank.read_contract is None:
             require(args["method"] == "GET")
+            try:
+                origin = urlsplit(route.destination)
+                target = urlsplit(args["exact_url"])
+                same_origin = (
+                    origin.scheme == target.scheme == "https"
+                    and origin.hostname is not None
+                    and target.hostname == origin.hostname
+                    and origin.port in (None, 443)
+                    and target.port in (None, 443)
+                    and target.username is None
+                    and target.password is None
+                    and not target.fragment
+                )
+            except (TypeError, ValueError):
+                same_origin = False
+            require(same_origin)
             matches = [
                 candidate
                 for candidate in self.prices
@@ -156,8 +173,8 @@ class SessionV2:
                 and candidate.service == route.service
                 and candidate.capability == route.capability
                 and candidate.domain == route.domain
-                and dict(candidate.arguments) == dict(route.arguments)
-                and candidate.destination == args["exact_url"]
+                and candidate.destination == route.destination
+                and (not candidate.arguments or dict(candidate.arguments) == dict(route.arguments))
             ]
             require(len(matches) == 1)
             remaining = self._check(matches[0])
@@ -484,15 +501,20 @@ class SessionV2:
             await self._finish()
             raise
 
-    async def call(self, tool: str, arguments: dict[str, str]) -> dict[str, Any]:
+    async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Accept only the agent's selection. Do not select or retry a tool."""
         require(self.owner is asyncio.current_task() and not self.closed and self.current is None)
         try:
-            choices = [r for r in self.prices if self.prefix + r.tool == tool and dict(r.arguments) == arguments]
+            choices = [
+                route
+                for route in self.prices
+                if self.prefix + route.tool == tool
+                and (not route.arguments or dict(route.arguments) == arguments)
+            ]
             require(choices and self.calls < self.bank.calls)
             require(len({(r.service, r.capability, r.domain, self.prices[r]) for r in choices}) == 1)
             route = choices[0]
-            args = dict(route.arguments)
+            args = arguments
             try:
                 policy, remaining = self.scope.check(route, starting=False)
             except Denied as error:
