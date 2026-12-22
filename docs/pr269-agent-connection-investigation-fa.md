@@ -176,3 +176,169 @@ flowchart LR
 اتصال واقعی GET Agent → Tunnel → Launcher → Backend → بانک گردشگری اثبات شده است. POST دستی Tourism در شواهد PR23 ثبت شده، اما انتخاب توسط Agent نبوده و قرارداد committed آن Draft است. قرارداد/شاهد Saman در همان گزارش وجود ندارد. تا وقتی قرارداد دقیق هر POST در منبع فعال و معتبر نشست Backend در دسترس نباشد، Launcher آن action را منتشر نمی‌کند و این گزارش ادعای POST زنده از Agent نمی‌کند.
 
 PR269 همچنان Draft و ادغام‌نشده است.
+
+## ضمیمهٔ جزئیات رخدادها و مسیر تشخیص
+
+### واژه‌های وضعیت در این گزارش
+
+| عبارت | معنی دقیق |
+|---|---|
+| discovery | کشف نام ابزارها و schema؛ به‌خودی‌خود نشست یا درخواست بانک نیست. |
+| نشست Backend | scope محدود درخواست که Backend با هویت/اختیار معتبر می‌سازد و lifecycle آن را کنترل می‌کند. |
+| action منتشرشده | اقدام مشخصی که Launcher از inventory نشست فعال دریافت کرده؛ وجود یک ابزار در MCP به معنای مجازبودن همهٔ عملیات آن نیست. |
+| اجرای زنده | درخواست واقعاً از مسیر runtime اجرا شده و به منبع بانکی رسیده؛ fixture، replay یا پاسخ مصنوعی در این معنا زنده نیست. |
+| receipt تسویه‌شده | نتیجه‌ای که Backend پس از اتمام کار worker، شمارنده‌ها و بستن نشست آن را تأیید کرده است. |
+
+### تفکیک لایه‌ها و این‌که خطا کجا بود
+
+| لایه | مسئولیت | وضعیت مشاهده‌شده | کاری که انجام شد |
+|---|---|---|---|
+| Codex config | انتخاب command و آرگومان‌های MCP server برای `shahab-local` | command حالت discovery-only داشت | مسیر اجرایی tunnel/Host فاز 2 برای همین server بار شد. |
+| tunnel-client | حمل پیام میان Tunnel و tunnel ID موجود | tunnel/channel قدیمی زنده بود، ولی target قدیمی را اجرا می‌کرد | از target/channel موجود برای Host جدید استفاده شد؛ tunnel و secret جدید ساخته نشد. |
+| Host/Runtime محلی | اجرای MCP server و عبور درخواست به Backend | `unified_local_runtime.py` به manifest ثابت وابسته بود | Host فاز 2 از `phase2_tunnel_host.py` به‌عنوان runtime اجرایی بالا آمد. |
+| Tunnel MCP tooling | عملیات مدیریت runtime و executable محلی | مسیر exe ویندوزی درست تشخیص داده نمی‌شد؛ `codex status` timeout می‌شد | از خود ابزار مدیریتی به‌عنوان تنها معیار موفقیت استفاده نشد؛ مسیر live از تونل موجود تا MCP ثابت شد. |
+| Launcher | فهرست‌کردن GET session/POST action و dispatch درخواست انتخابی | ابتدا فقط discovery دیده می‌شد؛ پس از اتصال، `BACKEND_V2` اعلام شد | همان نمونه `AdviserTunnel` به Host و Backend متصل شد. |
+| Backend API | تعیین هویت، خواندن اختیار، آغاز درخواست و ثبت پایان | مسیر اجرایی `SessionV2` فراخوانی تولیدی نداشت | اتصال نشست به مسیر درخواست Adviser در PR269 پیاده شد. |
+| Policy/Host Authority | تعیین اختیار مستقل از ورودی Agent | اختیار نمی‌تواند از prompt یا آرگومان Agent ساخته شود | کنترل موجود حفظ شد؛ هیچ سیاست یا نقش مصنوعی ساخته نشد. |
+| Bank MCP/Core/Adapter | اجرای route منبع رسمی با قرارداد و محدودیت مربوط | برای GET مسیر اجرا وجود داشت؛ POST فعال به قرارداد profile نیاز داشت | این اجزا تغییر داده نشدند. |
+| بانک | پاسخ نهایی HTTP و محتوای عمومی | GET گردشگری واقعاً پاسخ زنده داد | HTTP 200، TLS verified، freshness live ثبت شد. |
+
+این تفکیک دلیل دو نتیجهٔ متفاوت است: GET از مسیر کامل قابل اجرا شد؛ POST در سطح کد handler دارد، اما تا وقتی نشست Backend یک قرارداد دقیق POST را نگیرد، inventory آن خالی است.
+
+## ترتیب زمانی تشخیص و رفع
+
+### مرحلهٔ A: موجودبودن تونل، ولی Runtime اشتباه
+
+1. در محیط محلی tunnel-client و channel `main` فرایند فعال گزارش می‌کردند.
+2. بررسی Runtime نشان داد فرایند فعال، `unified_local_runtime.py` را با manifest قدیمی `mixed.json` اجرا می‌کرد.
+3. آن manifest نشست ثابت/قدیمی داشت و GET مصرف‌نشده‌ای برای درخواست فعلی موجود نبود؛ این مدل با نشست خودکار Backend هم‌ارز نیست.
+4. `runtimes list` هم alias محلی مورد انتظار برای راه‌اندازی تازه را نشان نمی‌داد.
+5. نتیجه: «تونل زنده است» فقط وجود transport را ثابت می‌کرد، نه اتصال Agent به اجرای زندهٔ Backend.
+6. Host تازهٔ فاز 2 در همان checkout به کار گرفته شد و target موجود به آن وصل شد. مسیر قدیمی از اجرای موردنظر خارج شد.
+
+### مرحلهٔ B: مانع محلی درگاه Host
+
+1. Host جدید می‌بایست روی `127.0.0.1:8770` گوش کند.
+2. bind به پورت به‌دلیل listener قبلی موفق نمی‌شد.
+3. PIDها با command line و محل فایل اجرایی تطبیق داده شدند تا معلوم شود listenerها همان Host قدیمی هستند.
+4. فقط همان فرایندهای مالک 8770 متوقف شدند.
+5. Host جدید پس از آن شروع شد؛ healthz و readyz هر دو 200 شدند.
+6. tunnel-client در وضعیت runtime، فرایند Host و readiness را دید.
+
+این اصلاح، حذف عام فرایندها یا راه‌اندازی Docker/Redis/DB نبود. Host فاز 2 مستقیماً همین Backend را در یک فرایند اجرا کرد.
+
+### مرحلهٔ C: discovery به‌جای action اجرایی
+
+1. تنظیم `shahab-local` با `--discovery-only` ابزارها را قابل‌دیدن می‌کرد، ولی اجرای درخواست بانکی را وارد چرخهٔ نشست نمی‌کرد.
+2. ابزار `list_routes` در این حالت می‌توانست نام ابزارها را برگرداند و همچنان `DISCOVERY_ONLY` بماند.
+3. پس از اتصال runtime جدید، پاسخ Launcher شامل `mode=BACKEND_V2` شد.
+4. برای جلوگیری از ادعای کاذب، این مرحله هنوز به‌عنوان پذیرش بانک حساب نشد.
+5. یک درخواست واقعی از API Backend وارد `AdviserTunnel` شد؛ فقط آن درخواست، انتخاب ابزار، پاسخ HTTP و تسویه برای تأیید GET استفاده شدند.
+
+### مرحلهٔ D: اتصال Backend به نشست واقعی
+
+1. `SessionV2.from_backend` به اختیار/PolicyReader نیاز دارد؛ این اختیار از ورودی مدل ساخته نمی‌شود.
+2. Backend باید پیش از ارائهٔ action به Launcher نشست scoped را ایجاد کند.
+3. `AdviserTunnel.retrieve` همان نشست را به MCP decision loop می‌دهد و انتظار تصمیم Agent را می‌کشد.
+4. `inventory()` پس از آماده‌شدن نشست، GET session و schemaهای Runtime را می‌سازد.
+5. `start()` نشست را باز می‌کند و پیش از dispatch routeهای مجاز را دوباره بررسی می‌کند.
+6. `call_get()` فقط بانک/نشست/tool موجود و JSON محدودشده را می‌پذیرد.
+7. Agent می‌تواند از ابزارهای منتشرشده یکی را انتخاب کند؛ Backend خودش ابزار را جای Agent انتخاب نمی‌کند.
+8. `close()` پیام پایان را به worker می‌فرستد، منتظر پایان task می‌ماند و تکمیل/settled بودن همهٔ receiptها را بررسی می‌کند.
+9. در صورت نبود رسید کامل یا تسویه، Backend پاسخ موفق نمی‌دهد.
+
+## بررسی دقیق تغییرات کد و کنترل‌ها
+
+### `backend/app/application/tunnel_session.py`
+
+- `TunnelRead` مالک state یک retrieval است: SessionV2، correlation ID، receipts، handle تصادفی نشست، صف command و task دریافت.
+- `decide()` commandهای انتخاب‌شده را از queue می‌گیرد و به callback `call()` می‌دهد؛ این callback همان مسیر scoped SessionV2 است.
+- `retrieve()` در هر لحظه یک retrieval را نگه می‌دارد؛ اگر `pending` از قبل وجود داشته باشد `Denied("unavailable")` می‌دهد.
+- `inventory()` در GET تنها schemaهای آماده را با accepted arguments متناظر منتشر می‌کند.
+- اگر `read_contract` وجود نداشته باشد، GET inventory ساخته می‌شود؛ اگر قرارداد POST وجود داشته باشد، `post_actions` فقط یک route دقیق و آرگومان‌های از پیش‌مجاز آن را نشان می‌دهد.
+- `start()` پیش از بازکردن GET، routeها را با `_check()` می‌سنجد.
+- `call_get()` ورودی JSON نامتناهی یا غیر JSON را نمی‌پذیرد و ابزار بیرون از schema را رد می‌کند.
+- `call_post()` فقط route یگانهٔ همان نشست، بانک یکسان، ابزار یکسان و آرگومان‌های عیناً برابر با route را می‌پذیرد. POST دلخواه از آرگومان Agent ساخته نمی‌شود.
+- بستن POST نیز task را await می‌کند و برای نتیجه receipt کامل و settled لازم دارد.
+
+### `backend/app/application/mcp_session.py`
+
+- نشست برای دورهٔ کوتاه و سقف درخواست/بایت ساخته می‌شود؛ TTL یا سقف از خواستهٔ Agent بزرگ نمی‌شود.
+- مقصدها، دامنه‌های رسمی، route ancestry، بودجه و policy current در Backend بررسی می‌شوند.
+- برای قرارداد POST، محدودیت روش نهایی POST، تعداد route و call، seed، paging و expiry بررسی می‌شود.
+- اگر پروفایل read contract نداشته باشد، مسیر POST نمی‌تواند با آرگومان مدل روشن شود.
+- در اصلاح `ca1f2ff`، Runtime دارای `SPECS` با JSON Schema اعتبارسنجی می‌کند؛ runtime مینیمال فاقد schema فقط آرگومان دقیق route را می‌پذیرد.
+
+### `scripts/phase2_tunnel_host.py`
+
+- این Host، Backend فاز 2 و bridge را در process واحد اجرا می‌کند.
+- timestamp رسید با `datetime.UTC` ساخته می‌شود.
+- runtime از مسیر legacy مبتنی بر manifest ثابت استفاده نمی‌کند.
+- Host نیازمند پایگاه‌دادهٔ فاز 1 یا سرویس جانبی آن نیست.
+
+## ریزخطاهای CI و رفع هرکدام
+
+| کامیت/مرحله | خطای مشاهده‌شده | علت | تغییر دقیق | نتیجهٔ بازآزمایی |
+|---|---|---|---|---|
+| `16ffd52` | تست `test_reject_unlisted_arguments` به `AttributeError` روی `SPECS` رسید | fixture Runtime در تست `SPECS` نداشت؛ کد فرض کرده بود همیشه موجود است | `getattr(runtime, "SPECS", None)` و fallback محدود به آرگومان دقیق route اضافه شد | تست adviser گذشت؛ سپس Ruff format در اجرای CI بعدی یک formatting issue داشت. |
+| `ca1f2ff` | Ruff خواست شرط schema را یک‌خطی کند؛ `npm run quality` قرمز شد | formatting gate | شرط با قالب مورد انتظار Ruff نوشته شد | check بعدی در `8a27231` از این مورد عبور کرد. |
+| `8a27231` | mypy: `Argument 1 to shield has incompatible type Task[str] | None` | نوع `read.task` اختیاری بود و narrowing روی property در await حفظ نمی‌شد | task محلی گرفته شد و نبود آن صریحاً رد/مدیریت شد | mypy موردی/CI بعدی گذشت. |
+| `8a27231` | Ruff format روی دو `route, = ...` ایراد گرفت | unpack تک‌عضوی باید `(route,) = ...` باشد | هر دو unpack اصلاح شدند | format گذشت. |
+| `202ce14` | Ruff ترتیب import را رد کرد و `timezone.utc` را legacy دانست | import order و توصیهٔ alias UTC | import مرتب شد و timestamp به `datetime.now(UTC)` منتقل شد | lint مربوطه در اجرای بعدی گذشت. |
+| `576b76e` | تست `test_agent_selects_tools_repeatedly_and_backend_closes_session` با `AttributeError: 'Route' object has no attribute 'arguments'` شکست خورد | fixture Route از قرارداد واقعی `Route` ناقص‌تر بود | `arguments = ()` به fixture اضافه شد | آزمون پل 1/1 سبز؛ Adviser tests 46/46 سبز. |
+| `04db6f5` | مستندسازی | گزارش اتصال نیازمند تفصیل و trace معماری بود | گزارش فنی اضافه شد | commit سند در شاخهٔ PR269 قرار گرفت. |
+
+شکست Windows-only اجرای کل mypy روی `backend/app` در `local_ssh.py` به `os.getuid`, `os.geteuid`, `O_NOFOLLOW` و `O_CLOEXEC` مربوط است. این APIها POSIX هستند؛ اجرای Linux CI روی PR سبز شد. این مورد با خطای `Task | None` داخل فایل تغییرکرده یکی نیست.
+
+## شواهد POST دستی PR23، با مرزبندی
+
+دو شاهد Tourism در checkout محلی وجود دارد:
+
+1. `LIVE_POST_EVIDENCE_20261215.json` وضعیت `LIVE_POST_OK` را ثبت می‌کند. گزارش تثبیت می‌گوید ۲ GET و ۱ POST، همه HTTP 200، ۲۰ رکورد و شش فیلد در یک صفحه؛ provenance آن transcript مالک است، نه capture مستقل raw HTTP.
+2. `LIVE_INSTALLED_MCP_EVIDENCE_20261216.json` اجرای مالک با wheel نصب‌شدهٔ dev13 و SDK/STDIO/Host را خلاصه می‌کند: GET، GET و POST، همگی HTTP 200 و TLS verified؛ ۲۰ رکورد و complete=true. نتیجه `PENDING_OWNER_REVIEW` است و فایل تصریح می‌کند که capture خام/مقایسهٔ مستقل منبع ارائه نشده است.
+3. فایل `OWNER_LOCAL_LIVE_EVIDENCE.json` در PR23 می‌گوید ابزار `tourism_branches` بعد از `tools/list` توسط `local_human_operator` انتخاب شد. پس این اجرا اثبات انتخاب مستقل ابزار توسط AI Agent نیست.
+4. owner bundle committed در `POST-READ-UNIFIED/owner/tourism` شامل policy/plan/approval با `status=DRAFT` و `approval_ref=null` است. اجرای دستی مالک با approval خصوصی تازه ممکن است، ولی فایل‌های DRAFT حاضر را نمی‌توان به‌عنوان مجوز جاری Backend بازتعبیر کرد.
+5. در PR23، `LOCAL_LIVE_ACCEPTANCE.md` می‌گوید پذیرش owner-run جایگزین IL06 نیست؛ IL06 نیازمند تماس واقعی external AI Agent است. PR23 نیز Draft مانده است.
+6. مسیر `POST-READ-UNIFIED/owner/saman` وجود ندارد؛ در PR23 شاهد متناظر Saman پیدا نشد. این صرفاً نتیجهٔ بررسی artifactهای PR23 است و دربارهٔ گفتهٔ مالک که Saman را دستی آزموده حکم معکوس صادر نمی‌کند.
+
+### نگاشت مفهومی اجرای دستی Tourism به Backend
+
+| عضو شاهد دستی | مقدار ثبت‌شده | نیاز Backend برای انتشار action |
+|---|---|---|
+| بانک | `tourism` | bank identity از منبع معتبر |
+| عملیات | `branches` / ابزار `tourism_branches` در گزارش مالک | ابزار exact و schema/route جاری |
+| contract key | `public_search` | همان کلید باید در پروفایل فعال و policy جاری resolve شود |
+| ورودی عملیات | province `8`, city `1110` | schema محدود و دادهٔ مجاز دقیق |
+| ترتیب شبکه | GET initial → GET nonce → POST lookup | rule دقیق، مقصدها و bindingهای همان قرارداد |
+| وضعیت شاهد | `LIVE_POST_OK` یا installed technical pass pending review | شاهد تاریخی به‌تنهایی approval جاری نیست |
+| انتخاب ابزار | اپراتور انسانی در evidence PR23 | برای هدف کنونی باید Agent از inventory معتبر انتخاب کند |
+
+## ماتریس پذیرش اتصال
+
+| معیار | وضعیت | شاهد |
+|---|---|---|
+| Codex به مسیر اجرایی Tunnel/Host وصل باشد | پاس برای اجرای GET | runtime جدید و اجرای واقعی از Backend تا Launcher |
+| مسیر قدیمی manifest ثابت، مسیر پذیرش نباشد | پاس برای Host فاز 2 | command Host همان `phase2_tunnel_host.py` |
+| discovery به‌تنهایی به‌عنوان موفقیت حساب نشود | پاس | شاهد پذیرش شامل HTTP واقعی و settled receipt است |
+| GET از Agent انتخاب شود | پاس برای خواندن ثبت‌شده | `tourism_services` در trace live انتخاب شد |
+| Backend چرخه نشست را بسازد و ببندد | پاس GET | `GET_ACCOUNTING_PASS` |
+| آرگومان خارج از scope رد شود | پاس | تست‌های `test_mcp_session` و `test_public_read` |
+| ابزار POST برای Tourism از نشست فعال دیده شود | هنوز پاس نشده | runtime `post_actions=[]`; active profile فاقد `read_contracts` |
+| POST از Agent به Tourism اجرا شود | هنوز انجام نشده | قرارداد committed Draft است؛ هیچ POST از Agent ارسال نشد |
+| قرارداد POST Saman در PR23 متصل شود | شاهد پیدا نشد | owner bundle PR23 مربوط به Tourism است و owner/saman ندارد |
+| CI شاخهٔ پیاده‌سازی | پاس روی commit `9d01867` | checkهای GitHub Actions سبز؛ commit `04db6f5` فقط مستندات را اضافه کرد |
+
+## تصمیم‌های ایمنی که رفتار محصول را محدود نگه داشتند
+
+- نام ابزار در prompt یا user message اختیار نمی‌سازد.
+- `list_routes` ابزار را معرفی می‌کند، اما action POST فقط از نشست Backend دارای قرارداد دقیق بیرون می‌آید.
+- قرارداد Draft حتی اگر شکل فنی کامل داشته باشد، جای policy/approval جاری را نمی‌گیرد.
+- موفقیت HTTP 200 به‌تنهایی صحت همهٔ داده یا مجوز آینده را اثبات نمی‌کند.
+- owner transcript یا owner-run artifact به‌عنوان اجرای مستقل Agent گزارش نمی‌شود.
+- برای رفع mismatch نسخه یا target، Runtime/Launcher/Core/Adapter/Bank Profile تغییر جانبی داده نشد.
+
+## جمع‌بندی نهایی
+
+مانع GET از ترکیب discovery-only، Runtime قدیمی متکی به manifest و سیم‌کشی‌نشدن نشست Backend می‌آمد. تنظیم runtime و Host فاز 2 اصلاح شد، نشست خودکار در Backend به Launcher وصل شد، خطاهای جزئی type/format/test fixture رفع شد و خواندن زندهٔ GET با انتخاب Agent و تسویه Backend ثبت شد.
+
+مانع POST متفاوت است: contract plumbing در کد وجود دارد، و artifact PR23 شکل قرارداد دستی Tourism و اجرای owner-run را ثبت کرده است؛ اما آن contract در پروفایل/policy فعال نشست فعلی resolve نشده و artifact committed مربوط Draft است. Saman نیز در گزارش PR23 شاهد متناظر ندارد. بنابراین گزارش حاضر اتصال GET را موفق، POST دستی Tourism را شاهد تاریخی owner-run، و POST Agent را هنوز اثبات‌نشده طبقه‌بندی می‌کند.
