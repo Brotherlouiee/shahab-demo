@@ -22,6 +22,7 @@ def main() -> int:
         if not path.is_absolute() or not path.is_dir() or path.is_symlink():
             parser.error("runtime paths must be trusted absolute directories")
 
+    sys.path.insert(0, str(ROOT))
     sys.path.insert(0, str(args.runtime_site_packages))
     sys.path.insert(0, str(args.runtime_scripts))
     env_file = args.env_file or ROOT / ".env"
