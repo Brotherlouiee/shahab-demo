@@ -211,7 +211,12 @@ def main() -> int:
     app = create_app(settings, adviser_read=adviser_read, adviser_runtime=runtime)
     if local_access is not None and local_actor is not None and local_token is not None:
         app.dependency_overrides[access_service] = lambda: local_access
-        app.dependency_overrides[authenticated_account] = lambda: local_actor
+        # Build a fresh request-scoped actor wrapper around the stable synthetic
+        # owner identity. The UUID stays fixed so the trusted local policy remains
+        # bound to the same owner; no interactive account authentication is needed.
+        app.dependency_overrides[authenticated_account] = lambda: AccountActor(
+            local_actor.account_id, local_actor.phone
+        )
         app.dependency_overrides[bearer_token] = lambda: local_token
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
