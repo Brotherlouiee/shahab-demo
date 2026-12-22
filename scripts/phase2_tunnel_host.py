@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import os
+import site
 import sys
 from pathlib import Path
 
@@ -25,6 +26,10 @@ def main() -> int:
             parser.error("runtime paths must be trusted absolute directories")
 
     sys.path.insert(0, str(ROOT))
+    # ``python -I`` intentionally skips site initialization. Add the trusted
+    # runtime site directory through site so platform-specific ``.pth`` files
+    # (notably pywin32's Windows DLL bootstrap) are applied before MCP imports.
+    site.addsitedir(str(args.runtime_site_packages))
     sys.path.insert(0, str(args.runtime_site_packages))
     sys.path.insert(0, str(args.runtime_scripts))
     env_file = args.env_file or ROOT / ".env"
