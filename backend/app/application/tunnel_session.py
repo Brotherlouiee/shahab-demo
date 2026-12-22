@@ -1,8 +1,8 @@
 """Connect the installed Launcher tool surface to one authenticated retrieval."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
 import math
+from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 

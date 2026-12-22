@@ -9,7 +9,7 @@ import os
 import site
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
@@ -190,7 +190,7 @@ def main() -> int:
 
         def audit(correlation: str, receipt: ReceiptV2) -> None:
             item = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "correlationId": correlation,
                 "bank": receipt.bank,
                 "profileDigest": receipt.profile_digest,
