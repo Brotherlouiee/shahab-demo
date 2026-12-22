@@ -13,11 +13,12 @@ def run(*args: str) -> subprocess.CompletedProcess[str]:
 
 def is_document(path: str) -> bool:
     normalized = path.replace("\\", "/")
-    return (
-        normalized.startswith(("docs/", ".agents/skills/"))
-        or PurePosixPath(normalized).suffix.casefold()
-        in {".md", ".mdx", ".rst", ".adoc"}
-    )
+    return normalized.startswith(("docs/", ".agents/skills/")) or PurePosixPath(normalized).suffix.casefold() in {
+        ".md",
+        ".mdx",
+        ".rst",
+        ".adoc",
+    }
 
 
 def is_docs_only_scope(path: str) -> bool:
@@ -38,10 +39,7 @@ def validate_classifier_rules() -> None:
     for path, expected in cases.items():
         actual = (is_document(path), is_docs_only_scope(path))
         if actual != expected:
-            raise RuntimeError(
-                f"CI classifier policy regression for {path}: "
-                f"expected {expected}, received {actual}"
-            )
+            raise RuntimeError(f"CI classifier policy regression for {path}: expected {expected}, received {actual}")
 
 
 def is_frontend(path: str) -> bool:
@@ -51,6 +49,33 @@ def is_frontend(path: str) -> bool:
         or p in {"index.html", "package.json", "package-lock.json"}
         or p.startswith(("vite.config.", "playwright.", "tailwind.config.", "postcss.config."))
         or p.startswith("scripts/ci/verify_e2e_partition.")
+    )
+
+
+# Only these backend modules and their checks are isolated from the phase-one
+# frontend and shipping images. A mixed or unrecognized change runs both suites.
+ADVISER_FILES = {
+    "backend/app/application/mcp_session.py",
+    "backend/tests/test_mcp_session.py",
+    "backend/app/accounts/public_read.py",
+    "backend/app/application/source_access.py",
+    "backend/tests/test_public_read.py",
+    "backend/tests/test_account_access_postgresql.py",
+}
+ADVISER_CHECKS = {
+    "scripts/phase2_host.py",
+    "scripts/phase2_probe.py",
+    "scripts/ci/classify_changes.py",
+    "tests/ci/test_adviser_scope.py",
+    ".github/workflows/quality.yml",
+}
+
+
+def adviser_only(paths: list[str], target: str) -> bool:
+    return (
+        target == "phase2/integration"
+        and any(path in ADVISER_FILES for path in paths)
+        and all(path in ADVISER_FILES or path in ADVISER_CHECKS or is_document(path) for path in paths)
     )
 
 
@@ -116,12 +141,15 @@ def main() -> int:
     )
     has_docs = any(is_document(path) for path in paths)
 
+    target = os.environ.get("GITHUB_BASE_REF", "") if is_pull_request and not force_full else ""
+    isolated = adviser_only(paths, target)
     outputs = {
+        "run_phase_one": full_product and not isolated,
         "docs_only": docs_only,
         "has_docs": has_docs,
         "run_quality": full_product,
         "run_security": full_product,
-        "run_images": full_product,
+        "run_images": full_product and not isolated,
         "run_us13": frontend,
     }
     output_file = os.environ.get("GITHUB_OUTPUT")

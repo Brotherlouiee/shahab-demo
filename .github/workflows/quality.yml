@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       run_quality: ${{ steps.scope.outputs.run_quality }}
+      run_phase_one: ${{ steps.scope.outputs.run_phase_one }}
       run_us13: ${{ steps.scope.outputs.run_us13 }}
       has_docs: ${{ steps.scope.outputs.has_docs }}
     steps:
@@ -30,10 +31,37 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
           HEAD_SHA: ${{ github.sha }}
         run: python scripts/ci/validate_markdown.py
+  adviser-read:
+    name: Adviser read boundaries
+    needs: change-scope
+    if: needs.change-scope.outputs.run_quality == 'true' && github.base_ref == 'phase2/integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[test,quality]"
+      - run: python -m unittest discover -s tests/ci -p test_adviser_scope.py
+      - run: python -m unittest -v backend.tests.test_public_read backend.tests.test_mcp_session
+      - run: python -m scripts.export_api_docs --check
+      - run: python scripts/validate_import_boundaries.py
+      - name: Check changed Python modules
+        run: |
+          files=(scripts/ci/classify_changes.py tests/ci/test_adviser_scope.py
+                 scripts/phase2_host.py scripts/phase2_probe.py
+                 backend/app/application/mcp_session.py backend/tests/test_mcp_session.py
+                 backend/app/accounts/public_read.py backend/app/application/source_access.py
+                 backend/tests/test_public_read.py backend/tests/test_account_access_postgresql.py)
+          python -m ruff format --check "${files[@]}"
+          python -m ruff check "${files[@]}"
+      - run: python -m mypy backend/app
   quality:
     name: Quality gates
     needs: change-scope
-    if: needs.change-scope.outputs.run_quality == 'true'
+    if: needs.change-scope.outputs.run_phase_one == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -101,10 +129,34 @@ jobs:
         run: python -m unittest backend.tests.test_operations_postgresql
       - name: Verify protected operations tool with least-privilege PostgreSQL
         run: python -m unittest backend.tests.test_operations_tool_postgresql
+      - name: Phase 2 locked loopback backend against disposable PostgreSQL
+        if: github.base_ref == 'phase2/integration'
+        run: |
+          set -euo pipefail
+          export SHAHAB_DATABASE_URL="$SHAHAB_TEST_DATABASE_URL"
+          python -m alembic upgrade head
+          python -m venv "$RUNNER_TEMP/phase2"
+          py="$RUNNER_TEMP/phase2/bin/python"
+          "$py" -I -m pip install --only-binary=:all: --require-hashes -r requirements/image-runtime.lock
+          "$py" -I -m pip check
+          host() { "$py" -I -B scripts/phase2_host.py "$@"; }
+          host start &
+          child=$!
+          trap 'host stop' EXIT
+          for i in {1..60}; do
+            if host health; then break; fi
+            sleep 0.5
+          done
+          host health
+          host start
+          host stop
+          wait "$child"
+          host stop
+          if host health; then exit 1; fi
   loan-details-e2e:
     name: Loan details browser verification
     needs: change-scope
-    if: needs.change-scope.outputs.run_quality == 'true'
+    if: needs.change-scope.outputs.run_phase_one == 'true'
     env:
       SHAHAB_BOOKMARK_BASELINE_DIR: /tmp/shahab-bookmark-baseline
       SHAHAB_BOOKMARK_BASELINE_URL: http://127.0.0.1:4175
@@ -151,7 +203,7 @@ jobs:
   profile-live-e2e:
     name: Profile OTP real API browser verification
     needs: change-scope
-    if: needs.change-scope.outputs.run_quality == 'true'
+    if: needs.change-scope.outputs.run_phase_one == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     services:
