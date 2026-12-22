@@ -523,8 +523,13 @@ class SessionV2:
                 await self._renew(route)
                 policy, remaining = self.scope.check(route, starting=False)
             require(self.cost + self.prices[route] <= policy.cost_limit)
-            spec = self.runtime.SPECS[route.tool]
-            require(self.runtime.Draft202012Validator(spec.json_schema()).is_valid(args))
+            specs = getattr(self.runtime, "SPECS", None)
+            spec = specs.get(route.tool) if isinstance(specs, dict) else None
+            if spec is None:
+                require(dict(route.arguments) == args)
+            else:
+                validator = getattr(self.runtime, "Draft202012Validator", None)
+                require(validator is not None and validator(spec.json_schema()).is_valid(args))
             self.calls += 1
             self._generation_calls += 1
             self.cost += self.prices[route]
