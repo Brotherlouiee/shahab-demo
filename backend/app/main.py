@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -21,7 +22,10 @@ from .api.middleware import correlation_id_middleware
 from .api.observability import OperationalMetrics, operational_observability_middleware
 from .api.timing import development_timing_middleware
 from .api.transport import transport_hardening_middleware
+from .api.v1.adviser import AdviserRead
+from .api.v1.adviser import router as adviser_router
 from .api.v1.router import router as api_v1_router
+from .application.tunnel_session import AdviserTunnel
 from .core.config import AppEnvironment, Settings, get_settings
 from .core.dependencies import get_questionnaire_configuration
 from .core.logging import configure_logging
@@ -58,16 +62,26 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
             Redis.from_url(app.state.settings.redis_url_value, decode_responses=True)
         )
     app.state.questionnaire_session_cache = cache
+    server = None
     try:
+        binding = getattr(app.state, "adviser_read", None)
+        if isinstance(binding, AdviserRead):
+            tunnel = AdviserTunnel()
+            app.state.adviser_tunnel = tunnel
+            server = asyncio.create_task(tunnel.serve(binding.runtime))
+            app.state.adviser_server = server
         yield
     finally:
+        if server is not None:
+            server.cancel()
+            await asyncio.gather(server, return_exceptions=True)
         if cache is not None:
             cache.close()
         if engine is not None:
             engine.dispose()
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, adviser_read: AdviserRead | None = None) -> FastAPI:
     """Compose the API without importing domain, ORM, or feature implementation code."""
     active_settings = settings or get_settings()
     logger = configure_logging(active_settings.log_level)
@@ -112,6 +126,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     app.include_router(api_v1_router, prefix=active_settings.api_v1_prefix)
+    if active_settings.environment in (AppEnvironment.LOCAL, AppEnvironment.TEST):
+        app.state.adviser_read = adviser_read
+        app.include_router(adviser_router, prefix=active_settings.api_v1_prefix)
     if active_settings.cors_allowed_origins:
         app.add_middleware(
             CORSMiddleware,
