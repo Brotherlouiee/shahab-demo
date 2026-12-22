@@ -65,10 +65,11 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
     server = None
     try:
         binding = getattr(app.state, "adviser_read", None)
-        if isinstance(binding, AdviserRead):
+        runtime = binding.runtime if isinstance(binding, AdviserRead) else getattr(app.state, "adviser_runtime", None)
+        if runtime is not None:
             tunnel = AdviserTunnel()
             app.state.adviser_tunnel = tunnel
-            server = asyncio.create_task(tunnel.serve(binding.runtime))
+            server = asyncio.create_task(tunnel.serve(runtime))
             app.state.adviser_server = server
         yield
     finally:
@@ -81,7 +82,12 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
             engine.dispose()
 
 
-def create_app(settings: Settings | None = None, *, adviser_read: AdviserRead | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    adviser_read: AdviserRead | None = None,
+    adviser_runtime: object | None = None,
+) -> FastAPI:
     """Compose the API without importing domain, ORM, or feature implementation code."""
     active_settings = settings or get_settings()
     logger = configure_logging(active_settings.log_level)
@@ -128,6 +134,7 @@ def create_app(settings: Settings | None = None, *, adviser_read: AdviserRead | 
     app.include_router(api_v1_router, prefix=active_settings.api_v1_prefix)
     if active_settings.environment in (AppEnvironment.LOCAL, AppEnvironment.TEST):
         app.state.adviser_read = adviser_read
+        app.state.adviser_runtime = adviser_runtime
         app.include_router(adviser_router, prefix=active_settings.api_v1_prefix)
     if active_settings.cors_allowed_origins:
         app.add_middleware(
