@@ -149,7 +149,7 @@ class AdviserTunnel:
             and read.session.bank.read_contract is not None
             and not self.opened
         ):
-            route, = read.session.prices
+            (route,) = read.session.prices
             posts.append(
                 dict(
                     bank_id=read.bank,
@@ -193,12 +193,15 @@ class AdviserTunnel:
 
     async def close(self) -> dict[str, Any]:
         read = self.pending
-        if not read or not read.task:
+        if not read:
+            return dict(status="no_active_get")
+        task = read.task
+        if task is None:
             return dict(status="no_active_get")
         if not self.opened:
             return dict(status="no_active_get")
         read.commands.put_nowait(None)
-        await asyncio.shield(read.task)
+        await asyncio.shield(task)
         if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
             raise Denied("incomplete")
         return dict(
@@ -224,14 +227,17 @@ class AdviserTunnel:
             or not _json_value(args)
         ):
             raise Denied("scope")
-        route, = read.session.prices
+        (route,) = read.session.prices
         if tool != route.tool or args != dict(route.arguments):
             raise Denied("scope")
+        task = read.task
+        if task is None:
+            raise Denied("inactive")
         reply = asyncio.get_running_loop().create_future()
         read.commands.put_nowait((read.session.prefix + tool, args, reply))
         result = await read.wait_for(reply)
         read.commands.put_nowait(None)
-        await asyncio.shield(read.task)
+        await asyncio.shield(task)
         if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
             raise Denied("incomplete")
         return dict(
