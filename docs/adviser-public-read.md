@@ -26,12 +26,43 @@
 
 |مسیر|وضعیت فعلی|حدود|
 |---|---|---|
-|پروفایل محلی shahab-local.yaml → Backend فاز ۲ / SessionV2|EXPERIMENTAL_CANDIDATE؛ از نظر ایستا نامزد معتبر، پذیرش زنده مجدد UNKNOWN|پذیرش این نامزد مشخص: گردشگری، خواندن عمومی GET، محیط LOCAL و کنترل‌های موجود؛ شاهد پذیرش تولید، POST یا سایر بانک‌ها نیست. این محدودیت به دامنه پذیرش همین نامزد مربوط است، نه ممنوعیت توسعه یا آزمون مجاز پروفایل سایر بانک‌ها.|
+|پروفایل محلی shahab-local.yaml → Backend فاز ۲ / SessionV2، نامزد T20|APPROVED_FOR_CONTROLLED_GET_CANDIDATE؛ PENDING_OWNER؛ پذیرش زنده مجدد UNKNOWN|تأیید کنترل‌شده GET گردشگری در LOCAL، نه پذیرش تولید، POST یا سایر بانک‌ها. تا انتخاب مالک و تطبیق پروفایل مؤثر، راه‌اندازی نامزد جدید مجاز نیست.|
+|نامزد پیشین shahab-local.yaml → Backend فاز ۲ / SessionV2|HISTORICAL / ROLLBACK_REFERENCE (پس از انتخاب مالک)؛ EXPERIMENTAL_CANDIDATE تاریخی؛ از نظر ایستا نامزد معتبر، پذیرش زنده مجدد UNKNOWN|پذیرش این نامزد مشخص: گردشگری، خواندن عمومی GET، محیط LOCAL و کنترل‌های موجود؛ شاهد پذیرش تولید، POST یا سایر بانک‌ها نیست. این محدودیت به دامنه پذیرش همین نامزد مربوط است، نه ممنوعیت توسعه یا آزمون مجاز پروفایل سایر بانک‌ها.|
 |مسیر عملیاتی پذیرفته‌شده|NOT_ESTABLISHED|پس از پذیرش زنده مستقل، ثبت نسخه و تأیید مالک قابل تعیین است. خودکار به وضعیت Operational ارتقا نمی‌یابد.|
 |مسیر تولیدی|NOT_ESTABLISHED|نیازمند معماری و قبول مستقل تولید؛ هویت و سیاست واقعی Backend و مسیر اجرایی مستقل از فروشنده مدل/تونل.|
 |مسیرهای قبلی PR24/PR27 و manifest دستی|HISTORICAL / RETIRED_FOR_OPERATIONAL_USE|حفظ شواهد تاریخی و استفاده محدود در مأموریت رگرسیون مجازِ جداگانه؛ نه راه‌اندازی مسیر محصول.|
 
-**نسخه‌ها و شواهد نامزد فعلی** (نتیجه ممیزی ایستا M02-T02 و M01؛ نه ادعای نصب تازه یا اجازه راه‌اندازی در این مأموریت):
+**نامزد جدید T20 برای بازبینی و انتخاب مالک (T21، ۲۴ دسامبر ۲۰۲۶).** هویت فنی در ۱۲ سناریوی کنترل‌شده پذیرفته شده است؛ وضعیت `APPROVED_FOR_CONTROLLED_GET_CANDIDATE` و هنوز LIVE_NOT_VERIFIED / ACTIVATION_PENDING_OWNER است. این ثبت به معنای انتشار عملیاتی نیست. نامزد قبلی تا تصمیم مالک در وضعیت موجود باقی می‌ماند و پس از انتخاب نامزد جدید صرفاً مرجع تاریخی و بازگشت خواهد بود.
+
+|جزء|هویت نامزد آزموده‌شده T20|حدود|
+|---|---|---|
+|کلاینت تونل|OpenAI tunnel-client v0.0.20؛ git sha c2144b0904980bcbae2636cdca4f4167e9818e0b؛ مسیر همان C:\Tools\tunnel-client\tunnel-client.exe|باینری و نوع انتقال موجود بدون تغییر.|
+|پروفایل تونل|نام رسمی %APPDATA%\tunnel-client\shahab-local.yaml؛ config_version=1؛ SHA-256 پیشنهادی `0d8ad07f26d1a4315edf928a36b6340cf6f599a7d582a626302e34c4c6602537`|نسخه پیشنهادی تا تأیید مالک فعال نمی‌شود؛ SHA-256 قبلی `44e6d43b98ff9c37c80fbe72e1ef46628f7751237bfe85c0d925096d1bf52303` برای بازگشت محفوظ است. شناسه تونل و مرجع فایل اعتبارنامه همان مقادیر خصوصی قبلی؛ مقدار کلید و محتوای YAML در Git ممنوع.|
+|Backend T20|Commit `0b0a8e52596b19ac933b2da9b02b9f0af106c528`؛ والد T19 `25a0fdb5d662731f0066c196f5ba53d9ed3e528a`؛ شاخه fix/m03-t18-r2-backend|محتوای واقعی فایل ناشر در Git (LF): `d6ff87ef455b086f8cf52afde5d901b697c7ba0fdbceae0d7f863979bc1c4168`؛ نسخه آزموده Windows: `27659da77a61293bcaace8fb2092fc1eb2a332ec592b3463265060970cda22eb`؛ درخت ۱۱۸ فایل Python backend/app: `7309496bd1a31b46897ba05b16e9835589fddb2edc762744c880ef429f651d78`. هویت هر دو Commit محلی است؛ انتشار این سند به معنای Push/Merge آنها نیست.|
+|Runtime و Launcher|MCP Commit `a7cf32d2026765df5c746b3f1a6163ec879d42c7`؛ هویت کامل نامزد در SHA-256 `a83af81414d62c349a07c7c851833d5b26656b2b83c4674eee98239e9a3c2118`|همان کد و بسته آزموده‌شده T19/T20؛ جدول pin زیر بخشی از هویت نامزد است.|
+|Python و SDK|Python 3.12.10؛ MCP SDK 2.3.0؛ venv و base-test-dependencies نامزد، مطابق مسیرهای بخش ۳|استفاده از Python پایه یا Runtime قبلی به جای نامزد مجاز نیست.|
+|Wheel و manifest و lock|Core 0.2.7.dev15؛ Wheel `1525aad99f4f036f87cdc9b166d61d8d1b2086d2ee843091347f5b3efbefff03`؛ manifest `9f51d1c22c62f1909842ae40515dfb3c05fc1f7b75c769e5e49f7d30e9ea79f2`؛ Lock `b7c8583d125453e9a9245fc2f2f3063363514f7ba66191755b41afb66c96fa27`|هویت به هش است، نه صرفاً شماره نسخه؛ verifier رسمی در محیط کنترل‌شده موفق شد. manifest به‌تنهایی مجوز عملیاتی نیست.|
+|پروفایل بانک گردشگری|tourism-mcp-g05/config/bank_profile.json؛ SHA-256 `c1d95be8e5006d6e94cf4bed1a7a928893053a1eea8b3bfa9bd4b804c4297b72`|هش مستقل از پروفایل تونل؛ فقط دامنه عمومی GET گردشگری.|
+|فایل انتشار خصوصی|فایل shahab-tourism-get-approval.json در adviser-private نامزد؛ SHA-256 مستقل `bc6a9d72f8a7bd8675a82a92c6f1f59fb28d6007553e83474f6f6b6790f3ad52`؛ مرجع `SHAHAB-M03-T20-OWNER-APPROVAL-01`|فایل خصوصی در Git قرار نمی‌گیرد و به manifest دستی نشست تبدیل نمی‌شود؛ صرفاً نشر چهار scope مصوب از ناشر مورد اعتماد Backend، با تطبیق هویت و binding داخلی SessionV2.|
+
+هویت pin فایل‌های اجرایی MCP (SHA-256 بایت‌های آزموده‌شده؛ همگی در زیرپوشه mcp core/scripts):
+
+|فایل|هش|
+|---|---|
+| `unified_local_runtime.py` | `00197bd709695a7d2b00b91c97dbe236f6ab4f912990b709706ac6be93d627c2` |
+| `local_mission_server.py` | `4edc850cc9c41d96620716ddc301edbf49a1d041fabeeca5d37f63afe8d13457` |
+| `public_get_session.py` | `85ca5cf766ab00ee80f2e76a98c7256429d3274ed6856b93b874a7a5af26b202` |
+| `mission_catalog.py` | `f57b85846547732e3c8aeac129cdd44a8a4e0595c25f447e4350d670400de68f` |
+| `independent_mcp_launcher.py` | `d1179ebf300bd23c1c4ee64687f4903075e42d72853b1ee4fb7c4650abaa7648` |
+| `run_post_candidate.py` | `70b9cfe9d5967f589738100af581d68ff2472430243d1d0bf7087121de187dee` |
+| `test_host_authority.py` | `fd6e7d2f35235bb6b96119dee2e06bdbb9ab5539773cdae348b69a8669b25925` |
+| `post_candidate.py` | `d0772718e0a64ea724df027b265e0fcb982e420cb7a4fece8b20fb10baaacd9d` |
+
+حدود این مصوبه T20: بانک tourism؛ فقط GET در www.tourismbank.ir، query=none، parent_evidence=same_session. سه catalog scope: service_details از services در /fa/sis_products_services/ و /fa/general_content/؛ read_document از documents در /fa/cdk/func/getFile/file_ctp_id/602/؛ یک selected scope: read_page از digital_systems در /fa/sis_products_services/. همان مرجع تصویب بالا در هر چهار scope؛ انتخاب ابزار، آرگومان، reference معتبر، مقصد و کفایت با ایجنت است. سقف‌های نامزد ثابت: ۲۰۰ فراخوانی، ۲۰۰ درخواست، ۱۰۰ میلیون بایت رمزگشایی، ۴ میلیون بایت هر پاسخ، ۶۰ ثانیه نشست، ۲۰۰ هزینه، ۱۰ تمدید، ۳۶۰۰ ثانیه اختیار، cache TTL و redirect صفر هنگام نشست. این محدودیت‌ها سیاست عمومی Discovery یا سایر بانک‌ها نیستند. POST و پذیرش تولیدی و زنده هنوز احراز نشده‌اند.
+
+**سوابق تاریخی نسخه پیشین (حفظ برای داوری و بازگشت؛ نه مشخصات جدید راه‌اندازی):**
+
+**نسخه‌ها و شواهد نامزد پیشین در ممیزی M02-T02 (تاریخی)** (نتیجه ممیزی ایستا M02-T02 و M01؛ نه ادعای نصب تازه یا اجازه راه‌اندازی در این مأموریت):
 
 |جزء|نسخه / مرجع مشاهده‌شده|محدودیت|
 |---|---|---|
@@ -53,9 +84,31 @@
 
 ۲. فایل محلی واقعی %APPDATA%\tunnel-client\shahab-local.yaml باید موجود باشد و هش آن با نامزدِ پذیرفته‌شده تطبیق یابد. برای بررسی صرفاً متادیتا، مالک می‌تواند در مرحله اجرای مجاز از Test-Path و Get-FileHash -Algorithm SHA256 استفاده کند. محتوای کامل فایل، env یا کلید در گفتگو، Git، لاگ عمومی یا رسید منتشر نشود. مقدار کلید از مرجع خصوصی موجود خوانده می‌شود؛ نباید آن را در خط فرمان یا پیام دوباره وارد کرد.
 
+در انتخاب نامزد T20 توسط مالک، هش پروفایل پیشنهادی بخش ۲ مستقل از هش پروفایل بانک و فایل انتشار است. انتشار این سند، جایگزینی پروفایل خصوصی یا اجرای تونل را خودکار نمی‌کند؛ تا تأیید مالک و تطبیق نسخه مؤثر هر سه مرجع، فعال‌سازی BLOCKED است. از نسخه قبلی و هش آن برای بازگشت نگهداری شود. بازگشت فقط با تصمیم مالک، تطبیق مرجع رسمی و بازگرداندن پروفایل و artifact سابق، سپس فرمان واحد بخش ۴ و گیت‌های بخش ۶ انجام می‌شود؛ بدون بازپخش درخواست مبهم.
+
 ۳. در کنترل کامل، مسیرهای مؤثر داخل پروفایل نامزد باید با هویت Runtime/Backend و میزبان مطابقت داده شوند. فرمان دقیق Python و آرگومان‌هایش در پروفایل موجود است و **نباید به شکل فرمان دوم مستقل در این راهنما یا shell دوباره‌نویسی شود.** برای تشخیص خطا، شکل مورد انتظار تنظیم مشاهده‌شده به‌صورت زیر ثبت می‌شود (این فهرست مشخصات است، نه فرمان اجرا):
 
-|فیلد|مقدار مورد انتظار نامزد|
+|فیلد|مقدار مورد انتظار نامزد T20 پس از تصویب مالک|
+|---|---|
+|ریشه نامزد آزموده‌شده|E:\SHAHAB-MCP\isolated-r3-t18-20261224؛ همه مسیرهای نسبی این جدول زیر همین ریشه هستند و پیش از اجرا دوباره تطبیق داده شوند.|
+|نوع انتقال MCP|STDIO، کلاینت تونل فرایند فرزند Backend را با فرمان اصلی پروفایل اجرا می‌کند.|
+|Python|r3-venv/Scripts/python.exe، با -I -B؛ نه Python پایه.|
+|entrypoint|demo/scripts/phase2_tunnel_host.py|
+|runtime-scripts|mcp/mcp core/scripts|
+|runtime-site-packages|r3-venv/Lib/site-packages|
+|runtime-base-site-packages|base-test-dependencies؛ همان مجموعه آزموده‌شده، بدون جایگزینی حدسی.|
+|Wheel / manifest / Lock|به‌ترتیب mcp/mcp core/dist/shahab_mcp_core-0.2.7.dev15-py3-none-any.whl، mcp/mcp core/reports/POST-READ-UNIFIED/wheel-0.2.7.dev15-manifest.json، mcp/mcp core/requirements-0.2.7.dev15.lock؛ هش‌ها در بخش ۲.|
+|adviser-profile|mcp/tourism-mcp-g05/config/bank_profile.json|
+|adviser-private|t20-owner-private در ریشه نامزد؛ مسیر فایل خصوصی انتشار در همین پوشه؛ بدون افشای محتوا یا اعتبارنامه.|
+|adviser-publication و adviser-publication-sha256|دو آرگومان واقعی ناشر (`--adviser-publication` و `--adviser-publication-sha256`)؛ فایل مصوب بخش ۲ و digest مستقل `bc6a9d72f8a7bd8675a82a92c6f1f59fb28d6007553e83474f6f6b6790f3ad52`. نبود هر دو، رفتار پیشین بدون scope؛ نبود یکی یا مغایرت هش/هویت/اختیار، رد انتشار.|
+|حالت Backend|--without-state-backends و --local-owner-20q مطابق نامزد LOCAL؛ بدون state backend، هویت آزمایشی محدود و نه هویت تولیدی.|
+|Host و پورت Backend|127.0.0.1:8770 طبق پروفایل موجود، بدون فرایند دوم.|
+|حالت discovery|--discovery-only در فرمان نامزد نباید وجود داشته باشد.|
+|درگاه سلامت Tunnel|127.0.0.1:0، همان سازوکار فعلی؛ پورت واقعی اعلان‌شده، نه پورت تاریخی.|
+
+**جدول تاریخی مسیرهای نسخه قبلی (فقط شواهد مبنا و بازگشت؛ نه راه‌اندازی جدید):**
+
+|فیلد|مقدار مورد انتظار نامزد پیشین (تاریخی)|
 |---|---|
 |نوع انتقال MCP|STDIO، کلاینت تونل فرایند فرزند Backend را با فرمان اصلی پروفایل اجرا می‌کند.|
 |Python|E:\shahab-mcp\live-pr26-public-content-fix\.venv\Scripts\python.exe، با -I -B؛ نه Python پایه به‌عنوان مفسر اصلی|
