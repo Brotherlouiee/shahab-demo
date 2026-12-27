@@ -26,7 +26,7 @@
 
 |مسیر|وضعیت فعلی|حدود|
 |---|---|---|
-|پروفایل محلی shahab-local.yaml → Backend فاز ۲ / SessionV2، DEV17 Linux اصفهان (P05)|OWNER_APPROVED_EXACT_C02؛ PROFILE_SELECTION / OWNER_STARTUP_PENDING؛ LIVE_PENDING|فقط یک درخواست طبیعی فهرست شعب عمومی بانک گردشگری در شهر اصفهان، کد استان ۴ و شهر ۱۰۶، POST خواندنی با اختیار C02 مصوب. اعتبار انتشار تا ۱۵:۴۸:۵۸ تهران؛ هیچ فعال‌سازی پیش از تأیید دقیق پروفایل و راه‌اندازی مالک.|
+|پروفایل محلی shahab-local.yaml → Backend فاز ۲ / SessionV2، DEV17 Linux اصفهان (P05)|OWNER_APPROVED_EXACT_C02؛ PROFILE_SELECTION / OWNER_STARTUP_PENDING؛ LIVE_PENDING|فقط یک درخواست طبیعی فهرست شعب عمومی بانک گردشگری در شهر اصفهان، کد استان ۴ و شهر ۱۰۶، POST خواندنی با اختیار C02 مصوب. اعتبار انتشار تا ۱۶:۴۳:۳۵ تهران؛ هیچ فعال‌سازی پیش از تأیید دقیق پروفایل و راه‌اندازی مالک.|
 |پروفایل محلی shahab-local.yaml → Backend فاز ۲ / SessionV2، DEV19 اصلاح Sitemap و News|WINDOWS TARGETED LIVE PASS؛ ACTIVE UNTIL OWNER HANDOFF / ROLLBACK_REFERENCE|فقط آزمون انجام‌شده دو اصلاح GET خواندنی گردشگری. تا توقف و انتخاب دقیق مالک دست‌نخورده، بعد از آن فقط مرجع بازگشت.|
 |پروفایل محلی shahab-local.yaml → Backend فاز ۲ / SessionV2، DEV17 نهاییِ اتصال امضا و ادامه‌پذیری|HISTORICAL / ROLLBACK_REFERENCE؛ P04 WINDOWS PASS|مصوبه مالک ساعت ۲۲:۱۰:۵۹ تهران، شش مسیر بررسی‌شده در جدول جاری پایین؛ در هر زمان فقط یک پروفایل، انتخاب و توقف/راه‌اندازی دستی توسط مالک. هیچ دسترسی اضافه یا تغییر فاز یک.|
 |پروفایل DEV17 POST گردشگری پیشین|HISTORICAL / ROLLBACK_REFERENCE؛ LIVE_POST_SCENARIO_PASS|شاهد زنده ۲۰ شعبه، ۱۲۰ فیلد، ۳ HTTP 200/TLS و تسویه و پاک‌سازی؛ بازگشت فقط با تصمیم مالک.|
@@ -39,18 +39,18 @@
 |مسیر تولیدی|NOT_ESTABLISHED|نیازمند معماری و قبول مستقل تولید؛ هویت و سیاست واقعی Backend و مسیر اجرایی مستقل از فروشنده مدل/تونل.|
 |مسیرهای قبلی PR24/PR27 و manifest دستی|HISTORICAL / RETIRED_FOR_OPERATIONAL_USE|حفظ شواهد تاریخی و استفاده محدود در مأموریت رگرسیون مجازِ جداگانه؛ نه راه‌اندازی مسیر محصول.|
 
-**نامزد بعدی برای پذیرش بومی Linux در P05: DEV17 اصفهان، انتشار C02 دقیق مصوب مالک ساعت ۱۵:۰۳ تهران ۲۷ دسامبر ۲۰۲۶.**
+**نامزد بعدی برای پذیرش بومی Linux در P05: DEV17 اصفهان، انتشار C02 دقیق تمدیدشده مصوب مالک ساعت ۱۵:۴۴ تهران ۲۷ دسامبر ۲۰۲۶.**
 
-این انتخاب برای احراز اجرای واقعی همان DEV17 در Linux است؛ نه تغییر Core، معماری، پروفایل منبع، نسخه تولیدی یا فاز یک. پنج آزمون واقعی cgroup v2 موفق؛ ۱۰۳ وابستگی دقیق نصب و pip check موفق؛ venv واقعی با مفسر CPython 3.12.10 و Wheel نصب‌شده DEV17 احراز شد. ناشر دقیق و رد digest نامصوب در آزمون آفلاین موفق؛ رگرسیون‌های مرتبط در مرجع خصوصی ثبت می‌شوند. آزمون زنده هنوز احراز نشده است.
+این انتخاب برای احراز اجرای واقعی همان DEV17 در Linux است؛ نه تغییر Core، معماری، پروفایل منبع، نسخه تولیدی یا فاز یک. پنج آزمون واقعی cgroup v2 موفق؛ ۱۰۳ وابستگی دقیق نصب و pip check موفق؛ venv واقعی با مفسر CPython 3.12.10 و Wheel نصب‌شده DEV17 احراز شد. ناشر دقیق تمدیدشده و رد digest نامصوب در آزمون آفلاین موفق. ۴۶ رگرسیون مرتبط Linux موفق و دو آزمون فقط Windows مستثنا شدند: اصلاح فقط fixture reclaim (کامیت خصوصی `e2c44fc770c7530767fb8aefed5781be51594eae`) با تفکیک فشار دیسک از مهلت HTTP، همان ۱۲۸MiB و ۱۹۲MiB فشار واقعی، ۲۰۷ رخداد memory.max، صفر OOM، تسویه و پاک‌سازی کامل؛ کنترل‌های منفی OOM و deadline/cancel نیز موفق. Core، Wheel و محدودیت‌های محصول بدون تغییر. آزمون زنده هنوز احراز نشده است.
 
 |هویت نامزد Linux|مقدار|
 |---|---|
 |Core ثابت|سورس خصوصی `87b1937a5492c09bfe9b2a8734c96e795e3a6338`؛ Wheel `a76ea5ca8fdeff451937c393f246f54e20caf27fd24079be59910e5c3ef12b91`؛ Manifest `e6a9a0b8c590c70dcae189a0fe275aae78633064316b91fddb815139cd5e03f7`؛ Lock `849c141d58a184baf5b4786ad3b8efdc25566ef8be3d0062fa11f91e5fc597a3`.|
-|Backend خصوصی|کامیت `93e102dfd4338c0bec2299bf8ebec26e324b5075`؛ app SHA-256 `8d241df8fa69edc8376db53a0269e253decaa44f693652ee29fc2f653a8882fe` بدون تغییر؛ ناشر SHA-256 `b2d3e75895df69859bc01995318b99b5ce7fdedd80be648d71385d97edc5f95a` فقط pin مصوب.|
-|انتشار و C02| `SHAHAB-P05-DEV17-LINUX-ISFAHAN-OWNER-REVIEW-20261227`، SHA-256 `d3c4545ce36ab0b06758b406d59f28e85379a3c37c6af6a1533040c285e4c536`؛ کد استان ۴ و شهر ۱۰۶؛ یک فراخوانی، سه درخواست عمومی خواندنی، سه MB، یک واحد هزینه، بدون Redirect؛ worker یک GiB و swap صفر با backend بومی linux_cgroup_v2. expiry دقیق `2026-12-27T12:18:58.980112+00:00`؛ پس از انقضا فعال‌سازی/ارسال ممنوع و مجوز جدید لازم است.|
+|Backend خصوصی|کامیت `1b3e0516734fb48ec361a06df5dadaa7cd24be17`؛ app SHA-256 `8d241df8fa69edc8376db53a0269e253decaa44f693652ee29fc2f653a8882fe` بدون تغییر؛ ناشر SHA-256 `2df70ad037a08070eebaf8713c3fc9dae44f4ff56e5be7dc6dfada0e1da109a9` فقط pin مصوب.|
+|انتشار و C02| `SHAHAB-P05-DEV17-LINUX-ISFAHAN-OWNER-REVIEW-20261227-R2`، SHA-256 `2eb3f62abea4ffef60e70b4643bee2768ad8a949ff211b2bf9f8bb2fff6a6db3`؛ کد استان ۴ و شهر ۱۰۶؛ یک فراخوانی، سه درخواست عمومی خواندنی، سه MB، یک واحد هزینه، بدون Redirect؛ worker یک GiB و swap صفر با backend بومی linux_cgroup_v2. expiry دقیق `2026-12-27T13:13:35.905947+00:00`؛ پس از انقضا فعال‌سازی/ارسال ممنوع و مجوز جدید لازم است.|
 |پروفایل منبع|SHA-256 `f77616be38afb6993fb1186264acb99a502847f2fdc7d9694bd989bbfea83f9b`، عین پروفایل تاریخی POST گردشگری.|
-|پروفایل تونل و اجرای Linux|پیشنهاد YAML `fc866eb1a8510f2d415d2028fce1bc55df0113ec5a4953776612b09a80cb75fe` و اسکریپت راه‌اندازی فقط در همان فرمان فرزند `46437d578c0a62f44f094622f63524352d2b843de18f8af80fed8f9afb0adf11`؛ تنها mcp.commands[0].command تغییر کرده و ساختار YAML و نحو shell بررسی شدند؛ صرفاً پس از تأیید دقیق مالک.|
-|محافظت مستقل|بسته انتشار/پروفایل منبع asset `951957833`، SHA-256 `ef4d7c39b5800f0bcb34d56d7d0da3798a41f858787cb4d1927ae3f52f08983f`؛ نسخه نهایی پیشنهادی R3 فقط دو فایل اجرای Linux asset `951985080`، SHA-256 `ca25e9e93d46ba812afc0c6cb2b1418fa51cdfcf793f4882ae976af68a7a202f`؛ هر دو بازدریافت و بررسی شدند، R3 جایگزین فقط اعضای راه‌اندازی R1 است. فایل خصوصی یا رمز خام در سند وجود ندارد.|
+|پروفایل تونل و اجرای Linux|پیشنهاد YAML `2d0c396e31cf82fd556c61775bb456486d31312bfebb10483768790edacbae05` و اسکریپت راه‌اندازی فقط در همان فرمان فرزند `6b0ff6f5fb5ceff65fbfcd8b69c5dce8670798d736874fb27e9ef2cacb20481c`؛ تنها mcp.commands[0].command تغییر کرده و ساختار YAML و نحو shell بررسی شدند؛ صرفاً پس از تأیید دقیق مالک.|
+|محافظت مستقل|پروفایل منبع بدون تغییر در بسته تاریخی asset `951957833` محفوظ است؛ بسته فقط سه عضو یکتای انتشار تمدیدشده و R4 asset `952094356`، SHA-256 `e3fb3c030810f8ab5056b341153235716bba80423128940b190c4f94d888b330`؛ بازدریافت و بررسی مستقل موفق. R1/R3 قدیمی فقط شواهد تاریخی و غیرقابل انتخاب‌اند. فایل خصوصی یا رمز خام در سند وجود ندارد.|
 |بازگشت|DEV19 Windows در فایل فعال با هش `fea6a1b7e292c0968a6bf0eadc84eed4e9b912fbc58005f65c7f3c614c8d38f7` تا تأیید و توقف مالک محفوظ می‌ماند؛ فقط همان نسخه دقیق با تصمیم مالک برای بازگشت.|
 
 **نامزد تاریخی DEV19 اصلاح محدود P04 (Windows)؛ شاهد زنده موفق، مرجع بازگشت پس از انتخاب Linux.**
@@ -215,7 +215,7 @@
 |میزبان و مسیر|Ubuntu WSL2 موجود، محیط موقت `E:\SHAHAB-P05-LINUX-20261227`؛ Backend از checkout خصوصی `backend-candidate/scripts/phase2_tunnel_host.py` و Runtime از checkout ثابت DEV17 `mcp-durable-composition-worktree/mcp core/scripts`. هیچ کد فاز یک یا پورت تازه.|
 |Python|نسخه CPython مستقل 3.12.10 روی E، venv استاندارد `venv-r2` با -I -B، Wheel DEV17 در خود venv؛ ۱۰۳ وابستگی دقیق در پایه خصوصی همان محیط E؛ pip check موفق؛ قفل و شناسه‌ها در [مرجع خصوصی P05](https://github.com/Brotherlouiee/shahab-phase2-recovery/tree/checkpoint/p05-acceptance/reports/P05).|
 |Host و کنترل منابع|فرزند همان تونل از طریق WSL، واحد موقت و قابل جمع‌آوری systemd با نام `shahab-p05-linux-live-r1`، کاربر غیر root، Delegate و controller subgroup؛ ظرفیت واقعی میزبان ۲ GiB برای Worker و overhead، swap صفر؛ اختیار Worker یک GiB طبق C02، بدون تغییر محدودیت محصول. پس از توقف دستی، نبود فرایند Backend/واحد موقت و رزرو باز احراز شود.|
-|نشر و پروفایل|`private-isfahan-linux-review/profile.json`، `publication.approved.json`، `shahab-local.yaml.r3.review` و `run-linux-host-r3.sh`؛ هش‌های بخش ۲. اجرای اسکریپت فقط به‌عنوان فرزند فرمان واحد پروفایل؛ نه راه‌اندازی مستقل.|
+|نشر و پروفایل|`private-isfahan-linux-review-r2/profile.json`، `publication.approved.json`، `shahab-local.yaml.r4.review` و `run-linux-host-r4.sh`؛ هش‌های بخش ۲. اجرای اسکریپت فقط به‌عنوان فرزند فرمان واحد پروفایل؛ نه راه‌اندازی مستقل.|
 |انتقال|همان Tunnel ID و کلید، همان رابط Backend و پورت 8770؛ فقط مسیر فرزند از Windows به WSL تغییر می‌کند. پس از توقف دستی و احراز نبود فرایند یا شنونده متعارض، فقط نسخه دقیق مصوب جایگزین شود. در صورت عدم احراز دسترسی/forwarding موجود، BLOCKED؛ هیچ تغییر خودکار شبکه یا مسیر موازی.|
 
 **جدول تاریخی نامزد DEV19 اصلاح Sitemap و News (۲۷ دسامبر ۲۰۲۶؛ مرجع بازگشت پس از انتخاب Linux).**
