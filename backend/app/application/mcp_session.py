@@ -54,6 +54,15 @@ class PublishedBank:
     signing: bytes | None = None
     # Trusted P16 store configuration, never supplied by a tool.
     durable: bytes | None = None
+    # Signed reusable publication policy; not itself an execution grant.
+    request_policy: bytes | None = None
+    publication_digest: str | None = None
+    # Stable publication identity for existing authenticated durable checkpoint
+    # linkage. Execution always compares the fresh request's binding below.
+    publication_identity: str | None = None
+
+    def continuation_binding(self) -> str:
+        return self.publication_identity or self.binding()
 
     def binding(self) -> str:
         data = dict(
@@ -79,6 +88,11 @@ class PublishedBank:
             data["signing"] = sha256(self.signing).hexdigest()
         if self.durable is not None:
             data["durable"] = sha256(self.durable).hexdigest()
+        if self.request_policy is not None:
+            data["request_policy"] = sha256(self.request_policy).hexdigest()
+            data["publication_digest"] = self.publication_digest
+        if self.publication_identity is not None:
+            data["publication_identity"] = self.publication_identity
         return sha256(encoded(data)).hexdigest()
 
 
@@ -93,6 +107,9 @@ class ReceiptV2:
     audit_digest: str
     settled: bool
     completed: bool
+    c02_assessment_sha256: str | None = None
+    c02_budget: Mapping[str, int] | None = None
+    publication_identity: str | None = None
 
 
 def require(condition: object) -> None:
@@ -724,7 +741,7 @@ class SessionV2:
                 try:
                     previous = runtime.parse(store.cipher.decrypt(self.resume_token.encode("ascii")))
                     require(set(previous) == {"actor", "bank", "continuation", "session", "run", "delivered"})
-                    require(previous["actor"] == actor and previous["bank"] == bank.binding())
+                    require(previous["actor"] == actor and previous["bank"] == bank.continuation_binding())
                     require(type(previous["delivered"]) is int and previous["delivered"] >= 0)
                     require(all(UUID(hex=previous[k]).hex == previous[k] for k in ("continuation", "session", "run")))
                     binding_data.update(
@@ -1537,7 +1554,7 @@ class SessionV2:
             require(payload["rows"][prior : delivery["offered"]] == rows)
             token = dict(
                 actor=bound.actor,
-                bank=self.bank.binding(),
+                bank=self.bank.continuation_binding(),
                 continuation=bound.continuation,
                 session=bound.session,
                 run=host.p["run_id"],
@@ -1725,6 +1742,9 @@ class SessionV2:
                             self.runtime.get.authority.digest(host.audit),
                             settled,
                             completed,
+                            self.bank.c02_assessment_sha256 if self.bank.publication_identity is not None else None,
+                            dict(self.bank.c02_limits or {}) if self.bank.publication_identity is not None else None,
+                            self.bank.publication_identity,
                         )
                     )
                     if not (renewing and settled and not host.requests and not self.failed):

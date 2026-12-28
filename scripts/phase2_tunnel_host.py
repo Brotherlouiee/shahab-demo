@@ -10,6 +10,7 @@ import site
 import sys
 import tempfile
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
@@ -55,6 +56,7 @@ def _published_bank(
     owner_approval_ref: str | None = None,
 ):
     """Publish the actual evaluated C02 grant, never a self-approved digest."""
+    from backend.app.accounts.public_read import c02_assessment_valid, c02_limits_valid, reviewed_request_policy
     from backend.app.application.mcp_session import PublishedBank
 
     runner = runtime.get.runner
@@ -144,38 +146,18 @@ def _published_bank(
     elif seed is not None or profile.get("read_contracts") or signing is not None or durable is not None:
         raise ValueError("unapproved read contract")
     assessment = approved["c02_assessment"]
-    fields = {"policy", "complexity", "risk", "information_need", "evaluation_basis", "request_class"}
-    if (
-        not isinstance(assessment, dict)
-        or set(assessment) != fields
-        or assessment["policy"] != "ADR-RAG-10"
-        or any(not isinstance(assessment[k], str) or not assessment[k].strip() for k in fields)
-    ):
+    if not c02_assessment_valid(assessment):
         raise ValueError("evaluated C02 assessment is required")
     limits = approved["limits"]
-    required = {
-        "requests",
-        "calls",
-        "decoded_bytes",
-        "seconds",
-        "per_response_bytes",
-        "cost_limit",
-        "renewals",
-        "authority_seconds",
-        "cache_ttl",
-        "max_redirects",
-        "generation_seconds",
-    }
-    if (
-        not isinstance(limits, dict)
-        or set(limits) != required
-        or any(type(v) is not int or v < 0 for v in limits.values())
-        or any(not limits[k] for k in required - {"renewals", "cache_ttl", "max_redirects"})
-        or limits["cache_ttl"] != 0
-        or not limits["generation_seconds"] <= limits["seconds"] <= limits["authority_seconds"]
-        or not 1024 <= limits["per_response_bytes"] <= limits["decoded_bytes"]
-    ):
+    if not c02_limits_valid(limits):
         raise ValueError("invalid evaluated C02 limits")
+    request_policy = None
+    if "c02_request_policy" in approved:
+        # Only the independently signed management path may enable reuse.
+        # Old C02 documents are never converted into reusable authorization.
+        if owner_approval_ref is None:
+            raise ValueError("reusable C02 policy requires a signed publication")
+        request_policy = reviewed_request_policy(approved["c02_request_policy"], limits)
     if (
         approved["status"] != "APPROVED"
         or approved["policy"] != _T20_POLICY
@@ -227,6 +209,8 @@ def _published_bank(
         c02_assessment_sha256=assessment_sha256,
         signing=(json.dumps(signing, sort_keys=True, separators=(",", ":")).encode() if signing is not None else None),
         durable=(json.dumps(durable, sort_keys=True, separators=(",", ":")).encode() if durable is not None else None),
+        request_policy=request_policy,
+        publication_digest=publication_sha256 if request_policy is not None else None,
     )
 
 
@@ -248,7 +232,7 @@ def _profile_https(url, domains):
         return False
 
 
-def _c02_policy(bank, routes, actor_id, tenant, authority_seconds, now, domain):
+def _c02_policy(bank, routes, actor_id, tenant, authority_seconds, now, domain, *, publication_scope=False):
     """C02 grants are evaluated outside the transport; the actual account
     lifetime is a stricter independent control, never extended by publication."""
     from backend.app.accounts.public_read import ReadPolicyV1
@@ -256,7 +240,9 @@ def _c02_policy(bank, routes, actor_id, tenant, authority_seconds, now, domain):
     limits = bank.c02_limits
     if limits is None or not bank.c02_assessment_sha256 or authority_seconds <= 0:
         raise ValueError("evaluated C02 grant unavailable")
-    seconds = min(authority_seconds, limits["authority_seconds"])
+    if publication_scope and bank.request_policy is None:
+        raise ValueError("explicit reusable publication required")
+    seconds = authority_seconds if publication_scope else min(authority_seconds, limits["authority_seconds"])
     if bank.read_contract is not None:
         # The independently reviewed POST publication has an absolute expiry.
         # Its remaining lifetime is a stricter ceiling than account startup or
@@ -297,6 +283,41 @@ def _c02_policy(bank, routes, actor_id, tenant, authority_seconds, now, domain):
         source_permitted=True,
         mcp_binding=bank.binding(),
     )
+
+
+def _issue_c02_request(bank, routes, actor_id, tenant, remaining, now, domain, question, correlation):
+    """Issue fresh request-local C02 authority inside the signed publication."""
+    from backend.app.accounts.public_read import evaluate_request_policy
+
+    if bank.request_policy is None or bank.publication_digest is None:
+        raise ValueError("reusable C02 policy unavailable")
+    assessment, limits = evaluate_request_policy(bank.request_policy, question)
+    # Bind this evaluation to exactly one submission, never the previous grant.
+    digest = sha256(
+        json.dumps(
+            {
+                "policy": sha256(bank.request_policy).hexdigest(),
+                "publication": bank.binding(),
+                "assessment": assessment,
+                "question_sha256": sha256(question.encode()).hexdigest(),
+                "correlation": correlation,
+            },
+            sort_keys=True,
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    request = replace(
+        bank,
+        requests=limits["requests"],
+        decoded_bytes=limits["decoded_bytes"],
+        seconds=limits["seconds"],
+        calls=limits["calls"],
+        c02_limits=limits,
+        c02_assessment_sha256=digest,
+        publication_identity=bank.binding(),
+    )
+    return request, _c02_policy(request, routes, actor_id, tenant, remaining, now, domain)
 
 
 def _trace_callback(bank_id, tool_trace_path):
@@ -690,6 +711,13 @@ def main() -> int:
                 "settled": receipt.settled,
                 "completed": receipt.completed,
             }
+            if receipt.publication_identity is not None:
+                item.update(
+                    sessionId=receipt.session.hex,
+                    publicationIdentity=receipt.publication_identity,
+                    c02AssessmentSha256=receipt.c02_assessment_sha256,
+                    c02Budget=dict(receipt.c02_budget or {}),
+                )
             with receipt_lock, receipts_path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(item, sort_keys=True) + "\n")
                 stream.flush()
@@ -791,11 +819,42 @@ def main() -> int:
                 if (
                     approved_at > now
                     or expires_at <= now
-                    or expires_at > approved_at + timedelta(seconds=bank.c02_limits["authority_seconds"])
+                    or (
+                        bank.request_policy is None
+                        and expires_at > approved_at + timedelta(seconds=bank.c02_limits["authority_seconds"])
+                    )
                 ):
                     raise ValueError("invalid or expired owner publication")
                 remaining = min(remaining, int((expires_at - now).total_seconds()))
-            policy = _c02_policy(bank, routes, actor_id, tenant, remaining, monotonic_ns(), domain)
+            policy = _c02_policy(
+                bank,
+                routes,
+                actor_id,
+                tenant,
+                remaining,
+                monotonic_ns(),
+                domain,
+                publication_scope=bank.request_policy is not None,
+            )
+            issue_request = None
+            if bank.request_policy is not None:
+                # The verified publication's expiry is independent of every
+                # request-specific C02 duration. Account expiry still applies.
+                def issue_request(question, correlation):
+                    current = monotonic_ns()
+                    left = (min(policy.authority_until, policy.consent_until) - current) // 1_000_000_000
+                    return _issue_c02_request(
+                        bank,
+                        routes,
+                        actor_id,
+                        tenant,
+                        min(left, access.remaining(token)),
+                        current,
+                        domain,
+                        question,
+                        correlation,
+                    )
+
             accepted = {route: 1 for route in routes}
             trace_name = (
                 "adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"
@@ -805,7 +864,17 @@ def main() -> int:
             trace_target = TraceTarget(
                 ROOT / "outputs" / trace_name, bank_id, runtime.launcher, Path(__file__).resolve()
             )
-            return bank_id, AdviserRead(policy, accepted, bank, runtime, private, audit, trace_target, claim)
+            return bank_id, AdviserRead(
+                policy,
+                accepted,
+                bank,
+                runtime,
+                private,
+                audit,
+                trace_target,
+                claim if bank.request_policy is None else None,
+                issue_request,
+            )
 
         try:
             if args.adviser_registry is not None:
