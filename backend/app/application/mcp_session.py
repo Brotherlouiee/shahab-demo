@@ -1650,7 +1650,6 @@ class SessionV2:
             route = choices[0]
             args = arguments
             policy, _ = self._authority(route)
-            require(self.cost + self.prices[route] <= policy.cost_limit)
             specs = getattr(self.runtime, "SPECS", None)
             spec = specs.get(route.tool) if isinstance(specs, dict) else None
             if spec is None:
@@ -1662,7 +1661,11 @@ class SessionV2:
                 )
                 require(validator is not None and validator(schema).is_valid(args))
             dispatch_window = self._selected_dispatch_window(route, args)
-            if self._check_available(route, dispatch_window=dispatch_window):
+            needs_renewal = self._check_available(route, dispatch_window=dispatch_window)
+            # Retain generation-denial precedence and do not open a new worker
+            # when the actual request cost authorization is already exhausted.
+            require(self.cost + self.prices[route] <= policy.cost_limit)
+            if needs_renewal:
                 await self._renew(route, dispatch_window=dispatch_window)
                 # No loop and no replay. If even the fresh authorized generation
                 # cannot fit the existing dispatch timeout, deny before dispatch.
