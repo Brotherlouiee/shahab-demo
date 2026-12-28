@@ -203,6 +203,8 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(h.closed for h in f.hosts))
 
     async def test_exact_post_session_is_independent_of_inflight_get(self):
+        from jsonschema import Draft202012Validator
+
         class Route:
             def __init__(self, bank, tool):
                 self.bank, self.tool = bank, tool
@@ -215,8 +217,10 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 self.bank = SimpleNamespace(read_contract=b"controlled" if post else None, durable=None)
                 self.prefix = bank + "_"
                 self.runtime = SimpleNamespace(
-                    SPECS={self.route.tool: SimpleNamespace(json_schema=lambda: {"type": "object"})}
+                    SPECS={self.route.tool: SimpleNamespace(json_schema=lambda: {"type": "object"})},
+                    Draft202012Validator=Draft202012Validator,
                 )
+                self.scope = SimpleNamespace(generation=1)
                 self.calls, self.receipts = [], []
                 self.entered, self.release = asyncio.Event(), asyncio.Event()
                 if post:
@@ -245,6 +249,9 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 if self.cancelled:
                     raise Denied("cancelled")
                 return 1
+
+            _authority = _check
+            _check_available = _check
 
             def cancel(self):
                 self.cancelled = True

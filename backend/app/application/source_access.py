@@ -325,5 +325,7 @@ async def retrieve_mcp(
         if not session.calls or not isinstance(answer, str) or not answer.strip():
             raise Denied("incomplete")
         for route in session.prices:
-            session._check(route)
+            # Final settlement is not a new bank dispatch. A now-ended worker
+            # generation is immaterial if the request authority remains valid.
+            session._authority(route)
     return answer

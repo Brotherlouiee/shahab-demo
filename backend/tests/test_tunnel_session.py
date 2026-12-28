@@ -2,6 +2,8 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 
+from jsonschema import Draft202012Validator
+
 from backend.app.application.tunnel_session import AdviserTunnel
 
 
@@ -22,8 +24,10 @@ class AgentLauncherBridge(unittest.IsolatedAsyncioTestCase):
                     SPECS={
                         "contact": SimpleNamespace(json_schema=lambda: {"type": "object"}),
                         "branches": SimpleNamespace(json_schema=lambda: {"type": "object"}),
-                    }
+                    },
+                    Draft202012Validator=Draft202012Validator,
                 )
+                self.scope = SimpleNamespace(generation=1)
                 self.prefix = "saman_"
                 self.calls = []
 
@@ -46,6 +50,9 @@ class AgentLauncherBridge(unittest.IsolatedAsyncioTestCase):
 
             def _check(self, route):
                 return 1
+
+            _authority = _check
+            _check_available = _check
 
             async def call(self, tool, arguments):
                 self.calls.append((tool, arguments))
