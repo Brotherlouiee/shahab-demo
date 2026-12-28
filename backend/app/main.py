@@ -98,6 +98,7 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.adviser_server = server
             refresh = getattr(app.state, "adviser_refresh", None)
             if refresh is not None:
+
                 async def refresh_publications() -> None:
                     while True:
                         # File verification/validation is isolated from live request dispatch.

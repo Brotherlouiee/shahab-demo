@@ -45,8 +45,14 @@ def _backend_app_digest() -> str:
 
 
 def _published_bank(
-    runtime, profile_raw: bytes, profile: dict, private: Path, publication: Path | None, publication_sha256: str | None,
-    *, owner_approval_ref: str | None = None,
+    runtime,
+    profile_raw: bytes,
+    profile: dict,
+    private: Path,
+    publication: Path | None,
+    publication_sha256: str | None,
+    *,
+    owner_approval_ref: str | None = None,
 ):
     """Publish the actual evaluated C02 grant, never a self-approved digest."""
     from backend.app.application.mcp_session import PublishedBank
@@ -350,7 +356,6 @@ def _diagnostic_worker(parent: int, bank_id: str, path: Path) -> int:
     return 0
 
 
-
 def _unique_json(pairs):
     result = {}
     for key, value in pairs:
@@ -436,17 +441,19 @@ class OwnerPublicationManager:
             or body["purpose"] != "shahab-local-owner-publications"
             or type(body["revision"]) is not int
             or body["revision"] < self.revision
-            or (body["revision"] == self.revision and (
-                not initial or sha256(_management_bytes(body)).hexdigest() != self.accepted_hash
-            ))
+            or (
+                body["revision"] == self.revision
+                and (not initial or sha256(_management_bytes(body)).hexdigest() != self.accepted_hash)
+            )
             or not isinstance(body["banks"], list)
         ):
             raise ValueError("invalid or stale management revision")
         return body
 
     def _save_revision(self, revision, body_hash, active, retired):
-        payload = _management_bytes({"revision": revision, "body_sha256": body_hash,
-                                     "active": sorted(active), "retired": sorted(retired)})
+        payload = _management_bytes(
+            {"revision": revision, "body_sha256": body_hash, "active": sorted(active), "retired": sorted(retired)}
+        )
         temp = None
         try:
             with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".publication-", delete=False) as stream:
@@ -471,8 +478,8 @@ class OwnerPublicationManager:
             for row in body["banks"]:
                 if (
                     not isinstance(row, dict)
-                    or set(row) != {"profile", "private", "publication", "sha256", "approval_ref",
-                                    "approved_at", "expires_at"}
+                    or set(row)
+                    != {"profile", "private", "publication", "sha256", "approval_ref", "approved_at", "expires_at"}
                     or not all(isinstance(value, str) and value for value in row.values())
                 ):
                     raise ValueError("invalid publication reference")
@@ -499,7 +506,11 @@ class OwnerPublicationManager:
                         Path(row[field]) for field in ("profile", "private", "publication")
                     )
                     bank_id, binding = self.prepare(
-                        (profile, private, publication, digest), row["approval_ref"], approved_at, expires_at, claim,
+                        (profile, private, publication, digest),
+                        row["approval_ref"],
+                        approved_at,
+                        expires_at,
+                        claim,
                     )
                 if bank_id in bindings:
                     raise ValueError("duplicate bank identity")
@@ -552,9 +563,16 @@ def main() -> int:
     if (args.adviser_registry is None) != (args.adviser_registry_owner_key is None):
         parser.error("registry and pinned owner public key are both required")
     if args.adviser_registry is not None and (
-        not args.local_owner_20q or args.adviser_bank or any(
-            value is not None for value in (args.adviser_profile, args.adviser_private,
-                                           args.adviser_publication, args.adviser_publication_sha256)
+        not args.local_owner_20q
+        or args.adviser_bank
+        or any(
+            value is not None
+            for value in (
+                args.adviser_profile,
+                args.adviser_private,
+                args.adviser_publication,
+                args.adviser_publication_sha256,
+            )
         )
     ):
         parser.error("use one local owner publication source")
@@ -626,8 +644,10 @@ def main() -> int:
     if args.local_owner_20q:
         if settings.environment is not AppEnvironment.LOCAL:
             parser.error("the local owner policy is available only in the local environment")
-        if not args.adviser_bank and args.adviser_registry is None and (
-            args.adviser_profile is None or args.adviser_private is None
+        if (
+            not args.adviser_bank
+            and args.adviser_registry is None
+            and (args.adviser_profile is None or args.adviser_private is None)
         ):
             parser.error("local owner mode requires an existing bank profile and private session directory")
         from backend.app.accounts.access import AccountAccess, MockOtpProvider
@@ -711,7 +731,12 @@ def main() -> int:
 
                 BankProfile.model_validate(profile)
             bank = _published_bank(
-                runtime, profile_raw, profile, private, publication, publication_sha256,
+                runtime,
+                profile_raw,
+                profile,
+                private,
+                publication,
+                publication_sha256,
                 owner_approval_ref=owner_ref,
             )
             bank_id = profile["bank_id"]
@@ -763,8 +788,10 @@ def main() -> int:
                 if approved_at is None or expires_at is None or claim is None:
                     raise ValueError("missing owner authority metadata")
                 now = datetime.now(UTC)
-                if approved_at > now or expires_at <= now or expires_at > approved_at + timedelta(
-                    seconds=bank.c02_limits["authority_seconds"]
+                if (
+                    approved_at > now
+                    or expires_at <= now
+                    or expires_at > approved_at + timedelta(seconds=bank.c02_limits["authority_seconds"])
                 ):
                     raise ValueError("invalid or expired owner publication")
                 remaining = min(remaining, int((expires_at - now).total_seconds()))
@@ -803,7 +830,10 @@ def main() -> int:
         adviser_mcp_identity = LocalAdviserIdentity(access, actor, token)
 
     app = create_app(
-        settings, adviser_read=adviser_read, adviser_runtime=runtime, adviser_mcp_identity=adviser_mcp_identity,
+        settings,
+        adviser_read=adviser_read,
+        adviser_runtime=runtime,
+        adviser_mcp_identity=adviser_mcp_identity,
         adviser_refresh=adviser_refresh,
     )
     if local_access is not None and local_actor is not None and local_token is not None:

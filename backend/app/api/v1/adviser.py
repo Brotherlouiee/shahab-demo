@@ -103,9 +103,10 @@ def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str
     for bank, binding in sorted(installed.items()):
         policy = binding.policy
         if (
-            (binding.publication_claim is not None and (
-                binding.publication_claim.exists() or binding.publication_claim.is_symlink()
-            ))
+            (
+                binding.publication_claim is not None
+                and (binding.publication_claim.exists() or binding.publication_claim.is_symlink())
+            )
             or policy.actor != identity.actor.account_id
             or not policy.execution_allowed
             or not policy.plan_entitled

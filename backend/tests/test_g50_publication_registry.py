@@ -12,6 +12,7 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from backend.tests.test_adviser_question_ingress import Fixture
+from backend.tests.test_g49_concurrent_banks import identity, read
 from scripts.phase2_tunnel_host import OwnerPublicationManager, _management_bytes
 
 
@@ -57,8 +58,13 @@ class PublicationRegistry(unittest.IsolatedAsyncioTestCase):
         )
         private.mkdir(exist_ok=True)
         binding = replace(
-            self.f.binding, bank=published, policy=policy, accepted=routes,
-            private=private, trace_tool=None, publication_claim=claim,
+            self.f.binding,
+            bank=published,
+            policy=policy,
+            accepted=routes,
+            private=private,
+            trace_tool=None,
+            publication_claim=claim,
         )
         return bank, binding
 
@@ -90,6 +96,9 @@ class PublicationRegistry(unittest.IsolatedAsyncioTestCase):
         self.write(1, [a])
         first = self.manager.refresh(initial=True)
         self.write(2, [a, self.row("invalid", 1)])
+        self.assertIsNone(self.manager.refresh())
+        changed = dict(a, approved_at=(self.now - timedelta(seconds=1)).isoformat())
+        self.write(2, [changed])
         self.assertIsNone(self.manager.refresh())
         self.write(2, [], Ed25519PrivateKey.generate())
         self.assertIsNone(self.manager.refresh())
@@ -131,7 +140,7 @@ class PublicationRegistry(unittest.IsolatedAsyncioTestCase):
                             return
                         if row is not None and row.publication_claim.name.endswith(digest or "!"):
                             return
-                        await asyncio.sleep(.01)
+                        await asyncio.sleep(0.01)
 
             self.write(2, [a])
             await wait_binding(a["sha256"])
@@ -144,8 +153,10 @@ class PublicationRegistry(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.f.get(data))["status"], "blocked")
             fresh = await self.f.open(await self.f.submit())
             self.assertEqual((await self.f.get(fresh, "fixture_detail"))["status"], "ok")
-            self.assertEqual((await self.f.tool("close_get", {"session_id": fresh["session_id"],
-                                                             "bank_id": "fixture"}))["status"], "ok")
+            self.assertEqual(
+                (await self.f.tool("close_get", {"session_id": fresh["session_id"], "bank_id": "fixture"}))["status"],
+                "ok",
+            )
             await self.f.wait_clean()
             self.assertEqual((await self.f.submit())["status"], "blocked")
             self.write(4, [])
@@ -154,3 +165,53 @@ class PublicationRegistry(unittest.IsolatedAsyncioTestCase):
             self.assertIs(tunnel, self.f.tunnel)
             self.assertIs(server_task, self.f.app.state.adviser_server)
             self.assertFalse(server_task.done())
+
+    async def test_inflight_revocation_does_not_interrupt_other_bank(self):
+        a, b = self.row("fixture", 1), self.row("second", 1)
+        self.write(1, [a, b])
+        self.f.app.state.adviser_read = self.manager.refresh(initial=True)
+        self.f.app.state.adviser_refresh = self.manager.refresh
+        original_start, original_rpc = self.f.start, self.f.rpc
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def start(session, folder):
+            await original_start(session, folder)
+            bank = next(iter(session.prices)).bank
+            session.prefix = bank + "_"
+            session.host.p = {"bank_id": bank}
+
+        async def rpc(session, method, params, **kwargs):
+            if next(iter(session.prices)).bank == "fixture":
+                entered.set()
+                await release.wait()
+            return await original_rpc(session, method, params, **kwargs)
+
+        self.f.start, self.f.rpc = start, rpc
+        async with self.f.running():
+            before = (await self.f.tool("list_routes"))["data"]["available_banks"]
+            self.assertEqual({row["bank_id"] for row in before}, {"fixture", "second"})
+            first = await self.f.open(await self.f.submit(bank="fixture"))
+            second = await self.f.open(await self.f.submit(bank="second"))
+            other = self.f.app.state.adviser_read["second"]
+            task = asyncio.create_task(read(self.f, first))
+            try:
+                await asyncio.wait_for(entered.wait(), 4)
+                self.write(2, [b])
+                async with asyncio.timeout(6):
+                    while "fixture" in self.f.app.state.adviser_read:
+                        await asyncio.sleep(0.01)
+                self.assertIs(self.f.app.state.adviser_read["second"], other)
+                self.assertEqual((await asyncio.wait_for(task, 4))["status"], "blocked")
+                self.assertEqual((await read(self.f, second))["status"], "ok")
+                self.assertEqual((await self.f.tool("close_get", identity(second)))["status"], "ok")
+                await self.f.wait_clean()
+                self.assertEqual({r.bank for _, r in self.f.receipts}, {"fixture", "second"})
+                self.assertTrue(all(r.settled for _, r in self.f.receipts))
+                self.assertFalse(next(r for _, r in self.f.receipts if r.bank == "fixture").completed)
+                self.assertTrue(next(r for _, r in self.f.receipts if r.bank == "second").completed)
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
