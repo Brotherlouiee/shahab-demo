@@ -8,8 +8,9 @@ import json
 import os
 import site
 import sys
+import tempfile
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
@@ -44,7 +45,8 @@ def _backend_app_digest() -> str:
 
 
 def _published_bank(
-    runtime, profile_raw: bytes, profile: dict, private: Path, publication: Path | None, publication_sha256: str | None
+    runtime, profile_raw: bytes, profile: dict, private: Path, publication: Path | None, publication_sha256: str | None,
+    *, owner_approval_ref: str | None = None,
 ):
     """Publish the actual evaluated C02 grant, never a self-approved digest."""
     from backend.app.application.mcp_session import PublishedBank
@@ -59,7 +61,9 @@ def _published_bank(
     }
     code = runtime.code_pins()
     profile_digest = sha256(profile_raw).hexdigest()
-    approval_ref = _C02_APPROVALS.get(publication_sha256)
+    # A dynamic approval may only be supplied after verification under the
+    # owner-pinned management key. Legacy exact private pins remain supported.
+    approval_ref = owner_approval_ref if owner_approval_ref is not None else _C02_APPROVALS.get(publication_sha256)
     if publication is None or approval_ref is None:
         raise ValueError("an independently approved C02 publication is required")
     if (
@@ -346,6 +350,181 @@ def _diagnostic_worker(parent: int, bank_id: str, path: Path) -> int:
     return 0
 
 
+
+def _unique_json(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate management field")
+        result[key] = value
+    return result
+
+
+def _management_bytes(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+class OwnerPublicationManager:
+    """Refresh the existing publication collection, using only owner-signed snapshots.
+
+    This is not a tool, HTTP management endpoint or a second profile registry.
+    The public key is pinned by the owner at startup. Neither the registry
+    file, profile nor C02 document can choose its own approval key.
+    """
+
+    def __init__(self, path, owner_key, prepare):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        if (
+            not path.is_absolute()
+            or path.parent.resolve(strict=True) != path.parent
+            or path.parent.is_symlink()
+            or not path.parent.is_dir()
+            or not isinstance(owner_key, str)
+            or len(owner_key) != 64
+        ):
+            raise ValueError("trusted management path and pinned owner key required")
+        self.path = path
+        self.key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(owner_key))
+        self.prepare = prepare
+        self.revision = 0
+        self.entries = {}
+        self.retired = set()
+        self.active_digests = set()
+        self.accepted_hash = None
+        self.last = None
+        self.state_path = path.parent / (path.name + ".revision.json")
+        if self.state_path.is_symlink():
+            raise ValueError("untrusted publication state")
+        if self.state_path.exists():
+            state = json.loads(self.state_path.read_bytes(), object_pairs_hook=_unique_json)
+            if set(state) != {"revision", "body_sha256", "active", "retired"}:
+                raise ValueError("invalid publication state")
+            self.revision = state["revision"]
+            self.accepted_hash = state["body_sha256"]
+            self.active_digests = set(state["active"])
+            self.retired = set(state["retired"])
+            if type(self.revision) is not int or self.revision < 1 or self.active_digests & self.retired:
+                raise ValueError("invalid publication revision state")
+
+    def _read(self, initial):
+        from cryptography.exceptions import InvalidSignature
+
+        if self.path.is_symlink() or self.path.resolve(strict=True) != self.path or not self.path.is_file():
+            raise ValueError("invalid management file")
+        with self.path.open("rb") as stream:
+            raw = stream.read(1_000_001)
+        if not 0 < len(raw) <= 1_000_000:
+            raise ValueError("invalid management document size")
+        checksum = sha256(raw).hexdigest()
+        if checksum == self.last:
+            return None
+        self.last = checksum
+        envelope = json.loads(raw, object_pairs_hook=_unique_json)
+        if not isinstance(envelope, dict) or set(envelope) != {"body", "signature"}:
+            raise ValueError("invalid management envelope")
+        body = envelope["body"]
+        try:
+            self.key.verify(bytes.fromhex(envelope["signature"]), _management_bytes(body))
+        except (InvalidSignature, ValueError, TypeError) as error:
+            raise ValueError("owner signature rejected") from error
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"version", "purpose", "revision", "banks"}
+            or type(body["version"]) is not int
+            or body["version"] != 1
+            or body["purpose"] != "shahab-local-owner-publications"
+            or type(body["revision"]) is not int
+            or body["revision"] < self.revision
+            or (body["revision"] == self.revision and (
+                not initial or sha256(_management_bytes(body)).hexdigest() != self.accepted_hash
+            ))
+            or not isinstance(body["banks"], list)
+        ):
+            raise ValueError("invalid or stale management revision")
+        return body
+
+    def _save_revision(self, revision, body_hash, active, retired):
+        payload = _management_bytes({"revision": revision, "body_sha256": body_hash,
+                                     "active": sorted(active), "retired": sorted(retired)})
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=".publication-", delete=False) as stream:
+                temp = Path(stream.name)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, self.state_path)
+        finally:
+            if temp is not None and temp.exists():
+                temp.unlink()
+
+    def refresh(self, *, initial=False):
+        from backend.app.api.v1.adviser import published_bindings
+
+        try:
+            body = self._read(initial)
+            if body is None:
+                return None
+            entries = {}
+            bindings = {}
+            for row in body["banks"]:
+                if (
+                    not isinstance(row, dict)
+                    or set(row) != {"profile", "private", "publication", "sha256", "approval_ref",
+                                    "approved_at", "expires_at"}
+                    or not all(isinstance(value, str) and value for value in row.values())
+                ):
+                    raise ValueError("invalid publication reference")
+                digest = row["sha256"]
+                if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+                    raise ValueError("invalid publication digest")
+                if digest in entries or digest in self.retired:
+                    raise ValueError("duplicate or retired C02 publication")
+                existing = self.entries.get(digest)
+                if existing is not None:
+                    if existing[0] != row:
+                        raise ValueError("existing C02 identity changed")
+                    _, bank_id, binding = existing
+                else:
+                    approved_at = datetime.fromisoformat(row["approved_at"])
+                    expires_at = datetime.fromisoformat(row["expires_at"])
+                    if approved_at.utcoffset() is None or expires_at.utcoffset() is None:
+                        raise ValueError("publication timestamps require timezone")
+                    claim = self.path.parent / ("c02-claimed-" + digest)
+                    # No grant is recreated when a prior process has claimed it.
+                    if claim.exists() or claim.is_symlink():
+                        raise ValueError("C02 publication already claimed")
+                    profile, private, publication = (
+                        Path(row[field]) for field in ("profile", "private", "publication")
+                    )
+                    bank_id, binding = self.prepare(
+                        (profile, private, publication, digest), row["approval_ref"], approved_at, expires_at, claim,
+                    )
+                if bank_id in bindings:
+                    raise ValueError("duplicate bank identity")
+                entries[digest] = (row, bank_id, binding)
+                bindings[bank_id] = binding
+            # Validate the entire candidate before publishing any portion.
+            checked = published_bindings(bindings)
+            retired = self.retired | (self.active_digests - entries.keys())
+            body_hash = sha256(_management_bytes(body)).hexdigest()
+            self._save_revision(body["revision"], body_hash, set(entries), retired)
+            self.retired = retired
+            self.active_digests = set(entries)
+            self.entries = entries
+            self.revision = body["revision"]
+            self.accepted_hash = body_hash
+            return checked
+        except Exception as error:
+            if initial:
+                raise
+            # Invalid updates leave the last independently approved snapshot
+            # intact. Do not log paths, profile data, signatures or credentials.
+            print(f"ADVISER_PUBLICATION_UPDATE_REJECTED {type(error).__name__}", file=sys.stderr)
+            return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-scripts", required=True, type=Path)
@@ -365,9 +544,20 @@ def main() -> int:
         metavar=("PROFILE", "PRIVATE", "PUBLICATION", "SHA256"),
         help="Register one independently approved bank; repeat for other banks.",
     )
+    parser.add_argument("--adviser-registry", type=Path, help="Owner-signed publication roster, read while running.")
+    parser.add_argument("--adviser-registry-owner-key", help="Pinned Ed25519 public key (64 hex characters).")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8769, type=int)
     args = parser.parse_args()
+    if (args.adviser_registry is None) != (args.adviser_registry_owner_key is None):
+        parser.error("registry and pinned owner public key are both required")
+    if args.adviser_registry is not None and (
+        not args.local_owner_20q or args.adviser_bank or any(
+            value is not None for value in (args.adviser_profile, args.adviser_private,
+                                           args.adviser_publication, args.adviser_publication_sha256)
+        )
+    ):
+        parser.error("use one local owner publication source")
     if args.adviser_bank:
         if not args.local_owner_20q:
             parser.error("bank publications require the existing local owner policy")
@@ -430,12 +620,15 @@ def main() -> int:
     import uvicorn
 
     adviser_read = None
+    adviser_refresh = None
     adviser_mcp_identity = None
     local_access = local_actor = local_token = None
     if args.local_owner_20q:
         if settings.environment is not AppEnvironment.LOCAL:
             parser.error("the local owner policy is available only in the local environment")
-        if not args.adviser_bank and (args.adviser_profile is None or args.adviser_private is None):
+        if not args.adviser_bank and args.adviser_registry is None and (
+            args.adviser_profile is None or args.adviser_private is None
+        ):
             parser.error("local owner mode requires an existing bank profile and private session directory")
         from backend.app.accounts.access import AccountAccess, MockOtpProvider
         from backend.app.accounts.identity import AccountActor
@@ -484,14 +677,13 @@ def main() -> int:
         from backend.app.api.v1.adviser import published_bindings
         from backend.app.application.tunnel_session import TraceTarget
 
-        bindings = {}
-        for spec in specs:
+        def prepare_binding(spec, owner_ref=None, approved_at=None, expires_at=None, claim=None):
             profile_path, private, publication, publication_sha256 = spec
             if not profile_path.is_absolute() or not profile_path.is_file() or profile_path.is_symlink():
-                parser.error("adviser profile must be an existing absolute regular file")
+                raise ValueError("adviser profile must be an existing absolute regular file")
             profile_raw = profile_path.read_bytes()
             if not 0 < len(profile_raw) <= 1_000_000:
-                parser.error("adviser profile size is invalid")
+                raise ValueError("adviser profile size is invalid")
             profile = runtime.parse(profile_raw)
             if (
                 not isinstance(profile, dict)
@@ -504,22 +696,29 @@ def main() -> int:
                 )
                 or not _profile_https(profile.get("base_url"), profile["official_domains"])
             ):
-                parser.error("local owner policy requires an independently published HTTPS profile")
+                raise ValueError("local owner policy requires an independently published HTTPS profile")
             if not private.is_absolute():
-                parser.error("adviser private directory must be absolute")
-            private.mkdir(parents=True, exist_ok=True)
+                raise ValueError("adviser private directory must be absolute")
+            if owner_ref is None:
+                private.mkdir(parents=True, exist_ok=True)
+            elif not private.is_dir() or profile_path.resolve(strict=True) != profile_path:
+                raise ValueError("managed publication requires existing trusted paths")
             if private.is_symlink() or private.resolve(strict=True) != private:
-                parser.error("adviser private directory must be a real directory")
+                raise ValueError("adviser private directory must be a real directory")
 
-            try:
-                bank = _published_bank(runtime, profile_raw, profile, private, publication, publication_sha256)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                parser.error(f"adviser publication rejected: {type(error).__name__}")
+            if owner_ref is not None:
+                from shahab_mcp_core.profile import BankProfile
+
+                BankProfile.model_validate(profile)
+            bank = _published_bank(
+                runtime, profile_raw, profile, private, publication, publication_sha256,
+                owner_approval_ref=owner_ref,
+            )
             bank_id = profile["bank_id"]
             domain = bank_id + "-public"
             source_routes = profile.get("source_routes")
             if not isinstance(source_routes, dict):
-                parser.error("published bank profile is missing source routes")
+                raise ValueError("published bank profile is missing source routes")
             from shahab_mcp_core.source import SourceClient
 
             destinations = sorted(
@@ -532,7 +731,7 @@ def main() -> int:
                 }
             )
             if not destinations:
-                parser.error("published bank profile has no trusted HTTPS source routes")
+                raise ValueError("published bank profile has no trusted HTTPS source routes")
             if bank.read_contract is None:
                 routes = frozenset(
                     Route(domain, bank_id, name, destination, (), "public-content", "public-read")
@@ -544,7 +743,7 @@ def main() -> int:
                 # Existing exact public-read POST action is published by the
                 # authenticated C02 Backend, never supplied by a caller manifest.
                 if bank.seed not in destinations:
-                    parser.error("reviewed public-read seed is not published")
+                    raise ValueError("reviewed public-read seed is not published")
                 selection = runtime.get.runner.selection(contract)
                 routes = frozenset(
                     {
@@ -559,31 +758,53 @@ def main() -> int:
                         )
                     }
                 )
-            if bank_id in bindings or any(
-                private.is_relative_to(row.private) or row.private.is_relative_to(private) for row in bindings.values()
-            ):
-                parser.error("bank publications must have distinct identities and private directories")
-            policy = _c02_policy(bank, routes, actor_id, tenant, access.remaining(token), monotonic_ns(), domain)
+            remaining = access.remaining(token)
+            if owner_ref is not None:
+                if approved_at is None or expires_at is None or claim is None:
+                    raise ValueError("missing owner authority metadata")
+                now = datetime.now(UTC)
+                if approved_at > now or expires_at <= now or expires_at > approved_at + timedelta(
+                    seconds=bank.c02_limits["authority_seconds"]
+                ):
+                    raise ValueError("invalid or expired owner publication")
+                remaining = min(remaining, int((expires_at - now).total_seconds()))
+            policy = _c02_policy(bank, routes, actor_id, tenant, remaining, monotonic_ns(), domain)
             accepted = {route: 1 for route in routes}
             trace_name = (
                 "adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"
-                if args.adviser_bank
+                if args.adviser_bank or args.adviser_registry
                 else "adviser-agent-tool-trace.jsonl"
             )
             trace_target = TraceTarget(
                 ROOT / "outputs" / trace_name, bank_id, runtime.launcher, Path(__file__).resolve()
             )
-            bindings[bank_id] = AdviserRead(policy, accepted, bank, runtime, private, audit, trace_target)
+            return bank_id, AdviserRead(policy, accepted, bank, runtime, private, audit, trace_target, claim)
+
         try:
-            checked = published_bindings(bindings)
-        except (ValueError, KeyError, TypeError) as error:
-            parser.error(f"adviser publication collection rejected: {type(error).__name__}")
-        adviser_read = checked if args.adviser_bank else next(iter(checked.values()))
+            if args.adviser_registry is not None:
+                manager = OwnerPublicationManager(
+                    args.adviser_registry, args.adviser_registry_owner_key, prepare_binding
+                )
+                checked = manager.refresh(initial=True)
+                adviser_refresh = manager.refresh
+                adviser_read = checked
+            else:
+                bindings = {}
+                for spec in specs:
+                    bank_id, binding = prepare_binding(spec)
+                    if bank_id in bindings:
+                        raise ValueError("duplicate bank publication")
+                    bindings[bank_id] = binding
+                checked = published_bindings(bindings)
+                adviser_read = checked if args.adviser_bank else next(iter(checked.values()))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"adviser publication rejected: {type(error).__name__}")
         local_access, local_actor, local_token = access, actor, token
         adviser_mcp_identity = LocalAdviserIdentity(access, actor, token)
 
     app = create_app(
-        settings, adviser_read=adviser_read, adviser_runtime=runtime, adviser_mcp_identity=adviser_mcp_identity
+        settings, adviser_read=adviser_read, adviser_runtime=runtime, adviser_mcp_identity=adviser_mcp_identity,
+        adviser_refresh=adviser_refresh,
     )
     if local_access is not None and local_actor is not None and local_token is not None:
         app.dependency_overrides[access_service] = lambda: local_access

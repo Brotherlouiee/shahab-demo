@@ -498,15 +498,33 @@ class AdviserTunnel:
     def _bank_read(self, bank: str) -> TunnelRead | None:
         return next((read for read in self.reads.values() if read.bank == bank), None)
 
+    def refresh_publications(self, targets: Mapping[str, TraceTarget | None], revoked: set[str]) -> None:
+        """Change publication metadata without replacing the launcher or any surviving bank."""
+        self.trace_targets = dict(targets)
+        for read in tuple(self.reads.values()):
+            if read.bank in revoked:
+                read.session.cancel()
+                if read.task is not None and not read.task.done():
+                    read.task.cancel()
+        # A submission queued before retrieve() has a captured policy reader;
+        # cancelling it also prevents admission of a now-revoked generation.
+        for bank in revoked:
+            task = self.submissions.get(bank)
+            if task is not None and not task.done() and self._bank_read(bank) is None:
+                task.cancel()
+
+    def bank_busy(self, bank: str) -> bool:
+        task = self.submissions.get(bank)
+        return self.shutting_down or self._bank_read(bank) is not None or (task is not None and not task.done())
+
     async def submit(
         self, session: SessionV2, question: str, correlation: str, receipts: list[ReceiptV2]
     ) -> dict[str, object]:
         """Accept only after R02 exposes a live authorized session; own its task until settlement."""
         bank = next(iter(session.prices)).bank
-        existing = self.submissions.get(bank)
         # Do not duplicate the same bank's existing reviewed publication while
         # it owns work. This does not prevent independent banks from proceeding.
-        if self.shutting_down or self._bank_read(bank) is not None or (existing is not None and not existing.done()):
+        if self.bank_busy(bank):
             raise Denied("unavailable")
         admission: asyncio.Future[TunnelRead] = asyncio.get_running_loop().create_future()
         task = asyncio.create_task(self.retrieve(session, question, correlation, receipts, admission=admission))
