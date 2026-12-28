@@ -13,10 +13,6 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import unified_local_runtime as runtime
-from backend.app.accounts.access import AccountAccess, MockOtpProvider
-from backend.app.accounts.public_read import Denied, ReadPolicyV1, ReadScope, Route
-from backend.app.application.mcp_session import PublishedBank, SessionV2
-from scripts import phase2_tunnel_host as publisher
 from test_p08_r2_e2e import (
     REQUEST,
     REQUEST_MID,
@@ -29,6 +25,11 @@ from test_p08_r2_e2e import (
 )
 from test_payload import payload_plan
 from test_read_flow import fixture
+
+from backend.app.accounts.access import AccountAccess, MockOtpProvider
+from backend.app.accounts.public_read import Denied, ReadPolicyV1, ReadScope, Route
+from backend.app.application.mcp_session import PublishedBank, SessionV2
+from scripts import phase2_tunnel_host as publisher
 
 core = Path(runtime.get.runner.HERE).resolve().parents[1]
 

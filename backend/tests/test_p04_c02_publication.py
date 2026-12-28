@@ -10,6 +10,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import unified_local_runtime as runtime
+
 from backend.tests.test_catalog_scope_r2 import ScopedSession
 from backend.tests.test_result_contract_r1 import fixture
 from scripts import phase2_tunnel_host as host

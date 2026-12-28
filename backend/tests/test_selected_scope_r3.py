@@ -9,9 +9,10 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+from shahab_mcp_core.source import SourceClient
+
 from backend.app.accounts.public_read import Denied
 from backend.tests.test_result_contract_r1 import ControlledSession, digest, runtime
-from shahab_mcp_core.source import SourceClient
 
 
 class SelectedSession(ControlledSession):

@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import httpx
+
 from backend.app.accounts.public_read import Denied
 from backend.tests.test_catalog_scope_r2 import ScopedSession
 

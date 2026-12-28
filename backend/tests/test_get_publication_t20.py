@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import unified_local_runtime as runtime
 import uvicorn
+
 from backend.app import main as app_main
 from backend.app.application.mcp_session import PublishedBank
 from backend.app.core import config

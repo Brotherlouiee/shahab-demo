@@ -14,6 +14,11 @@ from unittest.mock import patch
 
 import httpx
 import unified_local_runtime as runtime
+from mcp import types
+from mcp.client import Client
+from mcp.client._memory import InMemoryTransport
+from mcp.server.mcpserver import MCPServer
+
 from backend.app.accounts.identity import AccountActor
 from backend.app.accounts.public_read import Denied
 from backend.app.api.v1.account_access import access_service, authenticated_account, bearer_token
@@ -23,10 +28,6 @@ from backend.app.application.tunnel_session import TraceTarget, TunnelRead
 from backend.app.core.config import AppEnvironment, Settings
 from backend.app.main import create_app
 from backend.tests.test_public_read import PublicRead
-from mcp import types
-from mcp.client import Client
-from mcp.client._memory import InMemoryTransport
-from mcp.server.mcpserver import MCPServer
 
 ROOT = Path(__file__).resolve().parents[2]
 QUESTION = "Which facility and its details are available in the controlled source?"
