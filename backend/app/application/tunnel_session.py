@@ -618,9 +618,10 @@ class AdviserTunnel:
                 continue
             try:
                 for route in read.session.prices:
-                    read.session._check(route)
+                    read.session._check_available(route)
             except (Denied, AccessFailure):
-                # Fence only the revoked/expired bank; its normal cleanup owns settlement.
+                # Fence only an actually unusable request. A renewable technical
+                # generation is still discoverable and need not be opened here.
                 read.session.cancel()
                 read.task.cancel()
                 continue
@@ -669,8 +670,14 @@ class AdviserTunnel:
             self.match(handle, bank)
             if read.opened or not read.ready.is_set() or read.session.bank.read_contract is not None:
                 raise Denied("inactive")
-            for route in read.session.prices:
-                read.session._check(route)
+            try:
+                for route in read.session.prices:
+                    read.session._check_available(route)
+            except (Denied, AccessFailure):
+                read.session.cancel()
+                if read.task is not None:
+                    read.task.cancel()
+                raise
             read.opened = True
             return dict(session_id=handle, bank_id=bank, tools=list(read.schemas))
 
@@ -678,11 +685,40 @@ class AdviserTunnel:
         read = self.match(handle, bank)
         async with read.operation_lock:
             self.match(handle, bank)
-            if not read.opened or tool not in read.schemas or not _json_value(args):
+            if not read.opened:
                 raise Denied("scope")
+            try:
+                for route in read.session.prices:
+                    read.session._check_available(route)
+            except (Denied, AccessFailure):
+                read.session.cancel()
+                if read.task is not None:
+                    read.task.cancel()
+                raise
+            reason = None
+            if tool not in read.schemas:
+                reason = "unknown_tool"
+            elif not _json_value(args) or not read.session.runtime.Draft202012Validator(read.schemas[tool]).is_valid(args):
+                reason = "invalid_arguments"
+            if reason is not None:
+                # The carrier received an invalid choice, not a worker call.
+                # Preserve the authorized request and its budget; the model
+                # decides whether/how to correct it, without automatic retry.
+                data = dict(
+                    status="recoverable_error", reason=reason, dispatch_started=False,
+                    session_id=handle, bank_id=bank, tool=tool, correlation_id=read.correlation,
+                )
+                if read.trace_tool is not None:
+                    read.trace_writer.submit(
+                        read.correlation, tool, args if _json_value(args) else {},
+                        dict(traceOutcome="rejected_before_dispatch", deniedReason=reason),
+                    )
+                return data
+            generation_before = read.session.scope.generation
             reply = asyncio.get_running_loop().create_future()
             read.commands.put_nowait((tool, args, reply))
             result = await read.wait_for(reply)
+            generation_after = read.session.scope.generation
             return dict(
                 status="result",
                 session_id=handle,
@@ -691,6 +727,19 @@ class AdviserTunnel:
                 result=result,
                 correlation_id=read.correlation,
                 technical="PENDING_SESSION_CLOSE",
+                **(
+                    {"generation_transition": {"from": generation_before, "to": generation_after,
+                    "context": "Previous observations remain historical; rediscover generation-local identifiers if needed."}}
+                    if generation_after != generation_before
+                    else {}
+                ),
+                **(
+                    {"recoverable": True}
+                    if result.get("status") == "error"
+                    and isinstance(result.get("error"), dict)
+                    and result["error"].get("code") == "invalid_source_or_argument"
+                    else {}
+                ),
             )
 
     async def close(self, handle: str | None = None, bank: str | None = None) -> dict[str, Any]:

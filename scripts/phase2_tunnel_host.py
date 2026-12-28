@@ -328,7 +328,11 @@ def _trace_callback(bank_id, tool_trace_path):
     ) -> None:
         encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         item = {
-            "traceType": "agent_tool_call",
+            "traceType": (
+                "agent_tool_rejection"
+                if isinstance(result, dict) and result.get("traceOutcome") == "rejected_before_dispatch"
+                else "agent_tool_call"
+            ),
             "timestamp": datetime.now(UTC).isoformat(),
             "correlationId": correlation,
             "bank": bank_id,
@@ -341,7 +345,7 @@ def _trace_callback(bank_id, tool_trace_path):
             "errorType": result.get("errorType") if isinstance(result, dict) else None,
             "deniedReason": result.get("deniedReason") if isinstance(result, dict) else None,
         }
-        if call_ordinal is not None:
+        if call_ordinal is not None and call_ordinal > 0:
             item["callOrdinal"] = call_ordinal
         with trace_lock, tool_trace_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")

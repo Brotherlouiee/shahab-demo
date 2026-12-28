@@ -1,0 +1,157 @@
+"""G52 controlled regressions for request continuity, not live acceptance."""
+
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from backend.app.accounts.public_read import Denied
+from backend.tests.test_adviser_question_ingress import Fixture
+from backend.tests.test_result_contract_r1 import ControlledSession
+
+
+class Continuity(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(prefix="g52-controlled-")
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name).resolve()
+
+    def fixture(self):
+        f = Fixture(self.root)
+        # Controlled values only: the production limits remain the evaluated C02.
+        f.bank = replace(f.bank, calls=8, requests=8, decoded_bytes=24, seconds=100)
+        f.policy = replace(
+            f.policy,
+            mcp_binding=f.bank.binding(),
+            requests=8,
+            byte_limit=24,
+            cost_limit=8,
+            renewals=2,
+        )
+        f.binding = replace(f.binding, bank=f.bank, policy=f.policy, trace_tool=None)
+        f.app.state.adviser_read = f.binding
+        return f
+
+    async def close(self, f, data):
+        result = await f.tool("close_get", {"session_id": data["session_id"], "bank_id": "fixture"})
+        self.assertEqual(result["status"], "ok", result)
+        await f.wait_clean()
+        return result["data"]
+
+    async def test_invalid_choice_and_incomplete_result_do_not_end_request(self):
+        f = self.fixture()
+        async with f.running():
+            data = await f.open(await f.submit())
+            first = await f.get(data)
+            self.assertEqual(first["data"]["result"]["status"], "partial")
+            for tool, args, reason in (
+                ("fixture_detail", {"unexpected": True}, "invalid_arguments"),
+                ("fixture_unknown", {}, "unknown_tool"),
+            ):
+                answer = await f.tool(
+                    "call_get",
+                    {"session_id": data["session_id"], "bank_id": "fixture", "tool": tool, "arguments": args},
+                )
+                self.assertEqual(answer["data"]["status"], "recoverable_error")
+                self.assertEqual(answer["data"]["reason"], reason)
+                self.assertFalse(answer["data"]["dispatch_started"])
+                self.assertEqual(len(f.calls), 1)
+            for _ in range(3):
+                answer = await f.get(data, "fixture_detail")
+                self.assertEqual(answer["status"], "ok")
+            closed = await self.close(f, data)
+            self.assertEqual((closed["calls"], closed["requests"]), (4, 4))
+            self.assertEqual(len(f.sessions), 1)
+            self.assertTrue(f.receipts[-1][1].settled and f.receipts[-1][1].completed)
+
+    async def test_inventory_preserves_renewable_generation_and_cumulative_budget(self):
+        f = self.fixture()
+        async with f.running():
+            data = await f.open(await f.submit())
+            await f.get(data)
+            session = f.sessions[-1]
+            first = session.identifier
+            f.now += f.policy.ttl_ns
+            inventory = (await f.tool("list_routes"))["data"]
+            self.assertEqual(inventory["active_get"]["session_id"], data["session_id"])
+            self.assertEqual(len(f.sessions), 1)  # discovery did not dispatch or renew
+            detail = await f.get(data, "fixture_detail")
+            self.assertEqual(detail["status"], "ok", detail)
+            self.assertEqual(detail["data"]["generation_transition"]["from"], 1)
+            self.assertEqual(detail["data"]["generation_transition"]["to"], 2)
+            self.assertIs(f.sessions[-1], session)
+            self.assertNotEqual(session.identifier, first)
+            self.assertEqual((session.calls, session.cost, session._total_requests), (2, 2, 1))
+            self.assertEqual(session._generation_limits(f.policy), (7, 21))
+            self.assertEqual((await self.close(f, data))["generations"], 2)
+            self.assertTrue(all(r.settled and r.completed for _, r in f.receipts))
+
+    async def test_host_generation_deadline_before_scope_clock_can_rotate(self):
+        f = self.fixture()
+        async with f.running():
+            data = await f.open(await f.submit())
+            await f.get(data)
+            session = f.sessions[-1]
+            old = session.identifier
+            # Diagnose the real Host deadline rounding boundary without changing
+            # the request's clock/authority or resetting accounting.
+            session.host.remaining = lambda: 0
+            self.assertEqual((await f.tool("list_routes"))["data"]["active_get"]["session_id"], data["session_id"])
+            result = await f.get(data, "fixture_detail")
+            self.assertEqual(result["status"], "ok")
+            self.assertNotEqual(session.identifier, old)
+            self.assertEqual(session.scope.generation, 2)
+            self.assertEqual((await self.close(f, data))["requests"], 2)
+
+    async def test_close_after_worker_expiry_does_not_create_new_generation(self):
+        f = self.fixture()
+        async with f.running():
+            data = await f.open(await f.submit())
+            await f.get(data, "fixture_detail")
+            f.now += f.policy.ttl_ns
+            result = await self.close(f, data)
+            self.assertEqual((result["calls"], result["generations"]), (1, 1))
+            self.assertEqual(len(f.sessions), 1)
+            self.assertTrue(f.receipts[-1][1].completed)
+
+    async def test_expired_request_still_denied_without_renewal(self):
+        f = self.fixture()
+        async with f.running():
+            data = await f.open(await f.submit())
+            await f.get(data)
+            f.now = f.policy.authority_until + 1
+            r = await f.get(data, "fixture_detail")
+            self.assertEqual(r["status"], "blocked")
+            await f.wait_clean()
+            self.assertEqual(len(f.calls), 1)
+            self.assertEqual(len(f.sessions), 1)
+            self.assertTrue(f.receipts[-1][1].settled)
+            self.assertFalse(f.receipts[-1][1].completed)
+
+    async def test_actual_core_local_semantic_argument_error_then_new_selection(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts)
+        async with session:
+            result = await session.call("alpha_sitemap", {"page_token": "invalid"})
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["error"]["code"], "invalid_source_or_argument")
+            self.assertEqual(session.dispatches, [])
+            self.assertFalse(session.cancelled.is_set())
+            result = await session.call("alpha_services", {})
+            self.assertEqual(result["status"], "ok")
+        self.assertEqual(receipts[-1].calls, 2)
+        self.assertTrue(receipts[-1].completed and receipts[-1].settled)
+
+    async def test_network_error_disguised_as_local_rejection_still_fences(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts)
+        session.mutate = lambda c: c.update(
+            status="error", freshness="offline", data=None, sources=[],
+            error={"code": "invalid_source_or_argument", "message": "controlled tamper"},
+        )
+        with self.assertRaises(Denied):
+            async with session:
+                await session.call("alpha_services", {})
+        self.assertTrue(session.dispatches)
+        self.assertTrue(receipts[-1].settled)
+        self.assertFalse(receipts[-1].completed)

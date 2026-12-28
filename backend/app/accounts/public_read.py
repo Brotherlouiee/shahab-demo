@@ -113,7 +113,8 @@ class ReadScope:
         self.session = self._bound = None
         del self._actor, self._current
 
-    def check(self, route: Route, *, starting: bool) -> tuple[ReadPolicyV1, int]:
+    def authority(self, route: Route) -> tuple[ReadPolicyV1, int]:
+        """Check the request authority without opening or renewing a worker generation."""
         if self.closed or not self._claimed:
             raise Denied("closed")
         actor = self._actor()
@@ -150,6 +151,20 @@ class ReadScope:
         )
         if any(type(n) is not int or n < 0 for n in limits) or not policy.ttl_ns:
             raise Denied("invalid_limits")
+        end = min(policy.consent_until, policy.authority_until)
+        if now >= end:
+            raise Denied("expired")
+        return policy, end - now
+
+    def retire_generation(self) -> None:
+        """Fence a settled technical generation; never extend its request authority."""
+        if self.closed or not self._claimed or not self.generation:
+            raise Denied("closed")
+        self._until = 0
+
+    def check(self, route: Route, *, starting: bool) -> tuple[ReadPolicyV1, int]:
+        policy, _ = self.authority(route)
+        now = self.clock()
         end = min(policy.consent_until, policy.authority_until)
         if now >= end:
             raise Denied("expired")

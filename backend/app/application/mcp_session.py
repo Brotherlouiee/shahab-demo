@@ -190,12 +190,41 @@ class SessionV2:
         """Fence new calls and reserves. Keep accounting alive for in-flight traffic."""
         self.cancelled.set()
 
-    def _check(self, route: Route) -> int:
-        require(not self.cancelled.is_set() and not self.failed and not self.closed)
+    def _authority(self, route: Route, *, closing: bool = False) -> tuple[Any, int]:
+        require(not self.cancelled.is_set() and not self.failed and (closing or not self.closed))
         require(self.owner is not None and not self.owner.cancelling() and not self.owner.done())
+        policy, remaining = self.scope.authority(route)
+        require(policy.mcp_binding == self.bank.binding())
+        return policy, remaining
+
+    def _check(self, route: Route) -> int:
+        self._authority(route)
         policy, remaining = self.scope.check(route, starting=False)
         require(policy.mcp_binding == self.bank.binding())
         return remaining
+
+    def _check_available(self, route: Route) -> bool:
+        """Observe authority and whether the next selected call needs a fresh generation.
+
+        Inventory and opening must not themselves renew or revoke a still-valid
+        request merely because its technical generation ended.
+        """
+        policy, _ = self._authority(route)
+        try:
+            self.scope.check(route, starting=False)
+        except Denied as error:
+            if str(error) != "session_expired":
+                raise
+            renew = True
+        else:
+            renew = self.host is not None and self.host.remaining() <= 0
+        if renew:
+            if self.scope.generation > policy.renewals:
+                raise Denied("session_expired")
+            require(self.current is None and self._bank_remaining() > 0)
+            if self.host is not None:
+                require(not self.host.failure and not self.host.active and not self.host.reserved)
+        return renew
 
     def _authorize_selected(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
         """Trusted in-process context, never a worker-supplied grant or policy."""
@@ -954,7 +983,13 @@ class SessionV2:
     async def _renew(self, route: Route) -> None:
         """Rotate an expired technical worker before dispatching the next chosen call."""
         require(self.current is None and not self.cancelled.is_set() and not self.failed and not self.closed)
+        require(self._check_available(route))
         await self._settle(renewing=True)
+        # A Host's real deadline can precede the scope clock by rounding. Once
+        # settled, retire that generation explicitly; the original request's
+        # absolute authority and cumulative ledgers remain unchanged.
+        self._authority(route)
+        self.scope.retire_generation()
         if self._temp is not None:
             self._temp.cleanup()
         self.child = self.host = self.job = None
@@ -1328,6 +1363,22 @@ class SessionV2:
 
         # Pydantic validates the existing Core contract, not a new schema.
         MCPResponse.model_validate(content, strict=True)
+        if (
+            content["status"] == "error"
+            and isinstance(content["error"], dict)
+            and content["error"].get("code") == "invalid_source_or_argument"
+        ):
+            # A local semantic argument failure can be corrected by the agent.
+            # Do not accept any evidence, rollback cost, or retry a dispatch.
+            # Transport, authority, mutation or accounting failures stay fatal.
+            require(
+                content["freshness"] == "offline"
+                and content["data"] is None
+                and not content["sources"]
+                and self.host.requests == before
+                and self._r1_registry_pin() == self._r1_state_pin
+            )
+            return False
         require(content["status"] in ("ok", "partial", "not_found", "not_supported") and content["error"] is None)
         current = self._r1_sources(before)
         witnesses = {**self._r1_witnesses, **current}
@@ -1579,13 +1630,9 @@ class SessionV2:
             require(len({(r.service, r.capability, r.domain, self.prices[r]) for r in choices}) == 1)
             route = choices[0]
             args = arguments
-            try:
-                policy, remaining = self.scope.check(route, starting=False)
-            except Denied as error:
-                if str(error) != "session_expired":
-                    raise
+            if self._check_available(route):
                 await self._renew(route)
-                policy, remaining = self.scope.check(route, starting=False)
+            policy, remaining = self.scope.check(route, starting=False)
             require(self.cost + self.prices[route] <= policy.cost_limit)
             specs = getattr(self.runtime, "SPECS", None)
             spec = specs.get(route.tool) if isinstance(specs, dict) else None
@@ -1655,7 +1702,7 @@ class SessionV2:
             await self._settle()
             if not self.failed:
                 for route in self.prices:
-                    self.scope.check(route, starting=False)
+                    self._authority(route, closing=True)
                 require(not self.cancelled.is_set() and self.owner is not None and not self.owner.cancelling())
         finally:
             self.scope.close()
@@ -1718,8 +1765,7 @@ class SessionV2:
                                 and not self.owner.cancelling()
                             )
                             for route in self.prices:
-                                policy, _ = self.scope.check(route, starting=False)
-                                require(policy.mcp_binding == self.bank.binding())
+                                self._authority(route, closing=True)
                         except Exception:
                             self.failed = True
                     completed = bool(
