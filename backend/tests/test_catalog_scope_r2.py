@@ -133,6 +133,52 @@ class DynamicCatalogR2(unittest.IsolatedAsyncioTestCase):
             flush=True,
         )
 
+    def overlapping(self, *, same_parent=False):
+        s = self.session()
+        original = s.bank.catalog_scopes[0]
+        alternative = dict(
+            original,
+            scope_id="service-details-alternative",
+            parent=s.parent if same_parent else "https://alpha.example.org/documents",
+        )
+        s.bank = replace(s.bank, catalog_scopes=(*s.bank.catalog_scopes, alternative))
+        s.policy = replace(s.policy, mcp_binding=s.bank.binding())
+        return s
+
+    async def test_overlapping_catalog_scopes_resolve_verified_parent(self):
+        s = self.overlapping()
+        async with s:
+            item = await self.first(s)
+            self.assertEqual(len([r for r in s.host.p["catalog_scopes"] if r["tool"] == "service_details"]), 2)
+            result = await s.call("alpha_service_details", {"service_id": item["service_id"]})
+            self.assertEqual(result["status"], "ok")
+            events = [json.loads(line) for line in s.host.audit.read_text().splitlines()]
+            self.assertEqual(
+                [e["scope_id"] for e in events if e["event"] == "catalog_witness_verified"],
+                ["service_details-alpha"],
+            )
+        self.closed(2, True)
+        self.assertEqual(s.dispatches, [s.parent, s.loan])
+
+    async def test_overlapping_catalog_scopes_still_deny_ambiguous_parent(self):
+        s = self.overlapping(same_parent=True)
+        with self.assertRaises(Denied):
+            async with s:
+                item = await self.first(s)
+                await s.call("alpha_service_details", {"service_id": item["service_id"]})
+        self.assertEqual(s.dispatches, [s.parent])
+        self.closed(1, False)
+
+    async def test_overlapping_catalog_scopes_still_deny_wrong_id(self):
+        s = self.overlapping()
+        with self.assertRaises(Denied):
+            async with s:
+                await self.first(s)
+                s.injection = {}
+                await s.call("alpha_service_details", {"service_id": "f" * 24})
+        self.assertEqual(s.dispatches, [s.parent])
+        self.closed(1, False)
+
     async def test_known_exact_catalog(self):
         s = self.session(known=True)
         async with s:
