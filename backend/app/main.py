@@ -22,7 +22,7 @@ from .api.middleware import correlation_id_middleware
 from .api.observability import OperationalMetrics, operational_observability_middleware
 from .api.timing import development_timing_middleware
 from .api.transport import transport_hardening_middleware
-from .api.v1.adviser import AdviserRead
+from .api.v1.adviser import AdviserRead, LocalAdviserIdentity, submit_local_question
 from .api.v1.adviser import router as adviser_router
 from .api.v1.router import router as api_v1_router
 from .application.tunnel_session import AdviserTunnel
@@ -67,9 +67,16 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
         binding = getattr(app.state, "adviser_read", None)
         runtime = binding.runtime if isinstance(binding, AdviserRead) else getattr(app.state, "adviser_runtime", None)
         if runtime is not None:
-            tunnel = AdviserTunnel()
+            tunnel = AdviserTunnel(binding.trace_tool if isinstance(binding, AdviserRead) else None)
             app.state.adviser_tunnel = tunnel
-            server = asyncio.create_task(tunnel.serve(runtime))
+            identity = getattr(app.state, "adviser_mcp_identity", None)
+            if isinstance(identity, LocalAdviserIdentity) and app.state.settings.environment is AppEnvironment.LOCAL:
+                async def submit_question(question: str, bank: str, delivery_limit: int | None = None,
+                                          continuation: str | None = None) -> dict[str, object]:
+                    return await submit_local_question(app, identity, question, bank, delivery_limit, continuation)
+                server = asyncio.create_task(tunnel.serve(runtime, submit_question))
+            else:
+                server = asyncio.create_task(tunnel.serve(runtime))
             app.state.adviser_server = server
         yield
     finally:
@@ -87,6 +94,7 @@ def create_app(
     *,
     adviser_read: AdviserRead | None = None,
     adviser_runtime: object | None = None,
+    adviser_mcp_identity: LocalAdviserIdentity | None = None,
 ) -> FastAPI:
     """Compose the API without importing domain, ORM, or feature implementation code."""
     active_settings = settings or get_settings()
@@ -135,6 +143,7 @@ def create_app(
     if active_settings.environment in (AppEnvironment.LOCAL, AppEnvironment.TEST):
         app.state.adviser_read = adviser_read
         app.state.adviser_runtime = adviser_runtime
+        app.state.adviser_mcp_identity = adviser_mcp_identity if active_settings.environment is AppEnvironment.LOCAL else None
         app.include_router(adviser_router, prefix=active_settings.api_v1_prefix)
     if active_settings.cors_allowed_origins:
         app.add_middleware(
