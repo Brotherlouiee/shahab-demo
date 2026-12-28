@@ -333,6 +333,35 @@ class SessionV2:
                         and s["bank"] == route.bank
                         and self.runtime.get.authority.catalog_scope_matches(s, url)
                     ]
+                    # Several reviewed URL classes may overlap across different
+                    # parent pages. Resolve only by the prior accepted registry
+                    # observation, never by order, URL prefix priority or a
+                    # caller-supplied parent. The Host still independently
+                    # verifies the actual fresh parent bytes and settled request.
+                    if len(candidates) > 1:
+                        registry_path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+                        raw = registry_path.read_bytes()
+                        require(sha256(raw).hexdigest() == self._r1_state_pin)
+                        catalog = json.loads(raw)
+                        require(catalog["bank_id"] == route.bank)
+                        verified = []
+                        for candidate in candidates:
+                            identifier = cast(dict[str, Any], self._catalog_arguments).get(candidate["id_arg"])
+                            if not isinstance(identifier, str):
+                                continue
+                            row = catalog[candidate["bucket"]].get(identifier)
+                            if (
+                                isinstance(row, dict)
+                                and row.get("bank_id") == route.bank
+                                and row.get("source_url") == candidate["parent"]
+                                and row.get(candidate["id_arg"]) == identifier
+                                and isinstance(row.get("url"), str)
+                                and self.runtime.get.authority.SourceClient.canonical_url(row["url"]) == url
+                                and self._r1_key(row, "source_url", "source_sha256", "observed_at")
+                                in self._r1_witnesses
+                            ):
+                                verified.append(candidate)
+                        candidates = verified
                     require(len(candidates) == 1)
                     s = candidates[0]
                     identifier = cast(dict[str, Any], self._catalog_arguments).get(s["id_arg"])

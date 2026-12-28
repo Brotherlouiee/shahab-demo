@@ -77,7 +77,7 @@ class AgentLauncherBridge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await retrieve, "closed")
         self.assertEqual([tool for tool, _ in session.calls], ["saman_contact", "saman_branches"])
         self.assertEqual(closed["calls"], 2)
-        self.assertIsNone(tunnel.pending)
+        self.assertFalse(tunnel.reads)
 
 
 if __name__ == "__main__":

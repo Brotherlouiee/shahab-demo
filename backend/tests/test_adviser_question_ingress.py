@@ -154,7 +154,7 @@ class Fixture:
 
     async def wait_clean(self):
         async with asyncio.timeout(4):
-            while self.tunnel.pending is not None or self.tunnel._submitted is not None:
+            while self.tunnel.reads or self.tunnel.submissions:
                 await asyncio.sleep(0.005)
 
     @asynccontextmanager
@@ -241,7 +241,7 @@ class QuestionIngress(unittest.IsolatedAsyncioTestCase):
     async def test_AC01(self):
         async with self.fixture() as f:
             names = {x.name for x in (await f.client.list_tools()).tools}
-            self.assertEqual(names, NAMES | {"submit_question"})
+            self.assertEqual(names, NAMES | {"submit_question", "call_parallel"})
             independent = runtime.build_server(object.__new__(runtime.DiscoveryOnly))
             async with Client(InMemoryTransport(independent)) as client:
                 self.assertEqual({x.name for x in (await client.list_tools()).tools}, NAMES)
@@ -253,7 +253,7 @@ class QuestionIngress(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(f.questions, [QUESTION])
             self.assertIsInstance(f.sessions[0], SessionV2)
             self.assertTrue(a["data"]["correlation_id"])
-            self.assertEqual(a["data"]["session_id"], f.tunnel.pending.handle)
+            self.assertEqual(a["data"]["session_id"], next(iter(f.tunnel.reads)))
             self.assertTrue(await f.get(await f.open(a)))
             await f.close()
 
@@ -308,7 +308,7 @@ class QuestionIngress(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(receipt.completed and receipt.settled and f.sessions[-1].scope.closed)
             self.assertTrue(all(x.closed and not x.active and not x.reserved and not x.flows for x in f.hosts))
             self.assertEqual(c["data"]["evidence_acceptance"]["status"], "evidence_complete")
-            self.assertIsNone(f.tunnel._submitted)
+            self.assertFalse(f.tunnel.submissions)
 
     async def test_AC08(self):
         async with self.fixture() as f:
