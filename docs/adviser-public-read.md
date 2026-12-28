@@ -295,7 +295,7 @@
 |Python|`D:\SHAHAB_RECOVERY_STAGE1_20261226\P04-unified-toolbox-20261226\p04-sitemap-dev18-venv\Scripts\python.exe` با -I -B، site-packages همان venv، Wheel DEV19.|
 |نشر و پروفایل|`E:\SHAHAB-P05-LINUX-20261227\g49-r9-private-review`؛ دو پوشه مستقل tourism/saman، در هر کدام profile.json و publication.proposed.json با بایت دقیق مصوب؛ نام proposed به علت ثابت‌ماندن مسیر/هش تأییدشده حفظ شده است. دو آرگومان تکرارشونده --adviser-bank در یک فرمان فرزند، نه دو process.|
 |انتقال|کلاینت 0.0.20 SHA-256 `92812d43cbbf030f2bee30d9ad1bef26884dcf12d2ccaefc60c40fa8122501db`؛ STDIO، Backend محلی 18770، همان control-plane و کلید از مرجع خصوصی؛ عدم تداخل با FigCraft احراز شود.|
-|پروفایل انتخاب‌شده|`g49-r9-private-review/shahab-local.g49-windows-port18770.yaml.review`، هش exact بخش ۲؛ پس از حفاظت نسخه قبلی در APPDATA جایگزین شود. سپس فقط فرمان واحد بخش ۴ توسط مالک.|
+|پروفایل آزموده‌شده تاریخی|`g49-r9-private-review/shahab-local.g49-windows-port18770.yaml.review`، هش exact بخش ۲؛ صرفاً شاهد و بازگشت مصوب. هر دو C02 مصرف‌شده؛ برای راه‌اندازی تازه، اختیار و مرجع جدید و تطبیق دقیق الزامی است.|
 
 **جدول تاریخی مسیر موقت بازیابی P06 (Windows Sandbox؛ نه مسیر جاری).**
 
