@@ -314,6 +314,7 @@ def _issue_c02_request(bank, routes, actor_id, tenant, remaining, now, domain, q
         calls=limits["calls"],
         c02_limits=limits,
         c02_assessment_sha256=digest,
+        publication_identity=bank.binding(),
     )
     return request, _c02_policy(request, routes, actor_id, tenant, remaining, now, domain)
 
@@ -818,7 +819,13 @@ def main() -> int:
                     raise ValueError("invalid or expired owner publication")
                 remaining = min(remaining, int((expires_at - now).total_seconds()))
             policy = _c02_policy(
-                bank, routes, actor_id, tenant, remaining, monotonic_ns(), domain,
+                bank,
+                routes,
+                actor_id,
+                tenant,
+                remaining,
+                monotonic_ns(),
+                domain,
                 publication_scope=bank.request_policy is not None,
             )
             issue_request = None
@@ -829,8 +836,15 @@ def main() -> int:
                     current = monotonic_ns()
                     left = (min(policy.authority_until, policy.consent_until) - current) // 1_000_000_000
                     return _issue_c02_request(
-                        bank, routes, actor_id, tenant, min(left, access.remaining(token)),
-                        current, domain, question, correlation,
+                        bank,
+                        routes,
+                        actor_id,
+                        tenant,
+                        min(left, access.remaining(token)),
+                        current,
+                        domain,
+                        question,
+                        correlation,
                     )
 
             accepted = {route: 1 for route in routes}
@@ -843,8 +857,15 @@ def main() -> int:
                 ROOT / "outputs" / trace_name, bank_id, runtime.launcher, Path(__file__).resolve()
             )
             return bank_id, AdviserRead(
-                policy, accepted, bank, runtime, private, audit, trace_target,
-                claim if bank.request_policy is None else None, issue_request,
+                policy,
+                accepted,
+                bank,
+                runtime,
+                private,
+                audit,
+                trace_target,
+                claim if bank.request_policy is None else None,
+                issue_request,
             )
 
         try:

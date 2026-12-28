@@ -169,8 +169,17 @@ class ReadScope:
 # banks, arguments, or extend the authenticated read scope.
 _C02_ASSESSMENT_FIELDS = {"policy", "complexity", "risk", "information_need", "evaluation_basis", "request_class"}
 _C02_LIMIT_FIELDS = {
-    "requests", "calls", "decoded_bytes", "seconds", "per_response_bytes",
-    "cost_limit", "renewals", "authority_seconds", "cache_ttl", "max_redirects", "generation_seconds",
+    "requests",
+    "calls",
+    "decoded_bytes",
+    "seconds",
+    "per_response_bytes",
+    "cost_limit",
+    "renewals",
+    "authority_seconds",
+    "cache_ttl",
+    "max_redirects",
+    "generation_seconds",
 }
 
 

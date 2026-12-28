@@ -85,6 +85,7 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             or (binding.publication_claim is not None and not binding.publication_claim.is_absolute())
             or (binding.issue_request is not None) != (binding.bank.request_policy is not None)
             or (binding.issue_request is not None and binding.publication_claim is not None)
+            or binding.bank.publication_identity is not None
         ):
             raise ValueError("inconsistent adviser publication binding")
         runtime = binding.runtime
@@ -229,8 +230,10 @@ def prepare_public_read(
                 calls=binding.bank.calls,
                 c02_limits=ceiling,
                 c02_assessment_sha256=binding.bank.c02_assessment_sha256,
+                publication_identity=None,
             )
             != binding.bank
+            or session_bank.publication_identity != binding.bank.binding()
             or session_bank.c02_assessment_sha256 == binding.bank.c02_assessment_sha256
             or (session_bank.requests, session_bank.decoded_bytes, session_bank.seconds, session_bank.calls)
             != (budget["requests"], budget["decoded_bytes"], budget["seconds"], budget["calls"])
@@ -258,8 +261,13 @@ def prepare_public_read(
             )
             != policy
             or (issued.requests, issued.byte_limit, issued.cost_limit, issued.renewals, issued.ttl_ns)
-            != (budget["requests"], budget["decoded_bytes"], budget["cost_limit"], budget["renewals"],
-                budget["generation_seconds"] * 1_000_000_000)
+            != (
+                budget["requests"],
+                budget["decoded_bytes"],
+                budget["cost_limit"],
+                budget["renewals"],
+                budget["generation_seconds"] * 1_000_000_000,
+            )
         ):
             raise forbidden
         scoped_policy = policy = issued
