@@ -43,6 +43,9 @@ class AdviserRead:
     trace_tool: TraceTarget | None = None
     # Managed publications are one-use C02 grants, durably fenced before dispatch.
     publication_claim: Path | None = None
+    # Explicit, verified reusable publications can issue a fresh retrieval.
+    # This is server-owned; no proposal can carry a policy or budget.
+    issue_request: Callable[[str, str], tuple[PublishedBank, ReadPolicyV1]] | None = None
 
 
 def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | None, bank: str) -> AdviserRead | None:
@@ -80,6 +83,8 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             )
             or (isinstance(binding.trace_tool, TraceTarget) and binding.trace_tool.bank != bank)
             or (binding.publication_claim is not None and not binding.publication_claim.is_absolute())
+            or (binding.issue_request is not None) != (binding.bank.request_policy is not None)
+            or (binding.issue_request is not None and binding.publication_claim is not None)
         ):
             raise ValueError("inconsistent adviser publication binding")
         runtime = binding.runtime
@@ -173,6 +178,7 @@ def prepare_public_read(
     # AccountAccess.actor rechecks the credential and active account on every
     # check, including reserve. Never switch deployments during a retrieval.
     scoped_policy = binding.policy
+    session_bank = binding.bank
 
     def current(account_id: UUID) -> ReadPolicyV1 | None:
         live = select_adviser_read(app.state.adviser_read, proposal.bank)
@@ -190,6 +196,73 @@ def prepare_public_read(
     policy = current(actor.account_id)
     if policy is None:
         raise forbidden
+    if binding.bank.request_policy is not None:
+        # A reusable publication is not a reusable grant. Obtain a fresh,
+        # independently evaluated request budget before creating SessionV2.
+        if (
+            binding.issue_request is None
+            or binding.publication_claim is not None
+            or tunnel.bank_busy(proposal.bank)
+            or access.actor(token) != actor.account_id
+            or not policy.execution_allowed
+            or not policy.plan_entitled
+            or not policy.source_permitted
+            or monotonic_ns() >= min(policy.consent_until, policy.authority_until)
+        ):
+            raise forbidden
+        try:
+            session_bank, issued = binding.issue_request(proposal.question, correlation)
+        except (ValueError, AccessFailure, Denied) as error:
+            raise forbidden from error
+        ceiling = binding.bank.c02_limits
+        budget = session_bank.c02_limits
+        if (
+            ceiling is None
+            or budget is None
+            or set(budget) != set(ceiling)
+            or any(type(value) is not int or not 0 <= value <= ceiling[k] for k, value in budget.items())
+            or replace(
+                session_bank,
+                requests=binding.bank.requests,
+                decoded_bytes=binding.bank.decoded_bytes,
+                seconds=binding.bank.seconds,
+                calls=binding.bank.calls,
+                c02_limits=ceiling,
+                c02_assessment_sha256=binding.bank.c02_assessment_sha256,
+            )
+            != binding.bank
+            or session_bank.c02_assessment_sha256 == binding.bank.c02_assessment_sha256
+            or (session_bank.requests, session_bank.decoded_bytes, session_bank.seconds, session_bank.calls)
+            != (budget["requests"], budget["decoded_bytes"], budget["seconds"], budget["calls"])
+            or issued.mcp_binding != session_bank.binding()
+            or issued.revision == policy.revision
+            or not issued.routes <= policy.routes
+            or not issued.published <= policy.published
+            or not issued.live_need <= policy.live_need
+            or issued.authority_until > policy.authority_until
+            or issued.consent_until > policy.consent_until
+            or replace(
+                issued,
+                revision=policy.revision,
+                routes=policy.routes,
+                published=policy.published,
+                live_need=policy.live_need,
+                authority_until=policy.authority_until,
+                consent_until=policy.consent_until,
+                ttl_ns=policy.ttl_ns,
+                requests=policy.requests,
+                byte_limit=policy.byte_limit,
+                cost_limit=policy.cost_limit,
+                renewals=policy.renewals,
+                mcp_binding=policy.mcp_binding,
+            )
+            != policy
+            or (issued.requests, issued.byte_limit, issued.cost_limit, issued.renewals, issued.ttl_ns)
+            != (budget["requests"], budget["decoded_bytes"], budget["cost_limit"], budget["renewals"],
+                budget["generation_seconds"] * 1_000_000_000)
+        ):
+            raise forbidden
+        scoped_policy = policy = issued
     eligible = policy.routes & policy.live_need & policy.published
     accepted = {r: price for r, price in binding.accepted.items() if r in eligible and r.bank == proposal.bank}
     if not accepted:
@@ -237,7 +310,7 @@ def prepare_public_read(
         token,
         current,
         accepted,
-        binding.bank,
+        session_bank,
         binding.runtime,
         binding.private,
         audit,

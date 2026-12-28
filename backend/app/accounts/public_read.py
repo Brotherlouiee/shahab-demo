@@ -1,8 +1,11 @@
 """C02:004/005. Request-local authorization for one server-approved retrieval."""
 
-from collections.abc import Callable
+import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from time import monotonic_ns
+from typing import Any
+from unicodedata import normalize
 from uuid import UUID, uuid4
 
 from .access import AccountAccess
@@ -158,3 +161,88 @@ class ReadScope:
             self.generation += 1
             self._until = min(end, now + policy.ttl_ns)
         return policy, self._until - now
+
+
+# ADR-RAG-10: policy values must be independently reviewed, not hardcoded here.
+# A reusable publication carries an explicit rule table under the owner signature.
+# The rule table selects a resource budget only; it cannot choose tools, URLs,
+# banks, arguments, or extend the authenticated read scope.
+_C02_ASSESSMENT_FIELDS = {"policy", "complexity", "risk", "information_need", "evaluation_basis", "request_class"}
+_C02_LIMIT_FIELDS = {
+    "requests", "calls", "decoded_bytes", "seconds", "per_response_bytes",
+    "cost_limit", "renewals", "authority_seconds", "cache_ttl", "max_redirects", "generation_seconds",
+}
+
+
+def c02_assessment_valid(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == _C02_ASSESSMENT_FIELDS
+        and value["policy"] == "ADR-RAG-10"
+        and all(isinstance(v, str) and v.strip() for v in value.values())
+    )
+
+
+def c02_limits_valid(value: Any) -> bool:
+    return (
+        isinstance(value, dict)
+        and set(value) == _C02_LIMIT_FIELDS
+        and all(type(v) is int and v >= 0 for v in value.values())
+        and all(value[k] for k in _C02_LIMIT_FIELDS - {"renewals", "cache_ttl", "max_redirects"})
+        and value["cache_ttl"] == 0
+        and value["generation_seconds"] <= value["seconds"] <= value["authority_seconds"]
+        and 1024 <= value["per_response_bytes"] <= value["decoded_bytes"]
+    )
+
+
+def _question_key(text: str) -> str:
+    return " ".join(normalize("NFKC", text).casefold().replace("ي", "ی").replace("ك", "ک").split())
+
+
+def reviewed_request_policy(value: Any, ceiling: Mapping[str, int]) -> bytes:
+    """Validate an explicit reusable policy, never infer it from a historic grant."""
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"version", "rules"}
+        or type(value["version"]) is not int
+        or value["version"] != 1
+        or not isinstance(value["rules"], list)
+        or not value["rules"]
+    ):
+        raise ValueError("invalid reusable C02 policy")
+    seen: set[str] = set()
+    for i, rule in enumerate(value["rules"]):
+        if not isinstance(rule, dict) or set(rule) != {"contains_any", "assessment", "limits"}:
+            raise ValueError("invalid C02 request rule")
+        terms = rule["contains_any"]
+        if (
+            not isinstance(terms, list)
+            or not all(isinstance(term, str) and _question_key(term) for term in terms)
+            or bool(terms) == (i == len(value["rules"]) - 1)
+            or not c02_assessment_valid(rule["assessment"])
+            or not c02_limits_valid(rule["limits"])
+            or any(v > ceiling[k] for k, v in rule["limits"].items())
+            or rule["limits"]["max_redirects"] != ceiling["max_redirects"]
+        ):
+            raise ValueError("invalid or outside approved C02 request rule")
+        keys = {_question_key(term) for term in terms}
+        if len(keys) != len(terms) or seen & keys:
+            raise ValueError("ambiguous C02 rule")
+        seen.update(keys)
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def evaluate_request_policy(policy: bytes, question: str) -> tuple[dict[str, str], dict[str, int]]:
+    """Evaluate the natural question against the independently reviewed rule table.
+
+    The final, explicitly approved fallback covers an otherwise unmatched public
+    read request; it is not an implicit default or fabricated budget. The
+    resource classification never constrains the agent's tool choices.
+    """
+    key = _question_key(question)
+    if not key:
+        raise Denied("invalid_retrieval_need")
+    for rule in json.loads(policy)["rules"]:
+        if not rule["contains_any"] or any(_question_key(term) in key for term in rule["contains_any"]):
+            return dict(rule["assessment"]), dict(rule["limits"])
+    raise Denied("missing_c02_policy")

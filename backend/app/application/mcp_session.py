@@ -54,6 +54,8 @@ class PublishedBank:
     signing: bytes | None = None
     # Trusted P16 store configuration, never supplied by a tool.
     durable: bytes | None = None
+    # Signed reusable publication policy; not itself an execution grant.
+    request_policy: bytes | None = None
 
     def binding(self) -> str:
         data = dict(
@@ -79,6 +81,8 @@ class PublishedBank:
             data["signing"] = sha256(self.signing).hexdigest()
         if self.durable is not None:
             data["durable"] = sha256(self.durable).hexdigest()
+        if self.request_policy is not None:
+            data["request_policy"] = sha256(self.request_policy).hexdigest()
         return sha256(encoded(data)).hexdigest()
 
 
