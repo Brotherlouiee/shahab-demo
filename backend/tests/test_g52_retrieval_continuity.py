@@ -196,6 +196,36 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
         self.assertTrue(all(r.settled and r.completed for r in receipts))
 
+    async def test_near_lease_window_renews_before_selected_network_dispatch(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts)
+        window = session._selected_dispatch_window(next(r for r in session.prices if r.tool == "contact"), {})
+        self.assertGreater(window, 0)
+        session.policy = replace(session.policy, ttl_ns=int((window + 7) * 1_000_000_000))
+        async with session:
+            first = await session.call("alpha_services", {})
+            self.assertEqual(first["status"], "ok")
+            old = session.host
+            first_id = session.identifier
+            used, decoded = old.requests, old.used
+            while old.remaining() > window - 1:
+                await asyncio.sleep(0.05)
+            self.assertGreater(old.remaining(), 0)
+            # Local metadata is still legitimate within this generation.
+            await session.call("alpha_search", {"query": "service"})
+            self.assertEqual(session.identifier, first_id)
+            before_dispatches = len(session.dispatches)
+            second = await session.call("alpha_contact", {})
+            self.assertEqual(second["status"], "ok")
+            self.assertNotEqual(session.identifier, first_id)
+            self.assertEqual(session.scope.generation, 2)
+            self.assertGreater(len(session.dispatches), before_dispatches)
+            self.assertEqual((session._total_requests, session._total_bytes), (used, decoded))
+            self.assertEqual(session.cost, 3)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
+        self.assertTrue(all(r.settled and r.completed for r in receipts))
+
     async def test_network_error_disguised_as_local_rejection_still_fences(self):
         receipts = []
         session = ControlledSession(self.root, receipts)

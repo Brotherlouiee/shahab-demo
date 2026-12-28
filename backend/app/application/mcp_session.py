@@ -203,28 +203,47 @@ class SessionV2:
         require(policy.mcp_binding == self.bank.binding())
         return remaining
 
-    def _check_available(self, route: Route) -> bool:
+    def _check_available(self, route: Route, *, dispatch_window: float | None = None) -> bool:
         """Observe authority and whether the next selected call needs a fresh generation.
 
-        Inventory and opening must not themselves renew or revoke a still-valid
-        request merely because its technical generation ended.
+        Inventory and opening never renew or fence a still-valid request merely
+        because a technical generation ended. For an explicitly selected GET
+        dispatch, require room for its existing configured network timeout.
         """
-        policy, _ = self._authority(route)
+        policy, hard = self._authority(route)
         try:
-            self.scope.check(route, starting=False)
+            _, remaining = self.scope.check(route, starting=False)
         except Denied as error:
             if str(error) != "session_expired":
                 raise
             renew = True
         else:
-            renew = self.host is not None and self.host.remaining() <= 0
+            host_remaining = self.host.remaining() if self.host is not None else remaining / 1e9
+            renew = host_remaining <= 0
+            if dispatch_window is not None:
+                renew |= min(host_remaining, remaining / 1e9, self._bank_remaining()) <= dispatch_window
         if renew:
             if self.scope.generation > policy.renewals:
                 raise Denied("session_expired")
             require(self.current is None and self._bank_remaining() > 0)
+            if dispatch_window is not None and min(hard / 1e9, self._bank_remaining()) <= dispatch_window:
+                raise Denied("request_budget_time_insufficient")
             if self.host is not None:
                 require(not self.host.failure and not self.host.active and not self.host.reserved)
         return renew
+
+    def _selected_dispatch_window(self, route: Route, args: dict[str, Any]) -> float | None:
+        """Use the verified profile's existing dispatch timeout, not a new cap."""
+        if not self._r1_standard_get(route):
+            return None
+        # These GET tools are entirely local; do not renew early on their behalf.
+        if route.tool in ("categories", "search", "list_pages") or (
+            route.tool == "sitemap" and not args.get("refresh")
+        ):
+            return None
+        from shahab_mcp_core.profile import BankProfile
+
+        return float(BankProfile.model_validate(self.runtime.parse(self.bank.profile)).runtime.timeout_seconds)
 
     def _authorize_selected(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
         """Trusted in-process context, never a worker-supplied grant or policy."""
@@ -980,10 +999,10 @@ class SessionV2:
         generation_window = min(self.bank.seconds, policy.ttl_ns / 1_000_000_000)
         return min(hard_remaining, self._bank_remaining(), current + additional * generation_window)
 
-    async def _renew(self, route: Route) -> None:
-        """Rotate an expired technical worker before dispatching the next chosen call."""
+    async def _renew(self, route: Route, *, dispatch_window: float | None = None) -> None:
+        """Rotate a settled technical worker before the next chosen call."""
         require(self.current is None and not self.cancelled.is_set() and not self.failed and not self.closed)
-        require(self._check_available(route))
+        require(self._check_available(route, dispatch_window=dispatch_window))
         await self._settle(renewing=True)
         # A Host's real deadline can precede the scope clock by rounding. Once
         # settled, retire that generation explicitly; the original request's
@@ -1630,9 +1649,7 @@ class SessionV2:
             require(len({(r.service, r.capability, r.domain, self.prices[r]) for r in choices}) == 1)
             route = choices[0]
             args = arguments
-            if self._check_available(route):
-                await self._renew(route)
-            policy, remaining = self.scope.check(route, starting=False)
+            policy, _ = self._authority(route)
             require(self.cost + self.prices[route] <= policy.cost_limit)
             specs = getattr(self.runtime, "SPECS", None)
             spec = specs.get(route.tool) if isinstance(specs, dict) else None
@@ -1644,6 +1661,15 @@ class SessionV2:
                     spec.json_schema(read_contract=True) if self.bank.read_contract is not None else spec.json_schema()
                 )
                 require(validator is not None and validator(schema).is_valid(args))
+            dispatch_window = self._selected_dispatch_window(route, args)
+            if self._check_available(route, dispatch_window=dispatch_window):
+                await self._renew(route, dispatch_window=dispatch_window)
+                # No loop and no replay. If even the fresh authorized generation
+                # cannot fit the existing dispatch timeout, deny before dispatch.
+                if self._check_available(route, dispatch_window=dispatch_window):
+                    raise Denied("request_budget_time_insufficient")
+            policy, remaining = self.scope.check(route, starting=False)
+            require(self.cost + self.prices[route] <= policy.cost_limit)
             self.calls += 1
             self._generation_calls += 1
             self.cost += self.prices[route]
