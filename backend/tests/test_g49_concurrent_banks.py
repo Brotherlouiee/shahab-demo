@@ -22,9 +22,7 @@ async def banks():
         first = replace(f.binding, private=f.path / "first", trace_tool=None)
         first.private.mkdir()
         second = alternate(f)
-        f.app.state.adviser_read = published_bindings(
-            {"fixture": first, "second": second}
-        )
+        f.app.state.adviser_read = published_bindings({"fixture": first, "second": second})
         original_start, original_rpc = f.start, f.rpc
 
         async def bank_start(session, folder):
@@ -35,9 +33,7 @@ async def banks():
 
         async def bank_rpc(session, method, params, **kwargs):
             result = await original_rpc(session, method, params, **kwargs)
-            result["structuredContent"]["data"]["facility"] = (
-                next(iter(session.prices)).bank + " facility"
-            )
+            result["structuredContent"]["data"]["facility"] = next(iter(session.prices)).bank + " facility"
             return result
 
         f.start, f.rpc = bank_start, bank_rpc
@@ -67,12 +63,8 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 {s.bank.profile_digest for s in f.sessions},
                 {first.bank.profile_digest, second.bank.profile_digest},
             )
-            self.assertEqual(
-                {s.private for s in f.sessions}, {first.private, second.private}
-            )
-            self.assertNotEqual(
-                f.sessions[0].scope.session, f.sessions[1].scope.session
-            )
+            self.assertEqual({s.private for s in f.sessions}, {first.private, second.private})
+            self.assertNotEqual(f.sessions[0].scope.session, f.sessions[1].scope.session)
             self.assertIsNot(f.sessions[0].host, f.sessions[1].host)
             self.assertEqual((await f.submit(bank="fixture"))["status"], "blocked")
             self.assertEqual((await f.tool("close_get"))["status"], "blocked")
@@ -119,9 +111,7 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(entered.wait(), 2)
                 fast = await asyncio.wait_for(read(f, b), 2)
                 self.assertEqual(fast["status"], "ok")
-                self.assertEqual(
-                    fast["data"]["result"]["data"]["facility"], "second facility"
-                )
+                self.assertEqual(fast["data"]["result"]["data"]["facility"], "second facility")
                 self.assertFalse(slow.done())
                 closed = await asyncio.wait_for(f.tool("close_get", identity(b)), 2)
                 self.assertEqual(closed["status"], "ok")
@@ -131,17 +121,13 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 result = await slow
             self.assertEqual(result["status"], "ok")
-            self.assertEqual(
-                result["data"]["result"]["data"]["facility"], "fixture facility"
-            )
+            self.assertEqual(result["data"]["result"]["data"]["facility"], "fixture facility")
             closed = await f.tool("close_get", identity(a))
             self.assertEqual(closed["status"], "ok")
             self.assertEqual({r.bank for _, r in f.receipts}, {"fixture", "second"})
             self.assertTrue(all(r.settled for _, r in f.receipts))
             self.assertTrue(all(h.closed for h in f.hosts))
-            self.assertEqual(
-                (await f.tool("list_routes"))["data"]["active_get_sessions"], []
-            )
+            self.assertEqual((await f.tool("list_routes"))["data"]["active_get_sessions"], [])
 
     async def test_failure_does_not_close_other_bank(self):
         async with banks() as (f, _, _):
@@ -158,24 +144,18 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await read(f, a))["status"], "blocked")
             other = await read(f, b)
             self.assertEqual(other["status"], "ok")
-            self.assertEqual(
-                other["data"]["result"]["data"]["facility"], "second facility"
-            )
+            self.assertEqual(other["data"]["result"]["data"]["facility"], "second facility")
             closed = await f.tool("close_get", identity(b))
             self.assertEqual(closed["status"], "ok")
             self.assertEqual(closed["data"]["session_id"], b["session_id"])
-            self.assertTrue(
-                any(r.bank == "second" and r.settled for _, r in f.receipts)
-            )
+            self.assertTrue(any(r.bank == "second" and r.settled for _, r in f.receipts))
             self.assertTrue(all(h.closed for h in f.hosts))
 
     async def test_revocation_is_local_and_inventory_remains_available(self):
         async with banks() as (f, first, _):
             a = await f.open(await f.submit(bank="fixture"))
             b = await f.open(await f.submit(bank="second"))
-            f.app.state.adviser_read["fixture"] = replace(
-                first, policy=replace(first.policy, execution_allowed=False)
-            )
+            f.app.state.adviser_read["fixture"] = replace(first, policy=replace(first.policy, execution_allowed=False))
             inventory = await f.tool("list_routes")
             self.assertEqual(inventory["status"], "ok")
             self.assertEqual(
@@ -205,9 +185,7 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(entered.wait(), 2)
                 b = await f.open(await asyncio.wait_for(f.submit(bank="second"), 2))
                 self.assertEqual((await read(f, b))["status"], "ok")
-                self.assertEqual(
-                    (await f.tool("close_get", identity(b)))["status"], "ok"
-                )
+                self.assertEqual((await f.tool("close_get", identity(b)))["status"], "ok")
                 self.assertFalse(slow.done())
             finally:
                 release.set()
@@ -234,16 +212,10 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
             def __init__(self, bank, post=False):
                 self.route = Route(bank, "branches" if post else "index")
                 self.prices = {self.route: 1}
-                self.bank = SimpleNamespace(
-                    read_contract=b"controlled" if post else None, durable=None
-                )
+                self.bank = SimpleNamespace(read_contract=b"controlled" if post else None, durable=None)
                 self.prefix = bank + "_"
                 self.runtime = SimpleNamespace(
-                    SPECS={
-                        self.route.tool: SimpleNamespace(
-                            json_schema=lambda: {"type": "object"}
-                        )
-                    }
+                    SPECS={self.route.tool: SimpleNamespace(json_schema=lambda: {"type": "object"})}
                 )
                 self.calls, self.receipts = [], []
                 self.entered, self.release = asyncio.Event(), asyncio.Event()
@@ -290,26 +262,20 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
             a = await tunnel.submit(get, "controlled GET", "a", get.receipts)
             b = await tunnel.submit(post, "controlled POST", "b", post.receipts)
             await tunnel.start(a["session_id"], "alpha")
-            slow = asyncio.create_task(
-                tunnel.call_get(a["session_id"], "alpha", "alpha_index", {})
-            )
+            slow = asyncio.create_task(tunnel.call_get(a["session_id"], "alpha", "alpha_index", {}))
             await asyncio.wait_for(get.entered.wait(), 2)
             with self.assertRaises(Denied):
                 await tunnel.call_post("beta", "branches", {"city": 4}, a["session_id"])
             with self.assertRaises(Denied):
                 await tunnel.call_post("beta", "branches", {"city": 5}, b["session_id"])
-            result = await asyncio.wait_for(
-                tunnel.call_post("beta", "branches", {"city": 4}, b["session_id"]), 2
-            )
+            result = await asyncio.wait_for(tunnel.call_post("beta", "branches", {"city": 4}, b["session_id"]), 2)
             self.assertEqual(result["session_id"], b["session_id"])
             self.assertEqual(result["result"]["bank"], "beta")
             self.assertTrue(result["accounting"]["settled"])
             self.assertFalse(slow.done())
             get.release.set()
             self.assertEqual((await slow)["result"]["bank"], "alpha")
-            self.assertEqual(
-                (await tunnel.close(a["session_id"], "alpha"))["bank_id"], "alpha"
-            )
+            self.assertEqual((await tunnel.close(a["session_id"], "alpha"))["bank_id"], "alpha")
             self.assertEqual(len(post.calls), 1)
             self.assertEqual(len(get.calls), 1)
         finally:
@@ -359,9 +325,7 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 result = await batch
             self.assertEqual(result["status"], "ok")
             rows = result["data"]["results"]
-            self.assertEqual(
-                [x["session_id"] for x in rows], [a["session_id"], b["session_id"]]
-            )
+            self.assertEqual([x["session_id"] for x in rows], [a["session_id"], b["session_id"]])
             self.assertEqual(
                 [x["data"]["result"]["data"]["facility"] for x in rows],
                 ["fixture facility", "second facility"],
@@ -402,6 +366,4 @@ class ConcurrentBanks(unittest.IsolatedAsyncioTestCase):
                 [("fixture", "blocked"), ("second", "ok")],
             )
             self.assertEqual((await f.tool("close_get", identity(b)))["status"], "ok")
-            self.assertTrue(
-                any(r.bank == "second" and r.settled for _, r in f.receipts)
-            )
+            self.assertTrue(any(r.bank == "second" and r.settled for _, r in f.receipts))
