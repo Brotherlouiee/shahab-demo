@@ -1,10 +1,10 @@
 """Local Adviser ingress. Only the server may install or replace a read binding."""
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path
 from hashlib import sha256
-import json
+from pathlib import Path
 from time import monotonic_ns
 from typing import Annotated, Any
 from uuid import UUID, uuid4
@@ -42,8 +42,7 @@ class AdviserRead:
     trace_tool: TraceTarget | None = None
 
 
-def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | None,
-                        bank: str) -> AdviserRead | None:
+def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | None, bank: str) -> AdviserRead | None:
     """Select only a server-published binding; do not construct authority from a proposal."""
     if isinstance(installed, AdviserRead):
         return installed if any(route.bank == bank for route in installed.accepted) else None
@@ -63,16 +62,21 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
         if not isinstance(binding, AdviserRead) or not isinstance(bank, str) or not bank:
             raise ValueError("invalid adviser publication")
         profile = json.loads(binding.bank.profile)
-        if (profile.get("bank_id") != bank or not binding.accepted
-                or sha256(binding.bank.profile).hexdigest() != binding.bank.profile_digest
-                or any(r.bank != bank for r in binding.accepted)
-                or any(r.bank != bank for r in binding.policy.routes)
-                or binding.policy.mcp_binding != binding.bank.binding()
-                or (runtime is not None and runtime is not binding.runtime)
-                or (artifact is not None and dict(binding.bank.artifact) != artifact)
-                or any(b.private.is_relative_to(binding.private) or binding.private.is_relative_to(b.private)
-                       for b in result.values())
-                or (isinstance(binding.trace_tool, TraceTarget) and binding.trace_tool.bank != bank)):
+        if (
+            profile.get("bank_id") != bank
+            or not binding.accepted
+            or sha256(binding.bank.profile).hexdigest() != binding.bank.profile_digest
+            or any(r.bank != bank for r in binding.accepted)
+            or any(r.bank != bank for r in binding.policy.routes)
+            or binding.policy.mcp_binding != binding.bank.binding()
+            or (runtime is not None and runtime is not binding.runtime)
+            or (artifact is not None and dict(binding.bank.artifact) != artifact)
+            or any(
+                b.private.is_relative_to(binding.private) or binding.private.is_relative_to(b.private)
+                for b in result.values()
+            )
+            or (isinstance(binding.trace_tool, TraceTarget) and binding.trace_tool.bank != bank)
+        ):
             raise ValueError("inconsistent adviser publication binding")
         runtime = binding.runtime
         artifact = dict(binding.bank.artifact)
@@ -82,8 +86,10 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
 
 def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str, object]]:
     """Metadata only; eligibility is checked again by the existing C02/SessionV2 path."""
-    if (getattr(app.state, "adviser_mcp_identity", None) is not identity
-            or identity.access.actor(identity.token) != identity.actor.account_id):
+    if (
+        getattr(app.state, "adviser_mcp_identity", None) is not identity
+        or identity.access.actor(identity.token) != identity.actor.account_id
+    ):
         return []
     installed = app.state.adviser_read
     if not isinstance(installed, Mapping):
@@ -92,17 +98,26 @@ def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str
     rows = []
     for bank, binding in sorted(installed.items()):
         policy = binding.policy
-        if (policy.actor != identity.actor.account_id or not policy.execution_allowed
-                or not policy.plan_entitled or not policy.source_permitted
-                or now >= min(policy.consent_until, policy.authority_until)
-                or policy.mcp_binding != binding.bank.binding()):
+        if (
+            policy.actor != identity.actor.account_id
+            or not policy.execution_allowed
+            or not policy.plan_entitled
+            or not policy.source_permitted
+            or now >= min(policy.consent_until, policy.authority_until)
+            or policy.mcp_binding != binding.bank.binding()
+        ):
             continue
         eligible = set(binding.accepted) & policy.routes & policy.live_need & policy.published
         tools = sorted({r.tool for r in eligible if r.bank == bank})
         if tools:
-            rows.append(dict(bank_id=bank, profile_digest=binding.bank.profile_digest,
-                             mode="get" if binding.bank.read_contract is None else "post",
-                             tools=tools))
+            rows.append(
+                dict(
+                    bank_id=bank,
+                    profile_digest=binding.bank.profile_digest,
+                    mode="get" if binding.bank.read_contract is None else "post",
+                    tools=tools,
+                )
+            )
     return rows
 
 
@@ -118,14 +133,19 @@ class Proposal(BaseModel):
 @dataclass(frozen=True, repr=False)
 class LocalAdviserIdentity:
     """Only the existing explicitly installed LOCAL owner credential."""
+
     access: AccountAccess
     actor: AccountActor
     token: str
 
 
 def prepare_public_read(
-    proposal: Proposal, app: Any, actor: AccountActor, access: AccountAccess,
-    token: str, correlation: str,
+    proposal: Proposal,
+    app: Any,
+    actor: AccountActor,
+    access: AccountAccess,
+    token: str,
+    correlation: str,
 ) -> tuple[AdviserTunnel, SessionV2, list[ReceiptV2]]:
     """One admission path for the authenticated HTTP and local MCP entrances."""
     installed = app.state.adviser_read
@@ -183,8 +203,9 @@ def prepare_public_read(
             raise forbidden from error
         route = replace(published_route, arguments=tuple(sorted(chosen.items())))
         accepted = {route: accepted[published_route]}
-        scoped_policy = replace(policy, routes=frozenset({route}), live_need=frozenset({route}),
-                                published=frozenset({route}))
+        scoped_policy = replace(
+            policy, routes=frozenset({route}), live_need=frozenset({route}), published=frozenset({route})
+        )
     session = SessionV2.from_backend(
         access,
         token,
@@ -201,23 +222,40 @@ def prepare_public_read(
 
 
 async def submit_local_question(
-    app: Any, identity: LocalAdviserIdentity, question: str, bank: str,
-    delivery_limit: int | None = None, continuation: str | None = None,
+    app: Any,
+    identity: LocalAdviserIdentity,
+    question: str,
+    bank: str,
+    delivery_limit: int | None = None,
+    continuation: str | None = None,
 ) -> dict[str, object]:
     """Trusted LOCAL-only MCP admission; model supplies only the ordinary proposal."""
     try:
-        if (app.state.settings.environment is not AppEnvironment.LOCAL
-                or getattr(app.state, "adviser_mcp_identity", None) is not identity
-                or identity.access.actor(identity.token) != identity.actor.account_id):
+        if (
+            app.state.settings.environment is not AppEnvironment.LOCAL
+            or getattr(app.state, "adviser_mcp_identity", None) is not identity
+            or identity.access.actor(identity.token) != identity.actor.account_id
+        ):
             raise Denied("unauthorized")
         proposal = Proposal(question=question, bank=bank, delivery_limit=delivery_limit, continuation=continuation)
         correlation = uuid4().hex
         tunnel, session, receipts = prepare_public_read(
-            proposal, app, identity.actor, identity.access, identity.token, correlation,
+            proposal,
+            app,
+            identity.actor,
+            identity.access,
+            identity.token,
+            correlation,
         )
-        return {"status": "ok", "data": await tunnel.submit(
-            session, proposal.question, correlation, receipts,
-        )}
+        return {
+            "status": "ok",
+            "data": await tunnel.submit(
+                session,
+                proposal.question,
+                correlation,
+                receipts,
+            ),
+        }
     except (AccessFailure, ApiError, Denied, OSError, ValidationError):
         return {"status": "blocked", "data": {"reason": "scope_or_execution_denied"}}
 
@@ -232,7 +270,12 @@ async def public_read(
 ) -> dict[str, object]:
     correlation = correlation_id_for(request)
     tunnel, session, receipts = prepare_public_read(
-        proposal, request.app, actor, access, token, correlation,
+        proposal,
+        request.app,
+        actor,
+        access,
+        token,
+        correlation,
     )
     unavailable = ApiError(status_code=503, code=ErrorCode.SERVICE_UNAVAILABLE, message="Public read unavailable.")
     forbidden = ApiError(status_code=403, code=ErrorCode.FORBIDDEN, message="Public read denied.")

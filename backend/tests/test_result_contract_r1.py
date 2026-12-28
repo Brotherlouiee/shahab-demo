@@ -1,5 +1,6 @@
 """M03-T16 R1. Existing alpha Core fixture, real SessionV2/Host/worker,
 mock HTTP transport. No bank traffic or operational profiles/settings."""
+
 import asyncio
 import json
 import sys
@@ -13,14 +14,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
-from pydantic import ValidationError
 import unified_local_runtime as runtime
-from shahab_mcp_core import server
-from shahab_mcp_core.source import SourceClient
 from backend.app.accounts.access import AccountAccess, MockOtpProvider
 from backend.app.accounts.public_read import Denied, ReadPolicyV1, ReadScope, Route
 from backend.app.application.mcp_session import PublishedBank, SessionV2
 from backend.app.application.tunnel_session import AdviserTunnel
+from pydantic import ValidationError
+from shahab_mcp_core import server
+from shahab_mcp_core.source import SourceClient
 
 sys.path.insert(0, str(runtime.get.HERE.parent.parent / "tests_candidate"))
 from test_mission_offline_development import fixture
@@ -40,26 +41,57 @@ class ControlledSession(SessionV2):
         self.dispatches = []
         self.mutate = mutate
         c = runtime.get.runner.candidate
-        artifact = dict(version=c.VERSION, wheel=digest(c.WHEEL.read_bytes()),
-                        manifest=digest(c.MANIFEST.read_bytes()), lock=digest(c.LOCK.read_bytes()))
+        artifact = dict(
+            version=c.VERSION,
+            wheel=digest(c.WHEEL.read_bytes()),
+            manifest=digest(c.MANIFEST.read_bytes()),
+            lock=digest(c.LOCK.read_bytes()),
+        )
         raw = json.dumps(profile).encode()
         bank = PublishedBank(raw, digest(raw), artifact, runtime.code_pins(), 200, 100000000, 60, 200)
         seeds = {SourceClient.canonical_url(u) for urls in profile["source_routes"].values() for u in urls}
-        routes = frozenset(Route("alpha-public", "alpha", n, u, (), "public-content", "public-read")
-                           for n in runtime.SPECS for u in seeds)
+        routes = frozenset(
+            Route("alpha-public", "alpha", n, u, (), "public-content", "public-read")
+            for n in runtime.SPECS
+            for u in seeds
+        )
         access = AccountAccess(MockOtpProvider())
         token = access.verify_code(access.request_code("local-owner", "127.0.0.1"), "123456")
         actor = uuid4()
         access.bind_account(token, actor)
         exp = time.monotonic_ns() + 3600000000000
-        self.policy = ReadPolicyV1(actor=actor, tenant=uuid4(), role="local-owner", plan="fixture",
-                      purpose="adviser.public", revision="fixture-r1", routes=routes, execution_allowed=True,
-                      consent_until=exp, authority_until=exp, ttl_ns=60000000000, requests=200,
-                      byte_limit=100000000, cost_limit=200, renewals=10, domain="alpha-public",
-                      experience_mode="adviser", published=routes, live_need=routes, plan_entitled=True,
-                      source_permitted=True, mcp_binding=bank.binding())
-        super().__init__(ReadScope(access, token, lambda _: self.policy), dict.fromkeys(routes, 1),
-                         bank, runtime, path, receipts.append)
+        self.policy = ReadPolicyV1(
+            actor=actor,
+            tenant=uuid4(),
+            role="local-owner",
+            plan="fixture",
+            purpose="adviser.public",
+            revision="fixture-r1",
+            routes=routes,
+            execution_allowed=True,
+            consent_until=exp,
+            authority_until=exp,
+            ttl_ns=60000000000,
+            requests=200,
+            byte_limit=100000000,
+            cost_limit=200,
+            renewals=10,
+            domain="alpha-public",
+            experience_mode="adviser",
+            published=routes,
+            live_need=routes,
+            plan_entitled=True,
+            source_permitted=True,
+            mcp_binding=bank.binding(),
+        )
+        super().__init__(
+            ReadScope(access, token, lambda _: self.policy),
+            dict.fromkeys(routes, 1),
+            bank,
+            runtime,
+            path,
+            receipts.append,
+        )
 
     def respond(self, req):
         assert req.method == "GET" and str(req.url) in self.fixtures
@@ -70,22 +102,28 @@ class ControlledSession(SessionV2):
     async def _start(self, folder):
         self.host, pins = self._issue(folder)
         mailbox = self.host.channel()
+
         def capture(loaded, *, adapter, authorization_provider):
             self.adapter = adapter
+
         # Exercise the actual scoped worker, not a synthetic tool response.
         # Only the STDIO boundary is replaced by the in-process test adapter.
         with patch.object(server, "run_stdio", capture):
-            await asyncio.to_thread(runtime.get.worker, folder, mailbox, pins,
-                                    transport=httpx.MockTransport(self.respond))
+            await asyncio.to_thread(
+                runtime.get.worker, folder, mailbox, pins, transport=httpx.MockTransport(self.respond)
+            )
         self.prefix = "alpha_"
-        async def wait(): return 0
-        self.child = SimpleNamespace(stdin=SimpleNamespace(close=self.adapter.client.close),
-                                     wait=wait, returncode=0)
+
+        async def wait():
+            return 0
+
+        self.child = SimpleNamespace(stdin=SimpleNamespace(close=self.adapter.client.close), wait=wait, returncode=0)
 
     async def _rpc(self, method, params, **kwargs):
         assert method == "tools/call"
-        response = await asyncio.to_thread(self.adapter.call, params["name"].removeprefix(self.prefix),
-                                           params["arguments"])
+        response = await asyncio.to_thread(
+            self.adapter.call, params["name"].removeprefix(self.prefix), params["arguments"]
+        )
         content = response.model_dump(mode="json")
         if self.mutate:
             self.mutate(content)
@@ -120,8 +158,12 @@ class ResultContractR1(unittest.IsolatedAsyncioTestCase):
 
     async def test_foreign_source_outside_scope(self):
         def corrupt(c):
-            c["sources"][0].update(url="https://beta.example.org/services",
-                                    requested_url="https://beta.example.org/services", bank_id="beta")
+            c["sources"][0].update(
+                url="https://beta.example.org/services",
+                requested_url="https://beta.example.org/services",
+                bank_id="beta",
+            )
+
         await self.malformed(corrupt)
 
     async def test_incompatible_contract(self):
@@ -147,9 +189,12 @@ class ResultContractR1(unittest.IsolatedAsyncioTestCase):
 
     async def test_forged_derived_provenance(self):
         s = ControlledSession(self.root, self.receipts)
+
         def corrupt(c):
-            c["data"]["items"][0].update(snippet_source_url="https://beta.example.org/forged",
-                                           snippet_source_sha256="0"*64, snippet="forged")
+            c["data"]["items"][0].update(
+                snippet_source_url="https://beta.example.org/forged", snippet_source_sha256="0" * 64, snippet="forged"
+            )
+
         with self.assertRaises(Denied):
             async with s:
                 first = await s.call("alpha_services", {})

@@ -13,8 +13,8 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
-from uuid import uuid4
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,18 +36,16 @@ _C02_APPROVALS: dict[str, str] = {}
 
 def _backend_app_digest() -> str:
     """Bind the approved pre-T20 application tree, excluding this publisher."""
-    files = sorted((ROOT / "backend/app").rglob("*.py"),
-                   key=lambda p: p.relative_to(ROOT).as_posix())
-    if not files or any(not p.is_file() or p.is_symlink() or p.resolve(strict=True) != p
-                        for p in files):
+    files = sorted((ROOT / "backend/app").rglob("*.py"), key=lambda p: p.relative_to(ROOT).as_posix())
+    if not files or any(not p.is_file() or p.is_symlink() or p.resolve(strict=True) != p for p in files):
         raise ValueError("untrusted backend application tree")
-    rows = [[p.relative_to(ROOT).as_posix(), sha256(p.read_bytes()).hexdigest()]
-            for p in files]
+    rows = [[p.relative_to(ROOT).as_posix(), sha256(p.read_bytes()).hexdigest()] for p in files]
     return sha256(json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _published_bank(runtime, profile_raw: bytes, profile: dict, private: Path,
-                    publication: Path | None, publication_sha256: str | None):
+def _published_bank(
+    runtime, profile_raw: bytes, profile: dict, private: Path, publication: Path | None, publication_sha256: str | None
+):
     """Publish the actual evaluated C02 grant, never a self-approved digest."""
     from backend.app.application.mcp_session import PublishedBank
 
@@ -64,9 +62,13 @@ def _published_bank(runtime, profile_raw: bytes, profile: dict, private: Path,
     approval_ref = _C02_APPROVALS.get(publication_sha256)
     if publication is None or approval_ref is None:
         raise ValueError("an independently approved C02 publication is required")
-    if (not publication.is_absolute() or not publication.is_relative_to(private)
-            or publication.is_symlink() or not publication.is_file()
-            or publication.resolve(strict=True) != publication):
+    if (
+        not publication.is_absolute()
+        or not publication.is_relative_to(private)
+        or publication.is_symlink()
+        or not publication.is_file()
+        or publication.resolve(strict=True) != publication
+    ):
         raise ValueError("publication must be a regular file in the private directory")
     with publication.open("rb") as stream:
         raw = stream.read(1_000_001)
@@ -78,12 +80,19 @@ def _published_bank(runtime, profile_raw: bytes, profile: dict, private: Path,
     signing = approved.get("signing")
     durable = approved.get("durable")
     if contract is not None:
-        if (not isinstance(contract, dict) or contract.get("effect") != "public_read_only"
-                or not isinstance(seed, str) or not seed.startswith("https://")
-                or profile.get("read_contracts", {}).get(contract.get("operation")) != contract.get("contract")
-                or not any(seed in urls for urls in profile["source_routes"].values())
-                or not (any(step["method"] == "POST" for step in contract.get("steps", ()))
-                        or signing is not None or durable is not None)):
+        if (
+            not isinstance(contract, dict)
+            or contract.get("effect") != "public_read_only"
+            or not isinstance(seed, str)
+            or not seed.startswith("https://")
+            or profile.get("read_contracts", {}).get(contract.get("operation")) != contract.get("contract")
+            or not any(seed in urls for urls in profile["source_routes"].values())
+            or not (
+                any(step["method"] == "POST" for step in contract.get("steps", ()))
+                or signing is not None
+                or durable is not None
+            )
+        ):
             raise ValueError("reviewed public read contract and seed required")
         runner.selection(contract)
         if bool(signing is not None) != any("provider" in step for step in contract["steps"]):
@@ -94,45 +103,79 @@ def _published_bank(runtime, profile_raw: bytes, profile: dict, private: Path,
         # a reviewed POST publication binds the entire affected composition.
         paths = []
         if "resources" in contract:
-            paths.extend([runner.HERE.parent / "requirements-post-optional-v2.lock",
-                          runner.HERE.parent / "requirements-post-formats.lock"])
+            paths.extend(
+                [
+                    runner.HERE.parent / "requirements-post-optional-v2.lock",
+                    runner.HERE.parent / "requirements-post-formats.lock",
+                ]
+            )
             legacy = runner.legacy_lock(contract)
             if legacy:
                 paths.append(legacy)
         if "resource_policy_v1" in contract:
-            paths.extend(runner.HERE.parent / name for name in ("resource_runtime.py", "resource_gate.py",
-                                                               "resource_verify.py", "resource_reconcile.py"))
+            paths.extend(
+                runner.HERE.parent / name
+                for name in ("resource_runtime.py", "resource_gate.py", "resource_verify.py", "resource_reconcile.py")
+            )
         if durable is not None:
-            if (not isinstance(durable, dict) or set(durable) != {"dev_manifest", "dev_manifest_sha256", "mission", "key_file", "components"}
-                    or (contract.get("paging") or {}).get("version") != 2 or "resource_policy_v1" not in contract):
+            if (
+                not isinstance(durable, dict)
+                or set(durable) != {"dev_manifest", "dev_manifest_sha256", "mission", "key_file", "components"}
+                or (contract.get("paging") or {}).get("version") != 2
+                or "resource_policy_v1" not in contract
+            ):
                 raise ValueError("reviewed P16 store configuration required")
             paths.extend(runner.HERE.parent / name for name in runner.DURABLE_COMPONENTS)
-            if durable["components"] != {name: sha256((runner.HERE.parent / name).read_bytes()).hexdigest()
-                                         for name in runner.DURABLE_COMPONENTS}:
+            if durable["components"] != {
+                name: sha256((runner.HERE.parent / name).read_bytes()).hexdigest() for name in runner.DURABLE_COMPONENTS
+            }:
                 raise ValueError("P16 component identity mismatch")
         code.update({p.name: sha256(p.read_bytes()).hexdigest() for p in paths})
     elif seed is not None or profile.get("read_contracts") or signing is not None or durable is not None:
         raise ValueError("unapproved read contract")
     assessment = approved["c02_assessment"]
     fields = {"policy", "complexity", "risk", "information_need", "evaluation_basis", "request_class"}
-    if (not isinstance(assessment, dict) or set(assessment) != fields
-            or assessment["policy"] != "ADR-RAG-10"
-            or any(not isinstance(assessment[k], str) or not assessment[k].strip() for k in fields)):
+    if (
+        not isinstance(assessment, dict)
+        or set(assessment) != fields
+        or assessment["policy"] != "ADR-RAG-10"
+        or any(not isinstance(assessment[k], str) or not assessment[k].strip() for k in fields)
+    ):
         raise ValueError("evaluated C02 assessment is required")
     limits = approved["limits"]
-    required = {"requests", "calls", "decoded_bytes", "seconds", "per_response_bytes", "cost_limit",
-                "renewals", "authority_seconds", "cache_ttl", "max_redirects", "generation_seconds"}
-    if (not isinstance(limits, dict) or set(limits) != required
-            or any(type(v) is not int or v < 0 for v in limits.values())
-            or any(not limits[k] for k in required - {"renewals", "cache_ttl", "max_redirects"})
-            or limits["cache_ttl"] != 0
-            or not limits["generation_seconds"] <= limits["seconds"] <= limits["authority_seconds"]
-            or not 1024 <= limits["per_response_bytes"] <= limits["decoded_bytes"]):
+    required = {
+        "requests",
+        "calls",
+        "decoded_bytes",
+        "seconds",
+        "per_response_bytes",
+        "cost_limit",
+        "renewals",
+        "authority_seconds",
+        "cache_ttl",
+        "max_redirects",
+        "generation_seconds",
+    }
+    if (
+        not isinstance(limits, dict)
+        or set(limits) != required
+        or any(type(v) is not int or v < 0 for v in limits.values())
+        or any(not limits[k] for k in required - {"renewals", "cache_ttl", "max_redirects"})
+        or limits["cache_ttl"] != 0
+        or not limits["generation_seconds"] <= limits["seconds"] <= limits["authority_seconds"]
+        or not 1024 <= limits["per_response_bytes"] <= limits["decoded_bytes"]
+    ):
         raise ValueError("invalid evaluated C02 limits")
-    if (approved["status"] != "APPROVED" or approved["policy"] != _T20_POLICY
-            or approved["approval_ref"] != approval_ref or approved["bank"] != profile["bank_id"]
-            or approved["profile_digest"] != profile_digest or approved["artifact"] != artifact
-            or approved["code"] != code or approved["backend_app_sha256"] != _backend_app_digest()):
+    if (
+        approved["status"] != "APPROVED"
+        or approved["policy"] != _T20_POLICY
+        or approved["approval_ref"] != approval_ref
+        or approved["bank"] != profile["bank_id"]
+        or approved["profile_digest"] != profile_digest
+        or approved["artifact"] != artifact
+        or approved["code"] != code
+        or approved["backend_app_sha256"] != _backend_app_digest()
+    ):
         raise ValueError("publication identity mismatch")
     runner.verify(**artifact)
     catalog_scopes = tuple(approved["catalog_scopes"])
@@ -140,24 +183,41 @@ def _published_bank(runtime, profile_raw: bytes, profile: dict, private: Path,
     redirects = tuple(approved["redirects"])
     if contract is not None and (catalog_scopes or selected_scopes or redirects):
         raise ValueError("public read contract must retain its independent exact authority")
-    if (bool(redirects) != bool(limits["max_redirects"])
-            or limits["max_redirects"] != (profile["runtime"]["max_redirects"] if redirects else 0)
-            or any(set(hop) != {"from", "to", "status"}
-                   or not runtime.get.authority.catalog_redirect_pair(approved, hop) for hop in redirects)):
+    if (
+        bool(redirects) != bool(limits["max_redirects"])
+        or limits["max_redirects"] != (profile["runtime"]["max_redirects"] if redirects else 0)
+        or any(
+            set(hop) != {"from", "to", "status"} or not runtime.get.authority.catalog_redirect_pair(approved, hop)
+            for hop in redirects
+        )
+    ):
         raise ValueError("published catalog redirects not reviewed")
-    assessment_sha256 = sha256(json.dumps(assessment, sort_keys=True, ensure_ascii=True,
-                                          separators=(",", ":")).encode()).hexdigest()
-    return PublishedBank(profile=profile_raw, profile_digest=profile_digest,
-                         artifact=artifact, code=code, requests=limits["requests"],
-                         decoded_bytes=limits["decoded_bytes"], seconds=limits["seconds"], calls=limits["calls"],
-                         read_contract=(json.dumps(contract, ensure_ascii=False, sort_keys=True,
-                                                    separators=(",", ":")).encode() if contract is not None else None),
-                         seed=seed, catalog_scopes=catalog_scopes, selected_scopes=selected_scopes, redirects=redirects,
-                         c02_limits=dict(limits), c02_assessment_sha256=assessment_sha256,
-                         signing=(json.dumps(signing, sort_keys=True, separators=(",", ":")).encode()
-                                  if signing is not None else None),
-                         durable=(json.dumps(durable, sort_keys=True, separators=(",", ":")).encode()
-                                  if durable is not None else None))
+    assessment_sha256 = sha256(
+        json.dumps(assessment, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return PublishedBank(
+        profile=profile_raw,
+        profile_digest=profile_digest,
+        artifact=artifact,
+        code=code,
+        requests=limits["requests"],
+        decoded_bytes=limits["decoded_bytes"],
+        seconds=limits["seconds"],
+        calls=limits["calls"],
+        read_contract=(
+            json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            if contract is not None
+            else None
+        ),
+        seed=seed,
+        catalog_scopes=catalog_scopes,
+        selected_scopes=selected_scopes,
+        redirects=redirects,
+        c02_limits=dict(limits),
+        c02_assessment_sha256=assessment_sha256,
+        signing=(json.dumps(signing, sort_keys=True, separators=(",", ":")).encode() if signing is not None else None),
+        durable=(json.dumps(durable, sort_keys=True, separators=(",", ":")).encode() if durable is not None else None),
+    )
 
 
 def _profile_https(url, domains):
@@ -166,8 +226,14 @@ def _profile_https(url, domains):
         return False
     try:
         u = urlsplit(url)
-        return (u.scheme == "https" and u.hostname in domains and u.username is None
-                and u.password is None and u.port in (None, 443) and not u.fragment)
+        return (
+            u.scheme == "https"
+            and u.hostname in domains
+            and u.username is None
+            and u.password is None
+            and u.port in (None, 443)
+            and not u.fragment
+        )
     except ValueError:
         return False
 
@@ -176,6 +242,7 @@ def _c02_policy(bank, routes, actor_id, tenant, authority_seconds, now, domain):
     """C02 grants are evaluated outside the transport; the actual account
     lifetime is a stricter independent control, never extended by publication."""
     from backend.app.accounts.public_read import ReadPolicyV1
+
     limits = bank.c02_limits
     if limits is None or not bank.c02_assessment_sha256 or authority_seconds <= 0:
         raise ValueError("evaluated C02 grant unavailable")
@@ -197,19 +264,37 @@ def _c02_policy(bank, routes, actor_id, tenant, authority_seconds, now, domain):
         seconds = min(seconds, remaining)
     expiry = now + seconds * 1_000_000_000
     return ReadPolicyV1(
-        actor=actor_id, tenant=tenant, role="local-owner", plan="local-owner-c02",
-        purpose="adviser.public", revision="local-owner-c02-v1:" + bank.c02_assessment_sha256,
-        routes=routes, execution_allowed=True, consent_until=expiry, authority_until=expiry,
-        ttl_ns=limits["generation_seconds"] * 1_000_000_000, requests=limits["requests"],
-        byte_limit=limits["decoded_bytes"], cost_limit=limits["cost_limit"], renewals=limits["renewals"],
-        domain=domain, experience_mode="adviser", published=routes, live_need=routes,
-        plan_entitled=True, source_permitted=True, mcp_binding=bank.binding(),
+        actor=actor_id,
+        tenant=tenant,
+        role="local-owner",
+        plan="local-owner-c02",
+        purpose="adviser.public",
+        revision="local-owner-c02-v1:" + bank.c02_assessment_sha256,
+        routes=routes,
+        execution_allowed=True,
+        consent_until=expiry,
+        authority_until=expiry,
+        ttl_ns=limits["generation_seconds"] * 1_000_000_000,
+        requests=limits["requests"],
+        byte_limit=limits["decoded_bytes"],
+        cost_limit=limits["cost_limit"],
+        renewals=limits["renewals"],
+        domain=domain,
+        experience_mode="adviser",
+        published=routes,
+        live_need=routes,
+        plan_entitled=True,
+        source_permitted=True,
+        mcp_binding=bank.binding(),
     )
 
 
 def _trace_callback(bank_id, tool_trace_path):
     trace_lock = threading.Lock()
-    def trace_tool(correlation: str, tool: str, arguments: dict[str, object], result: object, call_ordinal: int | None = None) -> None:
+
+    def trace_tool(
+        correlation: str, tool: str, arguments: dict[str, object], result: object, call_ordinal: int | None = None
+    ) -> None:
         encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         item = {
             "traceType": "agent_tool_call",
@@ -230,6 +315,7 @@ def _trace_callback(bank_id, tool_trace_path):
         with trace_lock, tool_trace_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
             stream.flush()
+
     return trace_tool
 
 
@@ -238,6 +324,7 @@ def _diagnostic_worker(parent: int, bank_id: str, path: Path) -> int:
     if sys.platform == "linux":
         import ctypes
         import signal
+
         if ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGKILL, 0, 0, 0) != 0:
             return 2
         if os.getppid() != parent:
@@ -271,17 +358,28 @@ def main() -> int:
     parser.add_argument("--adviser-private", type=Path)
     parser.add_argument("--adviser-publication", type=Path)
     parser.add_argument("--adviser-publication-sha256")
-    parser.add_argument("--adviser-bank", nargs=4, action="append",
-                        metavar=("PROFILE", "PRIVATE", "PUBLICATION", "SHA256"),
-                        help="Register one independently approved bank; repeat for other banks.")
+    parser.add_argument(
+        "--adviser-bank",
+        nargs=4,
+        action="append",
+        metavar=("PROFILE", "PRIVATE", "PUBLICATION", "SHA256"),
+        help="Register one independently approved bank; repeat for other banks.",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8769, type=int)
     args = parser.parse_args()
     if args.adviser_bank:
         if not args.local_owner_20q:
             parser.error("bank publications require the existing local owner policy")
-        if any(value is not None for value in (args.adviser_profile, args.adviser_private,
-                                               args.adviser_publication, args.adviser_publication_sha256)):
+        if any(
+            value is not None
+            for value in (
+                args.adviser_profile,
+                args.adviser_private,
+                args.adviser_publication,
+                args.adviser_publication_sha256,
+            )
+        ):
             parser.error("choose either an existing single bank or the publication collection")
     if args.adviser_publication is not None or args.adviser_publication_sha256 is not None:
         if not args.local_owner_20q:
@@ -341,15 +439,21 @@ def main() -> int:
             parser.error("local owner mode requires an existing bank profile and private session directory")
         from backend.app.accounts.access import AccountAccess, MockOtpProvider
         from backend.app.accounts.identity import AccountActor
-        from backend.app.accounts.public_read import ReadPolicyV1, Route
+        from backend.app.accounts.public_read import Route
         from backend.app.api.v1.account_access import access_service, authenticated_account, bearer_token
         from backend.app.api.v1.adviser import AdviserRead, LocalAdviserIdentity
         from backend.app.application.mcp_session import ReceiptV2
 
-        specs = [(Path(profile), Path(private), Path(publication), digest)
-                 for profile, private, publication, digest in args.adviser_bank] if args.adviser_bank else [
-                     (args.adviser_profile, args.adviser_private,
-                      args.adviser_publication, args.adviser_publication_sha256)]
+        specs = (
+            [
+                (Path(profile), Path(private), Path(publication), digest)
+                for profile, private, publication, digest in args.adviser_bank
+            ]
+            if args.adviser_bank
+            else [
+                (args.adviser_profile, args.adviser_private, args.adviser_publication, args.adviser_publication_sha256)
+            ]
+        )
         actor_id = uuid4()
         tenant = uuid4()
         access = AccountAccess(MockOtpProvider())
@@ -377,8 +481,9 @@ def main() -> int:
                 stream.write(json.dumps(item, sort_keys=True) + "\n")
                 stream.flush()
 
-        from backend.app.application.tunnel_session import TraceTarget
         from backend.app.api.v1.adviser import published_bindings
+        from backend.app.application.tunnel_session import TraceTarget
+
         bindings = {}
         for spec in specs:
             profile_path, private, publication, publication_sha256 = spec
@@ -393,8 +498,10 @@ def main() -> int:
                 or not isinstance(profile.get("bank_id"), str)
                 or not isinstance(profile.get("official_domains"), list)
                 or not profile["official_domains"]
-                or not all(isinstance(d, str) and d and not d.endswith((".test", ".invalid", ".localhost", ".example"))
-                           for d in profile["official_domains"])
+                or not all(
+                    isinstance(d, str) and d and not d.endswith((".test", ".invalid", ".localhost", ".example"))
+                    for d in profile["official_domains"]
+                )
                 or not _profile_https(profile.get("base_url"), profile["official_domains"])
             ):
                 parser.error("local owner policy requires an independently published HTTPS profile")
@@ -405,8 +512,7 @@ def main() -> int:
                 parser.error("adviser private directory must be a real directory")
 
             try:
-                bank = _published_bank(runtime, profile_raw, profile, private,
-                                       publication, publication_sha256)
+                bank = _published_bank(runtime, profile_raw, profile, private, publication, publication_sha256)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 parser.error(f"adviser publication rejected: {type(error).__name__}")
             bank_id = profile["bank_id"]
@@ -440,18 +546,33 @@ def main() -> int:
                 if bank.seed not in destinations:
                     parser.error("reviewed public-read seed is not published")
                 selection = runtime.get.runner.selection(contract)
-                routes = frozenset({Route(domain, bank_id, contract["operation"],
-                                          contract["steps"][-1]["url"], tuple(sorted(selection.items())),
-                                          "public-content", "public-read")})
-            if bank_id in bindings or any(private.is_relative_to(row.private)
-                                          or row.private.is_relative_to(private)
-                                          for row in bindings.values()):
+                routes = frozenset(
+                    {
+                        Route(
+                            domain,
+                            bank_id,
+                            contract["operation"],
+                            contract["steps"][-1]["url"],
+                            tuple(sorted(selection.items())),
+                            "public-content",
+                            "public-read",
+                        )
+                    }
+                )
+            if bank_id in bindings or any(
+                private.is_relative_to(row.private) or row.private.is_relative_to(private) for row in bindings.values()
+            ):
                 parser.error("bank publications must have distinct identities and private directories")
             policy = _c02_policy(bank, routes, actor_id, tenant, access.remaining(token), monotonic_ns(), domain)
             accepted = {route: 1 for route in routes}
-            trace_name = ("adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"
-                          if args.adviser_bank else "adviser-agent-tool-trace.jsonl")
-            trace_target = TraceTarget(ROOT / "outputs" / trace_name, bank_id, runtime.launcher, Path(__file__).resolve())
+            trace_name = (
+                "adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"
+                if args.adviser_bank
+                else "adviser-agent-tool-trace.jsonl"
+            )
+            trace_target = TraceTarget(
+                ROOT / "outputs" / trace_name, bank_id, runtime.launcher, Path(__file__).resolve()
+            )
             bindings[bank_id] = AdviserRead(policy, accepted, bank, runtime, private, audit, trace_target)
         try:
             checked = published_bindings(bindings)
@@ -461,8 +582,9 @@ def main() -> int:
         local_access, local_actor, local_token = access, actor, token
         adviser_mcp_identity = LocalAdviserIdentity(access, actor, token)
 
-    app = create_app(settings, adviser_read=adviser_read, adviser_runtime=runtime,
-                     adviser_mcp_identity=adviser_mcp_identity)
+    app = create_app(
+        settings, adviser_read=adviser_read, adviser_runtime=runtime, adviser_mcp_identity=adviser_mcp_identity
+    )
     if local_access is not None and local_actor is not None and local_token is not None:
         app.dependency_overrides[access_service] = lambda: local_access
         # Build a fresh request-scoped actor wrapper around the stable synthetic

@@ -1,8 +1,8 @@
 """Controlled diagnostic trace acceptance checks (no bank or tunnel)."""
+
 import ast
 import asyncio
 import json
-import logging
 import tempfile
 import threading
 import time
@@ -38,10 +38,16 @@ def real_trace(path, json_api=json):
     # Exercise the actual diagnostic function only; never execute host.main.
     host = Path(__file__).resolve().parents[2] / "scripts" / "phase2_tunnel_host.py"
     tree = ast.parse(host.read_text(encoding="utf-8"))
-    function = next(node for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef) and node.name == "trace_tool")
-    namespace = dict(json=json_api, datetime=datetime, UTC=UTC, sha256=sha256,
-                     bank_id="fixture", trace_lock=threading.Lock(), tool_trace_path=path)
+    function = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "trace_tool")
+    namespace = dict(
+        json=json_api,
+        datetime=datetime,
+        UTC=UTC,
+        sha256=sha256,
+        bank_id="fixture",
+        trace_lock=threading.Lock(),
+        tool_trace_path=path,
+    )
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(host), "exec"), namespace)
     return namespace["trace_tool"]
 
@@ -50,7 +56,7 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
     async def idle(self, writer):
         async with asyncio.timeout(3):
             while writer.active is not None or writer.pending:
-                await asyncio.sleep(.005)
+                await asyncio.sleep(0.005)
 
     async def direct(self, writer, call):
         read = TunnelRead(FakeSession(), "corr-test", [], writer.write, trace_writer=writer)
@@ -71,16 +77,31 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
             path = Path(tmp) / "trace.jsonl"
             writer = _DiagnosticTrace(real_trace(path))
             result = {"status": "ok", "data": ["sample"]}
+
             async def tool(*args):
                 return result
+
             read, reply = await self.direct(writer, tool)
             self.assertEqual(await self.finish(read, reply), result)
             row = json.loads(path.read_text(encoding="utf-8"))
-            encoded = json.dumps(result, ensure_ascii=False, sort_keys=True,
-                                 separators=(",", ":")).encode()
-            self.assertEqual(set(row), {"traceType", "timestamp", "correlationId", "bank",
-                "tool", "arguments", "resultSha256", "resultBytes", "resultStatus",
-                "traceOutcome", "errorType", "deniedReason"})
+            encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            self.assertEqual(
+                set(row),
+                {
+                    "traceType",
+                    "timestamp",
+                    "correlationId",
+                    "bank",
+                    "tool",
+                    "arguments",
+                    "resultSha256",
+                    "resultBytes",
+                    "resultStatus",
+                    "traceOutcome",
+                    "errorType",
+                    "deniedReason",
+                },
+            )
             self.assertEqual(row["correlationId"], "corr-test")
             self.assertEqual(row["tool"], "fixture_read")
             self.assertEqual(row["arguments"], {"page": 1})
@@ -93,21 +114,27 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
             path = Path(tmp) / "trace.jsonl"
             bad_json = SimpleNamespace(dumps=Mock(side_effect=TypeError("injected")))
             writer = _DiagnosticTrace(real_trace(path, bad_json))
+
             async def tool(*args):
                 return {"status": "ok"}
+
             with self.assertLogs(LOGGER, "ERROR") as log:
                 read, reply = await self.direct(writer, tool)
                 self.assertEqual(await self.finish(read, reply), {"status": "ok"})
             self.assertFalse(path.exists())
-            self.assertIn("TRACE_EVIDENCE_INCOMPLETE correlation_id=corr-test tool=fixture_read reason=TypeError",
-                          "\n".join(log.output))
+            self.assertIn(
+                "TRACE_EVIDENCE_INCOMPLETE correlation_id=corr-test tool=fixture_read reason=TypeError",
+                "\n".join(log.output),
+            )
 
     async def test_AC02_success_file_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "missing-parent" / "trace.jsonl"
             writer = _DiagnosticTrace(real_trace(path))
+
             async def tool(*args):
                 return {"status": "ok"}
+
             with self.assertLogs(LOGGER, "ERROR") as log:
                 read, reply = await self.direct(writer, tool)
                 self.assertEqual(await self.finish(read, reply), {"status": "ok"})
@@ -117,11 +144,14 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
     async def test_AC03_original_tool_error_even_on_trace_error(self):
         error = Denied("scope")
         captured = []
+
         def broken(*args):
             captured.append(args)
             raise OSError("injected")
+
         async def tool(*args):
             raise error
+
         writer = _DiagnosticTrace(broken)
         with self.assertLogs(LOGGER, "ERROR") as log:
             read, reply = await self.direct(writer, tool)
@@ -133,43 +163,48 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
                 self.fail("Original tool error lost")
             await self.idle(writer)
         self.assertFalse(reply.done())
-        self.assertEqual(captured[0][3], {"traceOutcome": "error", "errorType": "Denied",
-                                         "deniedReason": "scope"})
+        self.assertEqual(captured[0][3], {"traceOutcome": "error", "errorType": "Denied", "deniedReason": "scope"})
         self.assertIn("reason=OSError", "\n".join(log.output))
 
     async def test_AC04_slow_trace_does_not_hold_response_or_event_loop(self):
         started = threading.Event()
         release = threading.Event()
+
         def slow(*args):
             started.set()
             release.wait(2)
+
         writer = _DiagnosticTrace(slow)
+
         async def tool(*args):
             return {"status": "ok"}
+
         delays = []
         read, reply = await self.direct(writer, tool)
         try:
             async with asyncio.timeout(1):
                 while not started.is_set():
-                    await asyncio.sleep(.001)
+                    await asyncio.sleep(0.001)
                 self.assertEqual(await reply, {"status": "ok"})
                 self.assertFalse(release.is_set())
                 for _ in range(6):
                     t = time.perf_counter()
-                    await asyncio.sleep(.01)
-                    delays.append(time.perf_counter()-t)
+                    await asyncio.sleep(0.01)
+                    delays.append(time.perf_counter() - t)
                 self.assertIsNotNone(writer.active)
-                self.assertLess(max(delays), .15)
-                print("AC-04 heartbeat maximum: %.1f ms during blocked trace" % (max(delays)*1000))
+                self.assertLess(max(delays), 0.15)
+                print("AC-04 heartbeat maximum: %.1f ms during blocked trace" % (max(delays) * 1000))
         finally:
             release.set()
             await self.finish(read, reply)
 
     async def test_cancel_preserves_fence_and_does_not_replay_trace(self):
         entered = asyncio.Event()
+
         async def tool(*args):
             entered.set()
             await asyncio.Event().wait()
+
         written = []
         writer = _DiagnosticTrace(lambda *a: written.append(a))
         read, reply = await self.direct(writer, tool)
@@ -188,10 +223,12 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
         start = threading.Event()
         release = threading.Event()
         written = []
+
         def slow(corr, tool, args, result):
             start.set()
             release.wait(2)
             written.append(tool)
+
         writer = _DiagnosticTrace(slow)
         try:
             with self.assertLogs(LOGGER, "ERROR") as log:
@@ -211,14 +248,18 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
         started = threading.Event()
         release = threading.Event()
         written = []
+
         def slow(corr, tool, args, result):
             if tool == "first":
                 started.set()
                 release.wait(2)
             written.append((corr, tool))
+
         writer = _DiagnosticTrace(slow)
+
         async def first(*args):
             return {"status": "ok"}
+
         # A completed tool returns while its recording is still in-flight.
         read, reply = await self.direct(writer, first)
         try:
@@ -229,7 +270,7 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
             writer.submit("cancelled-session", "first", {}, {})
             async with asyncio.timeout(1):
                 while not started.is_set():
-                    await asyncio.sleep(.001)
+                    await asyncio.sleep(0.001)
             writer.submit("next-session", "second", {}, {})
             writer.submit("next-session", "third", {}, {})
             waiting = asyncio.get_running_loop().create_future()
@@ -252,10 +293,15 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
             if not read.task.done():
                 read.task.cancel()
                 await asyncio.gather(read.task, return_exceptions=True)
-        self.assertEqual(written, [("corr-test", "fixture_read"),
-                                  ("cancelled-session", "first"),
-                                  ("next-session", "second"),
-                                  ("next-session", "third")])
+        self.assertEqual(
+            written,
+            [
+                ("corr-test", "fixture_read"),
+                ("cancelled-session", "first"),
+                ("next-session", "second"),
+                ("next-session", "third"),
+            ],
+        )
 
     async def _real_session(self, revoke=False):
         fixture = fixtures.LocalSession()
@@ -266,29 +312,49 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
         wire = []
         host_closed = []
         session.audit = receipts.append
-        session.runtime.SPECS = {"index": SimpleNamespace(json_schema=lambda: {"type":"object"})}
+        session.runtime.SPECS = {"index": SimpleNamespace(json_schema=lambda: {"type": "object"})}
         session.runtime.Draft202012Validator = lambda schema: SimpleNamespace(is_valid=lambda args: args == {})
         session.runtime.get = SimpleNamespace(authority=SimpleNamespace(digest=lambda path: "fixture-digest"))
+
         async def child_wait():
             return 0
+
         async def start(folder):
             session.scope.check(fixture.route, starting=True)
             session.identifier = session.scope.session
             session.prefix = "fixture_"
-            session.child = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None),
-                                            wait=child_wait, returncode=0)
-            session.host = SimpleNamespace(remaining=lambda: 10, requests=0, used=0,
-                failure=False, active=False, reserved=False, flows=[], pins={}, audit="fixture",
-                p={"bank_id":"fixture"}, close=lambda: host_closed.append(True))
+            session.child = SimpleNamespace(stdin=SimpleNamespace(close=lambda: None), wait=child_wait, returncode=0)
+            session.host = SimpleNamespace(
+                remaining=lambda: 10,
+                requests=0,
+                used=0,
+                failure=False,
+                active=False,
+                reserved=False,
+                flows=[],
+                pins={},
+                audit="fixture",
+                p={"bank_id": "fixture"},
+                close=lambda: host_closed.append(True),
+            )
+
         async def rpc(method, params, *, notify=False):
             self.assertEqual(method, "tools/call")
             wire.append(params["name"])
             session.host.requests += 1
             session.host.used += 3
-            return {"isError":False, "structuredContent":{"status":"ok","freshness":"live",
-                "sources":[{"freshness":"live","tls_verification":"verified","status_code":200}]}}
+            return {
+                "isError": False,
+                "structuredContent": {
+                    "status": "ok",
+                    "freshness": "live",
+                    "sources": [{"freshness": "live", "tls_verification": "verified", "status_code": 200}],
+                },
+            }
+
         def bad(*args):
             raise OSError("injected diagnostic failure")
+
         tunnel = AdviserTunnel(bad)
         with patch.object(session, "_start", start), patch.object(session, "_rpc", rpc):
             with self.assertLogs(LOGGER, "ERROR") as log:
@@ -322,7 +388,7 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host_closed, [True])
         self.assertEqual(len(receipts), 1)
         receipt = receipts[0]
-        self.assertEqual((receipt.calls, receipt.requests, receipt.decoded_bytes), (count,count,3*count))
+        self.assertEqual((receipt.calls, receipt.requests, receipt.decoded_bytes), (count, count, 3 * count))
         self.assertTrue(receipt.settled)
         self.assertEqual(receipt.completed, not revoke)
         self.assertEqual(receipt.audit_digest, "fixture-digest")

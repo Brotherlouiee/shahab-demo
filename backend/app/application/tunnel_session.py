@@ -2,15 +2,15 @@
 
 import asyncio
 import json
+import logging
+import math
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
-from pathlib import Path
-import logging
-import math
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -33,8 +33,10 @@ def _json_value(value: object) -> bool:
         return all(type(key) is str and _json_value(item) for key, item in value.items())
     return False
 
+
 _TRACE_LIMIT = 8  # At most one writing future and seven queued diagnostic records.
 _LOG = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class TraceTarget:
@@ -46,6 +48,7 @@ class TraceTarget:
 
 class _TraceEvidence:
     """Request-local ordinals; receipts, not diagnostics, supply the denominator."""
+
     def __init__(self, correlation: str):
         self.correlation = correlation
         self.submitted = 0
@@ -57,22 +60,29 @@ class _TraceEvidence:
         return self.submitted
 
     def acknowledge(self, correlation: str, ordinal: int) -> None:
-        if (correlation != self.correlation or type(ordinal) is not int
-                or not 1 <= ordinal <= self.submitted or ordinal in self.acknowledged):
+        if (
+            correlation != self.correlation
+            or type(ordinal) is not int
+            or not 1 <= ordinal <= self.submitted
+            or ordinal in self.acknowledged
+        ):
             self.invalid = True
             return
         self.acknowledged.add(ordinal)
 
     def evaluate(self, expected: int) -> dict[str, object]:
-        complete = (expected > 0 and not self.invalid and self.submitted == expected
-                    and self.acknowledged == set(range(1, expected + 1)))
+        complete = (
+            expected > 0
+            and not self.invalid
+            and self.submitted == expected
+            and self.acknowledged == set(range(1, expected + 1))
+        )
         return {
             "status": "evidence_complete" if complete else "incomplete_evidence",
             "expectedCalls": expected,
             "validCalls": len(self.acknowledged & set(range(1, expected + 1))),
             "correlationId": self.correlation,
         }
-
 
 
 class _DiagnosticTrace:
@@ -88,7 +98,9 @@ class _DiagnosticTrace:
     def incomplete(correlation: str, tool: str, reason: str) -> None:
         _LOG.error(
             "TRACE_EVIDENCE_INCOMPLETE correlation_id=%s tool=%s reason=%s",
-            correlation, tool, reason,
+            correlation,
+            tool,
+            reason,
         )
 
     def _write(self, record: tuple) -> bool:
@@ -129,8 +141,15 @@ class _DiagnosticTrace:
             self.incomplete(active[0], active[1], type(error).__name__)
         self._advance()
 
-    def submit(self, correlation: str, tool: str, arguments: dict[str, Any], result: object,
-               ordinal: int = 0, evidence: _TraceEvidence | None = None) -> None:
+    def submit(
+        self,
+        correlation: str,
+        tool: str,
+        arguments: dict[str, Any],
+        result: object,
+        ordinal: int = 0,
+        evidence: _TraceEvidence | None = None,
+    ) -> None:
         if self.write is None:
             return
         if self.closed or len(self.pending) + (self.active is not None) >= _TRACE_LIMIT:
@@ -145,7 +164,8 @@ class _DiagnosticTrace:
         if count:
             _LOG.warning(
                 "TRACE_EVIDENCE_PENDING correlation_id=%s count=%s acceptance=INCOMPLETE",
-                correlation, count,
+                correlation,
+                count,
             )
 
     def shutdown(self) -> None:
@@ -159,12 +179,13 @@ class _DiagnosticTrace:
         if self.active is not None:
             self.incomplete(self.active[0], self.active[1], "shutdown_pending")
 
-
     async def aclose(self) -> None:
         self.shutdown()
 
+
 class _ProcessDiagnosticTrace(_DiagnosticTrace):
     """One contained writer for the Backend lifetime; no executor writes."""
+
     def __init__(self, target: TraceTarget):
         super().__init__(None)
         self.write = target
@@ -179,14 +200,25 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
             raise RuntimeError("trace child unavailable")
         self.started = True
         self.job = self.target.launcher.containment_job()
-        env = {k: v for k, v in os.environ.items()
-               if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE"}}
+        env = {
+            k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE"}
+        }
         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
         self.child = await asyncio.create_subprocess_exec(
-            sys._base_executable, "-I", "-B", "-u", str(self.target.script),
-            "--diagnostic-worker", str(os.getpid()), self.target.bank, str(self.target.path),
-            env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, **kwargs,
+            sys._base_executable,
+            "-I",
+            "-B",
+            "-u",
+            str(self.target.script),
+            "--diagnostic-worker",
+            str(os.getpid()),
+            self.target.bank,
+            str(self.target.path),
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **kwargs,
         )
         # The child blocks on stdin until containment is installed.
         if self.job is not None:
@@ -217,9 +249,9 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
         # Encode bounded protocol values in chunks; never synchronously write a pipe.
         try:
             parts = []
-            for part in json.JSONEncoder(ensure_ascii=False, allow_nan=False,
-                                         separators=(",", ":")).iterencode(
-                    [correlation, ordinal, tool, arguments, result]):
+            for part in json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).iterencode(
+                [correlation, ordinal, tool, arguments, result]
+            ):
                 parts.append(part.encode("utf-8"))
                 if len(parts) % 64 == 0:
                     await asyncio.sleep(0)
@@ -231,19 +263,29 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
                 await self._start_child()
             for part in parts:
                 for offset in range(0, len(part), 65536):
-                    self.child.stdin.write(part[offset:offset+65536])
+                    self.child.stdin.write(part[offset : offset + 65536])
                     await self.child.stdin.drain()
                 if len(part) >= 65536:
                     await asyncio.sleep(0)
             self.child.stdin.write(b"\n")
             await self.child.stdin.drain()
             ack = json.loads(await self.child.stdout.readline())
-            if (ack.get("correlation") != correlation or type(ack.get("ordinal")) is not int
-                    or ack["ordinal"] != ordinal or type(ack.get("ok")) is not bool):
+            if (
+                ack.get("correlation") != correlation
+                or type(ack.get("ordinal")) is not int
+                or ack["ordinal"] != ordinal
+                or type(ack.get("ok")) is not bool
+            ):
                 raise ValueError("invalid trace acknowledgement")
             if not ack["ok"]:
                 reason = ack.get("reason")
-                self.incomplete(correlation, tool, reason if isinstance(reason, str) and len(reason) <= 64 and reason.isidentifier() else "writer_failed")
+                self.incomplete(
+                    correlation,
+                    tool,
+                    reason
+                    if isinstance(reason, str) and len(reason) <= 64 and reason.isidentifier()
+                    else "writer_failed",
+                )
             return ack["ok"]
         except asyncio.CancelledError:
             raise
@@ -272,7 +314,6 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
                 await asyncio.gather(active[2], return_exceptions=True)
         finally:
             await self._reap()
-
 
 
 class TunnelRead:
@@ -326,12 +367,13 @@ class TunnelRead:
                         self.correlation,
                         tool,
                         arguments,
-                        error_trace, self.evidence.next(), self.evidence,
+                        error_trace,
+                        self.evidence.next(),
+                        self.evidence,
                     )
                 raise
             if self.trace_tool is not None:
-                self.trace_writer.submit(self.correlation, tool, arguments, result,
-                                         self.evidence.next(), self.evidence)
+                self.trace_writer.submit(self.correlation, tool, arguments, result, self.evidence.next(), self.evidence)
             if not reply.cancelled():
                 reply.set_result(result)
 
@@ -356,8 +398,12 @@ class TunnelRead:
 class AdviserTunnel:
     """The same instance is used by build_server and the authenticated endpoint."""
 
-    def __init__(self, trace_tool: TraceTarget | Callable[[str, str, dict[str, Any], object], None] | None = None,
-                 *, trace_targets: Mapping[str, TraceTarget | None] | None = None) -> None:
+    def __init__(
+        self,
+        trace_tool: TraceTarget | Callable[[str, str, dict[str, Any], object], None] | None = None,
+        *,
+        trace_targets: Mapping[str, TraceTarget | None] | None = None,
+    ) -> None:
         self.bank_inventory: Callable[[], list[dict[str, object]]] | None = None
         self.trace_targets = dict(trace_targets or {})
         self.trace_writers: dict[str, _DiagnosticTrace] = {}
@@ -365,18 +411,30 @@ class AdviserTunnel:
         self._submitted: asyncio.Task[str] | None = None
         self.opened = False
         self.trace_tool = trace_tool
-        self.trace_writer = (_ProcessDiagnosticTrace(trace_tool) if isinstance(trace_tool, TraceTarget)
-                             else _DiagnosticTrace(trace_tool))
+        self.trace_writer = (
+            _ProcessDiagnosticTrace(trace_tool) if isinstance(trace_tool, TraceTarget) else _DiagnosticTrace(trace_tool)
+        )
 
-    async def serve(self, runtime: Any, submit_question: Callable[..., Awaitable[dict[str, object]]] | None = None) -> None:
+    async def serve(
+        self, runtime: Any, submit_question: Callable[..., Awaitable[dict[str, object]]] | None = None
+    ) -> None:
         try:
             server = runtime.build_server(self)
             if submit_question is not None:
                 from mcp.types import ToolAnnotations
-                server.add_tool(submit_question, name="submit_question", structured_output=True,
-                                description="Submit a natural question to the Backend. Use the approved session tools and close it before answering.",
-                                annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False,
-                                                            idempotentHint=False, openWorldHint=False))
+
+                server.add_tool(
+                    submit_question,
+                    name="submit_question",
+                    structured_output=True,
+                    description=(
+                        "Submit a natural question to the Backend. "
+                        "Use the approved session tools and close it before answering."
+                    ),
+                    annotations=ToolAnnotations(
+                        readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False
+                    ),
+                )
             await server.run_stdio_async()
         finally:
             submitted = self._submitted
@@ -400,14 +458,14 @@ class AdviserTunnel:
             if error is not None:
                 _LOG.warning("ADVISER_SUBMISSION_ENDED reason=%s", type(error).__name__)
 
-    async def submit(self, session: SessionV2, question: str, correlation: str,
-                     receipts: list[ReceiptV2]) -> dict[str, object]:
+    async def submit(
+        self, session: SessionV2, question: str, correlation: str, receipts: list[ReceiptV2]
+    ) -> dict[str, object]:
         """Accept only after R02 exposes a live authorized session; own its task until settlement."""
         if self.pending is not None or (self._submitted is not None and not self._submitted.done()):
             raise Denied("unavailable")
         admission: asyncio.Future[TunnelRead] = asyncio.get_running_loop().create_future()
-        task = asyncio.create_task(self.retrieve(session, question, correlation, receipts,
-                                                 admission=admission))
+        task = asyncio.create_task(self.retrieve(session, question, correlation, receipts, admission=admission))
         self._submitted = task
         task.add_done_callback(self._submission_done)
         ready: asyncio.Task[bool] | None = None
@@ -428,8 +486,13 @@ class AdviserTunnel:
             if not inventory["get_sessions"] and not inventory["post_actions"]:
                 raise Denied("inactive")
             accepted = True
-            return dict(correlation_id=correlation, session_id=read.handle, bank_id=read.bank,
-                        status="ready", inventory=inventory)
+            return dict(
+                correlation_id=correlation,
+                session_id=read.handle,
+                bank_id=read.bank,
+                status="ready",
+                inventory=inventory,
+            )
         finally:
             # Cancel owned work before any await: a protocol cancellation scope
             # can interrupt the cleanup waiter again, but not leave the task running.
@@ -451,16 +514,18 @@ class AdviserTunnel:
         *,
         admission: asyncio.Future[TunnelRead] | None = None,
     ) -> str:
-        if self.pending is not None or (self._submitted is not None and not self._submitted.done()
-                                        and asyncio.current_task() is not self._submitted):
+        if self.pending is not None or (
+            self._submitted is not None and not self._submitted.done() and asyncio.current_task() is not self._submitted
+        ):
             raise Denied("unavailable")
         bank = next(iter(session.prices)).bank
         target = self.trace_targets.get(bank, self.trace_tool)
         writer = self.trace_writer
         if bank in self.trace_targets:
             if bank not in self.trace_writers:
-                self.trace_writers[bank] = (_ProcessDiagnosticTrace(target) if isinstance(target, TraceTarget)
-                                            else _DiagnosticTrace(target))
+                self.trace_writers[bank] = (
+                    _ProcessDiagnosticTrace(target) if isinstance(target, TraceTarget) else _DiagnosticTrace(target)
+                )
             writer = self.trace_writers[bank]
         read = TunnelRead(session, correlation, receipts, target, trace_writer=writer)
         self.pending = read
@@ -587,8 +652,7 @@ class AdviserTunnel:
             decoded_bytes=sum(r.decoded_bytes for r in read.receipts),
             calls=sum(r.calls for r in read.receipts),
             generations=len(read.receipts),
-            technical=("GET_ACCOUNTING_PASS" if any(r.requests for r in read.receipts)
-                       else "LOCAL_ACCOUNTING_PASS"),
+            technical=("GET_ACCOUNTING_PASS" if any(r.requests for r in read.receipts) else "LOCAL_ACCOUNTING_PASS"),
             evidence_acceptance=read.acceptance,
         )
 
