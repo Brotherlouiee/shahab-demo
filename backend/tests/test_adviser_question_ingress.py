@@ -241,7 +241,7 @@ class QuestionIngress(unittest.IsolatedAsyncioTestCase):
     async def test_AC01(self):
         async with self.fixture() as f:
             names = {x.name for x in (await f.client.list_tools()).tools}
-            self.assertEqual(names, NAMES | {"submit_question"})
+            self.assertEqual(names, NAMES | {"submit_question", "call_parallel"})
             independent = runtime.build_server(object.__new__(runtime.DiscoveryOnly))
             async with Client(InMemoryTransport(independent)) as client:
                 self.assertEqual({x.name for x in (await client.list_tools()).tools}, NAMES)
