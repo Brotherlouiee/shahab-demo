@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 from uuid import uuid4
 
+from backend.app.accounts.access import AccessFailure
 from backend.app.accounts.public_read import Denied
 from backend.app.application.mcp_session import ReceiptV2, SessionV2
 from backend.app.application.source_access import retrieve_mcp
@@ -354,6 +355,9 @@ class TunnelRead:
         self.handle = uuid4().hex
         self.bank = next(iter(session.prices)).bank
         self.ready = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.operation_lock = asyncio.Lock()
+        self.opened = False
         self.commands: asyncio.Queue[tuple[str, dict[str, Any], asyncio.Future[dict[str, object]]] | None] = (
             asyncio.Queue(maxsize=1)
         )
@@ -412,7 +416,9 @@ class TunnelRead:
 
 
 class AdviserTunnel:
-    """The same instance is used by build_server and the authenticated endpoint."""
+    """One shared Launcher, independent request-scoped bank sessions."""
+
+    concurrent_sessions = True
 
     def __init__(
         self,
@@ -423,9 +429,10 @@ class AdviserTunnel:
         self.bank_inventory: Callable[[], list[dict[str, object]]] | None = None
         self.trace_targets = dict(trace_targets or {})
         self.trace_writers: dict[str, _DiagnosticTrace] = {}
-        self.pending: TunnelRead | None = None
-        self._submitted: asyncio.Task[str] | None = None
-        self.opened = False
+        # One registry and owner task per admitted bank/session. No shared active bank.
+        self.reads: dict[str, TunnelRead] = {}
+        self.submissions: dict[str, asyncio.Task[str]] = {}
+        self.shutting_down = False
         self.trace_tool = trace_tool
         self.trace_writer = (
             _ProcessDiagnosticTrace(trace_tool) if isinstance(trace_tool, TraceTarget) else _DiagnosticTrace(trace_tool)
@@ -445,7 +452,7 @@ class AdviserTunnel:
                     structured_output=True,
                     description=(
                         "Submit a natural question to the Backend. "
-                        "Use the approved session tools and close it before answering."
+                        "Use each approved bank/session independently and close the selected sessions before answering."
                     ),
                     annotations=ToolAnnotations.model_validate(
                         {
@@ -458,37 +465,53 @@ class AdviserTunnel:
                 )
             await server.run_stdio_async()
         finally:
-            submitted = self._submitted
-            if submitted is not None and not submitted.done():
-                submitted.cancel()
-                await asyncio.gather(submitted, return_exceptions=True)
-            read = self.pending
-            if read and read.task and not read.task.done():
-                read.session.cancel()
-                read.task.cancel()
-                await asyncio.gather(read.task, return_exceptions=True)
-            await self.trace_writer.aclose()
-            for writer in self.trace_writers.values():
-                await writer.aclose()
+            await self.shutdown()
 
-    def _submission_done(self, task: asyncio.Task[str]) -> None:
-        if self._submitted is task:
-            self._submitted = None
+    async def shutdown(self) -> None:
+        """Protocol lifetime cleanup is separate from closing a selected session."""
+        self.shutting_down = True
+        reads = tuple(self.reads.values())
+        tasks = set(self.submissions.values())
+        for read in reads:
+            read.session.cancel()
+            if read.task is not None:
+                tasks.add(read.task)
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if reads:
+            await asyncio.gather(*(read.finished.wait() for read in reads))
+        await self.trace_writer.aclose()
+        for writer in self.trace_writers.values():
+            await writer.aclose()
+
+    def _submission_done(self, bank: str, task: asyncio.Task[str]) -> None:
+        if self.submissions.get(bank) is task:
+            self.submissions.pop(bank, None)
         if not task.cancelled():
             error = task.exception()
             if error is not None:
                 _LOG.warning("ADVISER_SUBMISSION_ENDED reason=%s", type(error).__name__)
 
+    def _bank_read(self, bank: str) -> TunnelRead | None:
+        return next((read for read in self.reads.values() if read.bank == bank), None)
+
     async def submit(
         self, session: SessionV2, question: str, correlation: str, receipts: list[ReceiptV2]
     ) -> dict[str, object]:
         """Accept only after R02 exposes a live authorized session; own its task until settlement."""
-        if self.pending is not None or (self._submitted is not None and not self._submitted.done()):
+        bank = next(iter(session.prices)).bank
+        existing = self.submissions.get(bank)
+        # Do not duplicate the same bank's existing reviewed publication while
+        # it owns work. This does not prevent independent banks from proceeding.
+        if self.shutting_down or self._bank_read(bank) is not None or (existing is not None and not existing.done()):
             raise Denied("unavailable")
         admission: asyncio.Future[TunnelRead] = asyncio.get_running_loop().create_future()
         task = asyncio.create_task(self.retrieve(session, question, correlation, receipts, admission=admission))
-        self._submitted = task
-        task.add_done_callback(self._submission_done)
+        self.submissions[bank] = task
+        task.add_done_callback(lambda completed: self._submission_done(bank, completed))
         ready: asyncio.Task[bool] | None = None
         accepted = False
         try:
@@ -504,7 +527,9 @@ class AdviserTunnel:
                 raise Denied("inactive")
             # Validate the same current policy via the existing inventory gate.
             inventory = self.inventory()
-            if not inventory["get_sessions"] and not inventory["post_actions"]:
+            if not any(
+                row["session_id"] == read.handle for row in inventory["get_sessions"] + inventory["post_actions"]
+            ):
                 raise Denied("inactive")
             accepted = True
             return dict(
@@ -535,11 +560,14 @@ class AdviserTunnel:
         *,
         admission: asyncio.Future[TunnelRead] | None = None,
     ) -> str:
-        if self.pending is not None or (
-            self._submitted is not None and not self._submitted.done() and asyncio.current_task() is not self._submitted
+        bank = next(iter(session.prices)).bank
+        submitted = self.submissions.get(bank)
+        if (
+            self.shutting_down
+            or self._bank_read(bank) is not None
+            or (submitted is not None and not submitted.done() and asyncio.current_task() is not submitted)
         ):
             raise Denied("unavailable")
-        bank = next(iter(session.prices)).bank
         target = self.trace_targets.get(bank, self.trace_tool)
         writer = self.trace_writer
         if bank in self.trace_targets:
@@ -549,7 +577,7 @@ class AdviserTunnel:
                 )
             writer = self.trace_writers[bank]
         read = TunnelRead(session, correlation, receipts, target, trace_writer=writer)
-        self.pending = read
+        self.reads[read.handle] = read
         if admission is not None:
             admission.set_result(read)
         try:
@@ -560,161 +588,173 @@ class AdviserTunnel:
             read.acceptance = read.evidence.evaluate(sum(r.calls for r in receipts))
             if acceptance is not None:
                 acceptance.update(read.acceptance)
-            self.opened = False
-            self.pending = None
+            self.reads.pop(read.handle, None)
+            read.finished.set()
 
     def inventory(self) -> dict[str, Any]:
-        read = self.pending
-        rows = []
-        active = None
-        if read and read.ready.is_set() and read.task and not read.task.done():
-            if self.opened:
-                active = read.handle
-            else:
+        rows: list[dict[str, Any]] = []
+        posts: list[dict[str, Any]] = []
+        active: list[dict[str, str]] = []
+        for read in tuple(self.reads.values()):
+            if not read.ready.is_set() or read.task is None or read.task.done():
+                continue
+            try:
                 for route in read.session.prices:
                     read.session._check(route)
-                if read.session.bank.read_contract is None:
-                    tools = [
-                        dict(
-                            name=name,
-                            input_schema=schema,
-                            accepted_arguments=[
-                                dict(route.arguments)
-                                for route in read.session.prices
-                                if read.session.prefix + route.tool == name
-                            ],
-                        )
-                        for name, schema in read.schemas.items()
-                    ]
-                    rows.append(
-                        dict(
-                            session_id=read.handle,
-                            bank_id=read.bank,
-                            mode="get",
-                            tools=tools,
-                        )
+            except (Denied, AccessFailure):
+                # Fence only the revoked/expired bank; its normal cleanup owns settlement.
+                read.session.cancel()
+                read.task.cancel()
+                continue
+            if read.session.bank.read_contract is None:
+                if read.opened:
+                    active.append(dict(session_id=read.handle, bank_id=read.bank))
+                    continue
+                tools = [
+                    dict(
+                        name=name,
+                        input_schema=schema,
+                        accepted_arguments=[
+                            dict(route.arguments)
+                            for route in read.session.prices
+                            if read.session.prefix + route.tool == name
+                        ],
                     )
-        posts: list[dict[str, Any]] = []
-        read = self.pending
-        if (
-            read
-            and read.ready.is_set()
-            and read.task
-            and not read.task.done()
-            and read.session.bank.read_contract is not None
-            and not self.opened
-        ):
-            (route,) = read.session.prices
-            posts.append(
-                dict(
-                    bank_id=read.bank,
-                    tool=route.tool,
-                    arguments=dict(route.arguments),
+                    for name, schema in read.schemas.items()
+                ]
+                rows.append(dict(session_id=read.handle, bank_id=read.bank, mode="get", tools=tools))
+            else:
+                (route,) = read.session.prices
+                posts.append(
+                    dict(session_id=read.handle, bank_id=read.bank, tool=route.tool, arguments=dict(route.arguments))
                 )
-            )
-        inventory = dict(mode="BACKEND_V2", get_sessions=rows, active_get=active, post_actions=posts)
+        inventory = dict(
+            mode="BACKEND_V2",
+            get_sessions=rows,
+            active_get=active[0]["session_id"] if len(active) == 1 else None,
+            active_get_sessions=active,
+            post_actions=posts,
+        )
         if self.bank_inventory is not None:
             inventory["available_banks"] = self.bank_inventory()
         return inventory
 
     def match(self, handle: str, bank: str) -> TunnelRead:
-        read = self.pending
-        if not read or handle != read.handle or bank != read.bank or not read.task or read.task.done():
+        read = self.reads.get(handle)
+        if not read or bank != read.bank or not read.task or read.task.done():
             raise Denied("inactive")
         return read
 
     async def start(self, handle: str, bank: str) -> dict[str, Any]:
         read = self.match(handle, bank)
-        if self.opened or not read.ready.is_set():
-            raise Denied("inactive")
-        for route in read.session.prices:
-            read.session._check(route)
-        self.opened = True
-        return dict(session_id=handle, bank_id=bank, tools=list(read.schemas))
+        async with read.operation_lock:
+            self.match(handle, bank)
+            if read.opened or not read.ready.is_set() or read.session.bank.read_contract is not None:
+                raise Denied("inactive")
+            for route in read.session.prices:
+                read.session._check(route)
+            read.opened = True
+            return dict(session_id=handle, bank_id=bank, tools=list(read.schemas))
 
     async def call_get(self, handle: str, bank: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
         read = self.match(handle, bank)
-        if not self.opened or tool not in read.schemas or not _json_value(args):
-            raise Denied("scope")
-        reply = asyncio.get_running_loop().create_future()
-        read.commands.put_nowait((tool, args, reply))
-        result = await read.wait_for(reply)
-        return dict(
-            status="result",
-            session_id=handle,
-            bank_id=bank,
-            tool=tool,
-            result=result,
-            correlation_id=read.correlation,
-            technical="PENDING_SESSION_CLOSE",
-        )
+        async with read.operation_lock:
+            self.match(handle, bank)
+            if not read.opened or tool not in read.schemas or not _json_value(args):
+                raise Denied("scope")
+            reply = asyncio.get_running_loop().create_future()
+            read.commands.put_nowait((tool, args, reply))
+            result = await read.wait_for(reply)
+            return dict(
+                status="result",
+                session_id=handle,
+                bank_id=bank,
+                tool=tool,
+                result=result,
+                correlation_id=read.correlation,
+                technical="PENDING_SESSION_CLOSE",
+            )
 
-    async def close(self) -> dict[str, Any]:
-        read = self.pending
-        if not read:
-            return dict(status="no_active_get")
-        task = read.task
-        if task is None:
-            return dict(status="no_active_get")
-        if not self.opened:
-            return dict(status="no_active_get")
-        submitted = self._submitted
-        read.commands.put_nowait(None)
-        await asyncio.shield(task)
-        if submitted is not None:
-            await asyncio.shield(submitted)
-        if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
-            raise Denied("incomplete")
-        return dict(
-            status="closed",
-            session_id=read.handle,
-            correlation_id=read.correlation,
-            requests=sum(r.requests for r in read.receipts),
-            decoded_bytes=sum(r.decoded_bytes for r in read.receipts),
-            calls=sum(r.calls for r in read.receipts),
-            generations=len(read.receipts),
-            technical=("GET_ACCOUNTING_PASS" if any(r.requests for r in read.receipts) else "LOCAL_ACCOUNTING_PASS"),
-            evidence_acceptance=read.acceptance,
-        )
+    async def close(self, handle: str | None = None, bank: str | None = None) -> dict[str, Any]:
+        if handle is None and bank is None:
+            # Backward compatibility only when the target is unambiguous.
+            active = [read for read in self.reads.values() if read.opened]
+            if not active:
+                return dict(status="no_active_get")
+            if len(active) != 1:
+                raise Denied("ambiguous_session")
+            read = active[0]
+        elif handle is None or bank is None:
+            raise Denied("scope")
+        else:
+            read = self.match(handle, bank)
+        async with read.operation_lock:
+            self.match(read.handle, read.bank)
+            task = read.task
+            if task is None or not read.opened:
+                raise Denied("inactive")
+            read.commands.put_nowait(None)
+            await asyncio.shield(task)
+            await read.finished.wait()
+            if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
+                raise Denied("incomplete")
+            return dict(
+                status="closed",
+                session_id=read.handle,
+                bank_id=read.bank,
+                correlation_id=read.correlation,
+                requests=sum(r.requests for r in read.receipts),
+                decoded_bytes=sum(r.decoded_bytes for r in read.receipts),
+                calls=sum(r.calls for r in read.receipts),
+                generations=len(read.receipts),
+                technical=(
+                    "GET_ACCOUNTING_PASS" if any(r.requests for r in read.receipts) else "LOCAL_ACCOUNTING_PASS"
+                ),
+                evidence_acceptance=read.acceptance,
+            )
 
-    async def call_post(self, bank: str, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        read = self.pending
-        if (
-            not read
-            or read.session.bank.read_contract is None
-            or self.opened
-            or bank != read.bank
-            or not isinstance(tool, str)
-            or type(args) is not dict
-            or not _json_value(args)
-        ):
+    async def call_post(self, bank: str, tool: str, args: dict[str, Any], handle: str | None = None) -> dict[str, Any]:
+        read = self.match(handle, bank) if handle is not None else self._bank_read(bank)
+        if read is None:
             raise Denied("scope")
-        (route,) = read.session.prices
-        if tool != route.tool or args != dict(route.arguments):
-            raise Denied("scope")
-        task = read.task
-        if task is None:
-            raise Denied("inactive")
-        reply = asyncio.get_running_loop().create_future()
-        read.commands.put_nowait((read.session.prefix + tool, args, reply))
-        result = await read.wait_for(reply)
-        read.commands.put_nowait(None)
-        await asyncio.shield(task)
-        if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
-            raise Denied("incomplete")
-        return dict(
-            status="result",
-            bank_id=bank,
-            tool=tool,
-            result=result,
-            correlation_id=read.correlation,
-            evidence_acceptance=read.acceptance,
-            **({"continuation": read.session.continuation_token} if read.session.bank.durable is not None else {}),
-            accounting={
-                "calls": sum(r.calls for r in read.receipts),
-                "requests": sum(r.requests for r in read.receipts),
-                "decoded_bytes": sum(r.decoded_bytes for r in read.receipts),
-                "generations": len(read.receipts),
-                "settled": True,
-            },
-        )
+        async with read.operation_lock:
+            self.match(read.handle, bank)
+            if (
+                read.session.bank.read_contract is None
+                or read.opened
+                or not isinstance(tool, str)
+                or type(args) is not dict
+                or not _json_value(args)
+            ):
+                raise Denied("scope")
+            (route,) = read.session.prices
+            if tool != route.tool or args != dict(route.arguments):
+                raise Denied("scope")
+            task = read.task
+            if task is None:
+                raise Denied("inactive")
+            reply = asyncio.get_running_loop().create_future()
+            read.commands.put_nowait((read.session.prefix + tool, args, reply))
+            result = await read.wait_for(reply)
+            read.commands.put_nowait(None)
+            await asyncio.shield(task)
+            await read.finished.wait()
+            if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
+                raise Denied("incomplete")
+            return dict(
+                status="result",
+                session_id=read.handle,
+                bank_id=bank,
+                tool=tool,
+                result=result,
+                correlation_id=read.correlation,
+                evidence_acceptance=read.acceptance,
+                **({"continuation": read.session.continuation_token} if read.session.bank.durable is not None else {}),
+                accounting={
+                    "calls": sum(r.calls for r in read.receipts),
+                    "requests": sum(r.requests for r in read.receipts),
+                    "decoded_bytes": sum(r.decoded_bytes for r in read.receipts),
+                    "generations": len(read.receipts),
+                    "settled": True,
+                },
+            )

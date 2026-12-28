@@ -393,7 +393,7 @@ class DiagnosticTraceAcceptance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt.completed, not revoke)
         self.assertEqual(receipt.audit_digest, "fixture-digest")
         self.assertTrue(session.closed and session.scope.closed)
-        self.assertIsNone(tunnel.pending)
+        self.assertFalse(tunnel.reads)
 
     async def test_AC05_real_session_controls_budget_and_receipt(self):
         await self._real_session()
