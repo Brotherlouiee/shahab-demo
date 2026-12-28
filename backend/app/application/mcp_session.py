@@ -3,20 +3,25 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccountAccess
 from backend.app.accounts.public_read import Denied, PolicyReader, ReadScope, Route
+
+if TYPE_CHECKING:
+    from p16_durable_host import ContinuationBinding as _ContinuationBinding
 
 
 @dataclass(frozen=True)
@@ -36,6 +41,19 @@ class PublishedBank:
     catalog: tuple[tuple[str, str], ...] = ()
     # Exact published seed for a multi-step public read (not a caller URL).
     seed: str | None = None
+    # Preapproved bounded dynamic GET classes, empty preserves old binding.
+    catalog_scopes: tuple[Mapping[str, Any], ...] = ()
+    # Independent optional, preapproved selected GET classes.
+    selected_scopes: tuple[Mapping[str, Any], ...] = ()
+    # Existing exact per-hop Host rules, pinned with the published bank.
+    redirects: tuple[Mapping[str, Any], ...] = ()
+    # C02's independently approved retrieval grant. Not a source-profile cap.
+    c02_limits: Mapping[str, int] | None = None
+    c02_assessment_sha256: str | None = None
+    # Independently reviewed private signer metadata; no key bytes.
+    signing: bytes | None = None
+    # Trusted P16 store configuration, never supplied by a tool.
+    durable: bytes | None = None
 
     def binding(self) -> str:
         data = dict(
@@ -48,6 +66,19 @@ class PublishedBank:
             catalog=self.catalog,
             seed=self.seed,
         )
+        if self.catalog_scopes:
+            data["catalog_scopes"] = self.catalog_scopes
+        if self.selected_scopes:
+            data["selected_scopes"] = self.selected_scopes
+        if self.redirects:
+            data["redirects"] = self.redirects
+        if self.c02_limits is not None:
+            data["c02_limits"] = dict(self.c02_limits)
+            data["c02_assessment_sha256"] = self.c02_assessment_sha256
+        if self.signing is not None:
+            data["signing"] = sha256(self.signing).hexdigest()
+        if self.durable is not None:
+            data["durable"] = sha256(self.durable).hexdigest()
         return sha256(encoded(data)).hexdigest()
 
 
@@ -99,6 +130,8 @@ class SessionV2:
         self.audit = audit
         self.owner: asyncio.Task[Any] | None = None
         self.current: Route | None = None
+        self._catalog_arguments: dict[str, Any] | None = None
+        self._selected_context: dict[str, Any] | None = None
         self.child: Any = None
         self.host: Any = None
         self.job: Any = None
@@ -113,6 +146,12 @@ class SessionV2:
         self.started = self.closed = False
         self.failed = False
         self._wire_limit = 0
+        self._r1_state_pin: str | None = None
+        self._r1_witnesses: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._r1_local_accepted = False
+        self.delivery_limit: int | None = None
+        self.resume_token: str | None = None
+        self.continuation_token: str | None = None
 
     @classmethod
     def from_backend(
@@ -141,14 +180,189 @@ class SessionV2:
         require(policy.mcp_binding == self.bank.binding())
         return remaining
 
-    def _authorize(self, args: dict[str, Any]) -> None:
+    def _authorize_selected(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Trusted in-process context, never a worker-supplied grant or policy."""
+        from shahab_mcp_core.source import SourceClient
+
+        route = self.current
+        require(
+            route is not None
+            and route.tool == "read_page"
+            and self.bank.read_contract is None
+            and self._catalog_arguments is not None
+            and args["bank_id"] == route.bank
+            and args["operation"] == self.runtime.get.authority.SELECTED
+        )
+        route = cast(Route, route)  # established by the existing require above
+        self._check(route)
+        identifier = cast(dict[str, Any], self._catalog_arguments).get("reference_id")
+        require(
+            isinstance(identifier, str)
+            and len(identifier) == 24
+            and all(c in "0123456789abcdef" for c in identifier)
+            and cast(dict[str, Any], self._catalog_arguments).get("page_id") is None
+        )
+        if method == "read":
+            ref = args["reference"]
+            require(
+                isinstance(ref, dict)
+                and ref["reference_id"] == identifier
+                and ref["bank_id"] == route.bank
+                and ref["session_id"] == args["session_id"]
+            )
+            key = self._r1_key(ref, "parent_source_url", "parent_source_sha256", "observed_at")
+            evidence = self._r1_witnesses.get(key, {})
+            matches = [
+                r
+                for r in evidence.get("_selected_refs", ())
+                if r["reference_id"] == identifier
+                and r["url"] == ref["url"]
+                and r["occurrence_id"] == ref["occurrence_id"]
+                and r["href_raw"] == ref["href_raw"]
+            ]
+            require(len(matches) == 1)
+            accepted = matches[0]
+            target = SourceClient.canonical_url(ref["url"])
+            require(target == args["exact_url"] and key[0] == ref["parent_source_url"])
+            context = dict(
+                scope_id=accepted["scope_id"],
+                bank=route.bank,
+                tool=route.tool,
+                reference_id=identifier,
+                parent=key[0],
+                generation=self.identifier.hex,
+                producer=accepted["producer"],
+                parent_sha256=key[1],
+                observed_at=key[2],
+                target=target,
+                raw_url=ref["url"],
+                occurrence_id=ref["occurrence_id"],
+                href_raw=ref["href_raw"],
+                session=args["session_id"],
+            )
+        else:
+            require(method == "reserve" and args["method"] == "GET" and args["request_bytes"] == 0)
+            context = cast(dict[str, Any], self._selected_context)
+            require(
+                context is not None
+                and context["reference_id"] == identifier
+                and context["generation"] == self.identifier.hex
+                and context["target"] == args["exact_url"]
+            )
+            key = (context["parent"], context["parent_sha256"], context["observed_at"])
+            evidence = self._r1_witnesses.get(key, {})
+            matches = [
+                r
+                for r in evidence.get("_selected_refs", ())
+                if r["reference_id"] == identifier
+                and r["scope_id"] == context["scope_id"]
+                and r["url"] == context["raw_url"]
+                and r["occurrence_id"] == context["occurrence_id"]
+                and r["href_raw"] == context["href_raw"]
+            ]
+            require(len(matches) == 1)
+            accepted = matches[0]
+        scopes = [
+            r
+            for r in self.host.p.get("selected_scopes", ())
+            if r["scope_id"] == context["scope_id"]
+            and r["bank"] == route.bank
+            and r["tool"] == route.tool
+            and r["producer"] == context["producer"]
+            and r["parent"] == context["parent"]
+            and self.runtime.get.authority.selected_scope_matches(r, context["target"])
+        ]
+        require(len(scopes) == 1)
+        # Recheck both exact parent routes with their current permitted arguments.
+        remaining = self._check(route)
+        for tool, tool_args, domain, service, capability in (
+            (route.tool, self._catalog_arguments, route.domain, route.service, route.capability),
+            (
+                accepted["producer"],
+                accepted["producer_args"],
+                accepted["producer_domain"],
+                accepted["producer_service"],
+                accepted["producer_capability"],
+            ),
+        ):
+            parents = [
+                r
+                for r in self.prices
+                if r.bank == route.bank
+                and r.tool == tool
+                and r.destination == context["parent"]
+                and r.domain == domain
+                and r.service == service
+                and r.capability == capability
+                and (not r.arguments or dict(r.arguments) == tool_args)
+            ]
+            require(len(parents) == 1)
+            remaining = min(remaining, self._check(parents[0]))
+        if method == "reserve":
+            require(0 < args["deadline_seconds"] <= remaining / 1e9)
+        self._selected_context = context
+        return context
+
+    def _authorize(self, args: dict[str, Any], owner: str | None = None) -> tuple[str, ...] | dict[str, Any] | None:
         route = self.current
         if route is None:
             raise Denied("inactive")
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
+        if self.bank.selected_scopes and args["operation"] == self.runtime.get.authority.SELECTED:
+            return self._authorize_selected("reserve", args)
         if self.bank.read_contract is None:
             require(args["method"] == "GET")
+            # Scope branch only for a destination not already covered by exact
+            # rules. The policy is unchanged after issue and the chosen tool's
+            # arguments are copied on the owning Backend task, not from IPC.
+            if self.bank.catalog_scopes:
+                p = self.host.p
+                url = args["exact_url"]
+                exact = url in p["seeds"] or any(r["url"] == url for r in p.get("catalog_reads", []))
+                if not exact:
+                    require(
+                        args["operation"] == self.runtime.get.authority.SEED
+                        and args["request_bytes"] == 0
+                        and self._catalog_arguments is not None
+                    )
+                    candidates = [
+                        s
+                        for s in p.get("catalog_scopes", [])
+                        if s["tool"] == route.tool
+                        and s["bank"] == route.bank
+                        and self.runtime.get.authority.catalog_scope_matches(s, url)
+                    ]
+                    require(len(candidates) == 1)
+                    s = candidates[0]
+                    identifier = cast(dict[str, Any], self._catalog_arguments).get(s["id_arg"])
+                    require(
+                        isinstance(identifier, str)
+                        and len(identifier) == 24
+                        and all(c in "0123456789abcdef" for c in identifier)
+                    )
+                    parents = [
+                        r
+                        for r in self.prices
+                        if r.bank == route.bank
+                        and r.tool == route.tool
+                        and r.destination == s["parent"]
+                        and r.domain == route.domain
+                        and r.service == route.service
+                        and r.capability == route.capability
+                        and (not r.arguments or dict(r.arguments) == self._catalog_arguments)
+                    ]
+                    require(len(parents) == 1)
+                    remaining = self._check(parents[0])
+                    require(0 < args["deadline_seconds"] <= remaining / 1e9)
+                    return (
+                        s["scope_id"],
+                        route.bank,
+                        route.tool,
+                        cast(str, identifier),
+                        s["parent"],
+                        self.identifier.hex,
+                    )
             try:
                 origin = urlsplit(route.destination)
                 target = urlsplit(args["exact_url"])
@@ -181,29 +395,53 @@ class SessionV2:
         else:
             rule = self.runtime.parse(self.bank.read_contract)
             require(rule["steps"][-1]["url"] == route.destination and args["operation"] == route.tool)
-            require(any((s["method"], s["url"]) == (args["method"], args["exact_url"]) for s in rule["steps"]))
+            exact = any((s["method"], s["url"]) == (args["method"], args["exact_url"]) for s in rule["steps"])
+            if not exact and self.bank.durable is not None:
+                # The existing Host derives the exact next page from the persisted flow.
+                # C02 checks that same URL, never a caller-selected origin.
+                from shahab_mcp_core.read_paging import get_page_enabled, get_page_url
+
+                state = self.host.flows.get(owner)
+                if state and get_page_enabled(rule) and state["index"] >= len(rule["steps"]) - 1:
+                    page = state["get_page_start"] + state["index"] - len(rule["steps"]) + 1
+                    exact = args["method"] == "GET" and args["exact_url"] == get_page_url(rule, page)
+            require(exact)
         require(0 < args["deadline_seconds"] <= remaining / 1e9)
+        return None
 
     def _bind(self, base: type[Any]) -> type[Any]:
         # Called inside Host.serve's lock. Re-enter the backend event loop so
         # identity/policy readers are never called on the worker mailbox thread.
         loop = asyncio.get_running_loop()
 
-        async def verify(args: dict[str, Any]) -> None:
-            self._authorize(args)
+        async def verify(method: str, args: dict[str, Any], owner: str) -> tuple[str, ...] | dict[str, Any] | None:
+            if method == "read":
+                return self._authorize_selected(method, args)
+            return self._authorize(args, owner)
 
         def handle(host: Any, owner: str, method: str, args: dict[str, Any]) -> Any:
-            if method == "reserve":
-                future = asyncio.run_coroutine_threadsafe(verify(args), loop)
+            context = None
+            selected = bool(
+                self.bank.selected_scopes
+                and args.get("operation") == self.runtime.get.authority.SELECTED
+                and method in ("read", "reserve")
+            )
+            if method == "reserve" or selected:
+                future = asyncio.run_coroutine_threadsafe(verify(method, args, owner), loop)
                 try:
-                    future.result(timeout=min(2.0, host.remaining()))
+                    context = future.result(timeout=min(2.0, host.remaining()))
                 except Exception:
                     future.cancel()
                     self.cancel()
                     return False
                 if self.cancelled.is_set():
                     return False
-            # Always allow Host to account already-consumed bytes and settle.
+            # Only the trusted Backend sends a context, in-process. The IPC
+            # arguments never carry it. Existing exact/settlement paths unchanged.
+            if selected:
+                return base.handle(host, owner, method, args, selected_context=context)
+            if context is not None:
+                return base.handle(host, owner, method, args, catalog_context=context)
             return base.handle(host, owner, method, args)
 
         return type("C02BoundHostV2", (base,), {"handle": handle})
@@ -234,8 +472,11 @@ class SessionV2:
             remaining = self._check(route)
         for limit in (bank.requests, bank.decoded_bytes, bank.seconds, bank.calls):
             require(type(limit) is int and limit > 0)
-        require(bank.calls <= get.MAX_CALLS and bank.requests <= get.MAX_REQUESTS)
-        require(bank.decoded_bytes <= get.MAX_BYTES and bank.seconds <= get.MAX_SECONDS)
+        # Owner-approved P04: C02 is the authority for the retrieval budget.
+        # Do not impose the historical local test's hard-coded global ceilings
+        # or special Tourism identity. _check has already bound the exact
+        # PublishedBank to the authenticated policy; the signed scope, expiry,
+        # cumulative technical limits and receipt accounting remain enforced.
         seconds = min(bank.seconds, remaining // 1_000_000_000, int(self._bank_remaining()))
         requests, ceiling = self._generation_limits(policy)
         require(min(seconds, requests, ceiling) > 0)
@@ -244,11 +485,35 @@ class SessionV2:
             raise Denied("session_expired")
         self.identifier = session_id
         self._generation_calls = 0
+        self._r1_state_pin = None
+        self._r1_witnesses.clear()
+        self._selected_context = None
+        self._r1_local_accepted = False
         self._wire_limit = max(65536, ceiling)
         expires = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
         cfg = profile["runtime"]
-        cfg["max_response_bytes"] = self._response_ceiling(cfg["max_response_bytes"], ceiling)
-        cfg.update(cache_ttl_seconds=0, max_redirects=0, state_dir="state", evidence_dir="evidence")
+        # A reviewed C02 grant supplies the response budget. Legacy stored
+        # profiles retain their historical behavior only without this grant.
+        response_budget = (
+            bank.c02_limits["per_response_bytes"] if bank.c02_limits is not None else cfg["max_response_bytes"]
+        )
+        cfg["max_response_bytes"] = self._response_ceiling(response_budget, ceiling)
+        approved_hops = []
+        if bank.redirects:
+            require(bank.read_contract is None and cfg.get("max_redirects", 0) > 0)
+            for hop in bank.redirects:
+                require(
+                    isinstance(hop, Mapping)
+                    and set(hop) == {"from", "to", "status"}
+                    and authority.catalog_redirect_pair({"catalog_scopes": bank.catalog_scopes}, hop)
+                )
+                approved_hops.append(dict(hop))
+        cfg.update(
+            cache_ttl_seconds=0,
+            max_redirects=cfg.get("max_redirects", 0) if approved_hops else 0,
+            state_dir="state",
+            evidence_dir="evidence",
+        )
         require(not cfg.get("replay_directory"))
         domains = profile["official_domains"]
         require(domains and all(not d.endswith((".test", ".invalid", ".localhost", ".example")) for d in domains))
@@ -261,16 +526,29 @@ class SessionV2:
         version = 1
         if bank.read_contract is not None:
             rule = runtime.parse(bank.read_contract)
-            require(len(routes) == 1 and bank.calls == 1 and rule["operation"] == first.tool == "branches")
+            # Dedicated read action: the exact C02 route and reviewed Core
+            # contract determine operation and allowed resources, not the
+            # historical branches-only/single-page test restrictions.
+            require(len(routes) == 1 and rule["operation"] == first.tool)
             require(rule["effect"] == "public_read_only" and rule["evidence"] != "synthetic-search-reviewed")
-            require(get.runner.selection(rule) == dict(first.arguments))
+            require(get.runner.selection(rule, self.delivery_limit) == dict(first.arguments))
             if not bank.seed:
                 raise Denied("missing_seed")
-            require(not parents and not rule.get("paging") and rule["pages"] == 1)
+            require(not parents)
             seeds = [bank.seed]
             steps = rule["steps"]
-            require(steps[-1]["url"] == first.destination and steps[-1]["method"] == "POST")
-            require(all(step["method"] == "GET" for step in steps[:-1]))
+            # Existing Core validates the complete ordered, read-only flow,
+            # method, paging, resource policy and contract. C02 still binds
+            # the final destination and the Host independently checks each step.
+            require(
+                steps
+                and steps[-1]["url"] == first.destination
+                and (
+                    any(step["method"] == "POST" for step in steps)
+                    or bank.signing is not None
+                    or bank.durable is not None
+                )
+            )
             require(authority.expiry(rule["expires"]) >= datetime.fromisoformat(expires).timestamp())
             reads = [dict(rule, expires=expires)]
             version = 4 if "resources" in rule else 3
@@ -321,6 +599,42 @@ class SessionV2:
             cache=[],
             replay=[],
         )
+        if bank.catalog_scopes:
+            require(bank.read_contract is None)
+            reviewed = []
+            for s in bank.catalog_scopes:
+                require(isinstance(s, Mapping) and set(s) == authority.CATALOG_SCOPE_FIELDS - {"expires", "max_bytes"})
+                require(s["bank"] == first.bank and s["tool"] in get.STANDARD)
+                schema = runtime.SPECS[s["tool"]].json_schema()
+                require(s["id_arg"] in schema["required"] and schema["properties"][s["id_arg"]]["type"] == "string")
+                # Do not publish a scope whose parent/tool is not in this
+                # authenticated request's accepted route set.
+                matching = [r for r in routes if r.tool == s["tool"] and r.destination == s["parent"]]
+                if not matching:
+                    continue
+                require(s["parent"] in seeds)
+                reviewed.append(dict(s, expires=expires, max_bytes=cfg["max_response_bytes"]))
+            if reviewed:
+                doc["catalog_scopes"] = reviewed
+        if bank.selected_scopes:
+            require(bank.read_contract is None)
+            reviewed = []
+            for s in bank.selected_scopes:
+                require(isinstance(s, Mapping) and set(s) == authority.SELECTED_SCOPE_FIELDS - {"expires", "max_bytes"})
+                require(s["bank"] == first.bank and s["tool"] == "read_page" and s["producer"] == "digital_systems")
+                if not all(
+                    any(r.tool == tool and r.destination == s["parent"] for r in routes)
+                    for tool in (s["tool"], s["producer"])
+                ):
+                    continue
+                require(s["parent"] in seeds)
+                reviewed.append(dict(s, expires=expires, max_bytes=min(cfg["max_response_bytes"], 20_000_000)))
+            if reviewed:
+                doc["selected_scopes"] = reviewed
+        if approved_hops:
+            # Only the scopes present in this C02-authorized request may
+            # contribute an exact redirect. Never promote a short URL to seed.
+            doc["redirects"] = [hop for hop in approved_hops if authority.catalog_redirect_pair(doc, hop)]
         if parents:
             doc["catalog_reads"] = [
                 dict(
@@ -338,6 +652,9 @@ class SessionV2:
         with (folder / "policy.json").open("xb") as stream:
             stream.write(encoded(doc))
         if reads:
+            if bank.signing is not None:
+                with (folder / "signing.json").open("xb") as stream:
+                    stream.write(bank.signing)
             loaded, _, _ = get.runner.inputs(folder, doc, bank.artifact["wheel"])
         else:
             loaded = get.load_profile(folder / "bank.json")
@@ -355,11 +672,96 @@ class SessionV2:
         candidate = get.runner.candidate
         pinned.update({candidate.WHEEL: bank.artifact["wheel"], candidate.MANIFEST: bank.artifact["manifest"]})
         pinned[candidate.LOCK] = bank.artifact["lock"]
+        store = None
+        durable_binding: _ContinuationBinding | None = None
+        if bank.durable is not None:
+            require(bool(reads))
+            from p16_durable_host import ContinuationBinding
+
+            config = runtime.parse(bank.durable)
+            require(set(config) == {"dev_manifest", "dev_manifest_sha256", "mission", "key_file", "components"})
+            require(config["components"] == {name: bank.code[name] for name in get.runner.DURABLE_COMPONENTS})
+            require(
+                all(authority.digest(get.HERE.parent / name) == digest for name, digest in config["components"].items())
+            )
+            store = get.runner.durable_store(config)
+            actor = policy.actor.hex
+            binding_data: dict[str, Any] = dict(actor=actor, continuation=uuid4().hex, session=self.identifier.hex)
+            if self.resume_token is not None:
+                # Existing checkpoint encryption authenticates opaque continuation metadata.
+                # Its contents do not grant any authority and are revalidated by DurableHost.
+                from cryptography.fernet import InvalidToken
+
+                try:
+                    previous = runtime.parse(store.cipher.decrypt(self.resume_token.encode("ascii")))
+                    require(set(previous) == {"actor", "bank", "continuation", "session", "run", "delivered"})
+                    require(previous["actor"] == actor and previous["bank"] == bank.binding())
+                    require(type(previous["delivered"]) is int and previous["delivered"] >= 0)
+                    require(all(UUID(hex=previous[k]).hex == previous[k] for k in ("continuation", "session", "run")))
+                    binding_data.update(
+                        continuation=previous["continuation"],
+                        previous_session=previous["session"],
+                        previous_run=previous["run"],
+                        delivered_through=previous["delivered"],
+                    )
+                except (InvalidToken, ValueError, UnicodeError, KeyError, TypeError) as error:
+                    raise Denied("invalid_continuation") from error
+            config.update(binding=binding_data, delivery_limit=self.delivery_limit)
+            with (folder / "durable.json").open("xb") as stream:
+                stream.write(encoded(config))
+            require(get.runner.durable_spec(folder, reads[0]) == config)
+            pinned[folder / "durable.json"] = authority.digest(folder / "durable.json")
+            pinned[Path(config["dev_manifest"]).resolve(strict=True)] = config["dev_manifest_sha256"]
+            durable_binding = ContinuationBinding(**binding_data)
+        if reads and bank.signing is not None:
+            binding = get.runner.signing_binding(folder, reads[0])
+            require(binding is not None and pinned[folder / "signing.json"] == sha256(bank.signing).hexdigest())
+            pinned[binding["key_file"]] = binding["key_sha256"]
         require(all(authority.digest(k) == v for k, v in pinned.items()))
         self._check(first)
         get.runner.mark_dispatch(folder, pinned[folder / "policy.json"])
         pinned[folder / "dispatch.started"] = authority.digest(folder / "dispatch.started")
-        host = self._bind(authority.Host)(doc, folder / "audit.jsonl", seconds, loaded=loaded)
+        # A reviewed resource-bearing read must use the existing P08 native
+        # runtime. Never let a generic containment Job stand in for resource
+        # admission, metering or reconciliation. All native helpers are pinned
+        # by the independently trusted publication before importing them.
+        controller = None
+        if reads and any("resource_policy_v1" in r for r in reads):
+            native_names = ("resource_runtime.py", "resource_gate.py", "resource_verify.py", "resource_reconcile.py")
+            require(
+                all(
+                    name in bank.code and pinned.get(get.HERE.parent / name) == bank.code[name] for name in native_names
+                )
+            )
+            import resource_runtime
+
+            require(Path(resource_runtime.__file__).resolve() == (get.HERE.parent / "resource_runtime.py").resolve())
+            deadline = time.monotonic() + min(seconds, authority.expiry(doc["expires"]) - time.time())
+            controller = resource_runtime.RuntimeController.from_rules(
+                doc, sys.executable, deadline, cgroup_parent=os.environ.get("SHAHAB_R2_CGROUP_ROOT")
+            )
+            require(controller is not None)
+        try:
+            if durable_binding is None:
+                host = self._bind(authority.Host)(
+                    doc, folder / "audit.jsonl", seconds, loaded=loaded, resource_runtime=controller
+                )
+            else:
+                from p16_durable_host import DurableHost
+
+                host = self._bind(DurableHost)(
+                    doc,
+                    folder / "audit.jsonl",
+                    seconds,
+                    loaded=loaded,
+                    resource_runtime=controller,
+                    checkpoint_store=store,
+                    binding=durable_binding,
+                )
+        except BaseException:
+            if controller is not None:
+                controller.close()
+            raise
         host.pins = pinned
         return host, pinned
 
@@ -386,43 +788,84 @@ class SessionV2:
         self.host, pins = self._issue(folder)
         launcher = self.runtime.launcher
         mailbox = self.host.channel()
-        gate = mailbox / "launcher-ready"
-        self.job = launcher.containment_job()
-        executable, env = launcher.worker_program()
+        native = self.host.resource_runtime
         inputs = json.dumps({str(k): v for k, v in pins.items()})
         scripts = str(launcher.HERE.parent)
-        if self.bank.read_contract is None:
-            code = self.runtime.get.WORKER_ENTRY
-            args = [scripts, str(folder), str(mailbox), inputs]
+        if native is not None:
+            # Reuse the runner's existing admission gate and CPython Windows
+            # venv identity mechanism, without creating a nested generic Job.
+            from resource_runtime import native_python_launch
+
+            runner_path = self.runtime.get.runner.HERE
+            script_args = [
+                "-I",
+                "-B",
+                str(runner_path.parent / "resource_gate.py"),
+                str(mailbox),
+                str(runner_path),
+                "--worker",
+                scripts,
+                str(mailbox),
+                str(folder / "bank.json"),
+                inputs,
+                "approved",
+                "",
+            ]
+            command, env, identity = native_python_launch(sys.executable, script_args, launcher.worker_environment())
+            if identity is not None:
+                native.prepare_owned_launch(mailbox, identity)
+            self.job = None
+            options: dict[str, Any] = {}
+            if sys.platform == "win32":
+                options["creationflags"] = subprocess.CREATE_NO_WINDOW
+            self.child = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=folder,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=self._wire_limit,
+                **options,
+            )
+            if identity is not None:
+                native.record_owned_launch(mailbox, self.child.pid)
         else:
-            code = launcher.runner.WORKER
-            args = [scripts, str(mailbox), str(folder / "bank.json"), inputs, "approved", ""]
-        self.child = await asyncio.create_subprocess_exec(
-            executable,
-            "-I",
-            "-B",
-            "-c",
-            launcher.WORKER_BOOTSTRAP + code,
-            str(os.getpid()),
-            str(gate),
-            str(Path(sys.prefix).resolve()),
-            *args,
-            cwd=folder,
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            limit=self._wire_limit,
-        )
-        child = self.child
+            gate = mailbox / "launcher-ready"
+            self.job = launcher.containment_job()
+            executable, env = launcher.worker_program()
+            if self.bank.read_contract is None:
+                code = self.runtime.get.WORKER_ENTRY
+                args = [scripts, str(folder), str(mailbox), inputs]
+            else:
+                code = launcher.RUNNER_ENTRY
+                args = [scripts, str(mailbox), str(folder / "bank.json"), inputs, "approved", ""]
+            self.child = await asyncio.create_subprocess_exec(
+                executable,
+                "-I",
+                "-B",
+                "-c",
+                launcher.WORKER_BOOTSTRAP + code,
+                str(os.getpid()),
+                str(gate),
+                str(Path(sys.prefix).resolve()),
+                *args,
+                cwd=folder,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=self._wire_limit,
+            )
+            child = self.child
 
-        class Identity:
-            pid = child.pid
+            class Identity:
+                pid = child.pid
 
-            def poll(self) -> int | None:
-                return child.returncode
+                def poll(self) -> int | None:
+                    return child.returncode
 
-        await asyncio.to_thread(launcher.release_worker, self.job, Identity(), gate, self.host.end)
+            await asyncio.to_thread(launcher.release_worker, self.job, Identity(), gate, self.host.end)
         hello = await self._rpc(
             "initialize",
             dict(protocolVersion="2025-11-25", capabilities={}, clientInfo=dict(name="shahab-r02", version="2")),
@@ -501,6 +944,582 @@ class SessionV2:
             await self._finish()
             raise
 
+    # A GET generation is issued with a fresh private state/evidence directory
+    # and pinned worker. These are transient witness checks, not a second registry.
+    def _r1_standard_get(self, route: Route) -> bool:
+        standard = getattr(getattr(self.runtime, "get", None), "STANDARD", ())
+        return self.bank.read_contract is None and route.tool in standard
+
+    def _r1_path(self, relative: str, name: str) -> Path:
+        require(self.folder is not None and self.host.loaded is not None)
+        root = self.host.loaded.resolve_project_path(relative)
+        require(root.resolve() == root and root.is_relative_to(self.folder) and root != self.folder)
+        path = root / name
+        require(path.resolve() == path and not path.is_symlink())
+        return path
+
+    def _r1_registry_pin(self) -> str | None:
+        path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+        return sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+    def _r1_raw(self, digest: str) -> tuple[Path, dict[str, Any]]:
+        require(isinstance(digest, str) and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest))
+        root = self._r1_path(self.host.loaded.profile.runtime.evidence_dir, "raw")
+        body, meta = root / (digest + ".body"), root / (digest + ".json")
+        require(
+            root.resolve() == root
+            and body.resolve() == body
+            and meta.resolve() == meta
+            and body.is_file()
+            and meta.is_file()
+        )
+        require(sha256(body.read_bytes()).hexdigest() == digest)
+        return body, self.runtime.parse(meta.read_bytes())
+
+    def _r1_sources(self, before: int) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """Bind actual GET observations to this generation's Host reservations.
+        V1 receipts bind accounting, not a cryptographic signature of content.
+        No new authority is granted here; the pinned worker and raw witness
+        remain the existing trust boundary.
+        """
+        from shahab_mcp_core.source import SourceClient
+
+        if self.host.requests == before:
+            return {}
+        events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+        reserves = {e["index"]: e for e in events if e["event"] == "reserved" and e["index"] > before}
+        settled = {e["index"]: e for e in events if e["event"] == "settled" and e["index"] > before}
+        require(set(reserves) == set(settled) == set(range(before + 1, self.host.requests + 1)))
+        responses = {i for i, e in settled.items() if e["outcome"] == "response"}
+        followed = {e["index"]: e for e in events if e["event"] == "catalog_redirect_followed" and e["index"] > before}
+        authorized = {
+            e["index"]: e for e in events if e["event"] == "catalog_redirect_authorized" and e["index"] > before
+        }
+        matched_hops: set[int] = set()
+        if not responses:
+            return {}
+        root = self._r1_path(self.host.loaded.profile.runtime.evidence_dir, "raw")
+        sources: dict[tuple[str, str, str], dict[str, Any]] = {}
+        matched: set[int] = set()
+        for path in root.glob("*.json"):
+            require(path.resolve() == path and not path.is_symlink())
+            doc = self.runtime.parse(path.read_bytes())
+            for obs in doc.get("observations", []):
+                if not isinstance(obs, dict):
+                    continue
+                try:
+                    observed = datetime.fromisoformat(obs["observed_at"])
+                    stamp = observed.timestamp()
+                    url = SourceClient.canonical_url(obs["requested_url"])
+                    final = SourceClient.canonical_url(obs["url"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                candidates = [
+                    i
+                    for i in responses
+                    if reserves[i]["timestamp"] <= stamp <= settled[i]["timestamp"]
+                    and reserves[i]["destination"] == sha256(final.encode()).hexdigest()
+                ]
+                if not candidates:
+                    continue
+                require(observed.tzinfo is not None and obs["bank_id"] == self.host.p["bank_id"])
+                require(
+                    obs["freshness"] == "live"
+                    and obs["cache_origin"] == "network"
+                    and obs["tls_verification"] == "verified"
+                    and obs["method"] == "GET"
+                    and 200 <= obs["status_code"] < 300
+                )
+                i = candidates[0]
+                chain = obs["redirect_chain"]
+                if chain:
+                    require(isinstance(chain, list) and chain[0]["from_url"] == url and chain[-1]["to_url"] == final)
+                    index = i
+                    counted = settled[i]["count"]
+                    for hop in reversed(chain):
+                        require(
+                            index in followed
+                            and index not in matched_hops
+                            and hop["method"] == "GET"
+                            and hop["decision"] == "authorized"
+                        )
+                        evidence = followed[index]
+                        prev = evidence["source_index"]
+                        require(
+                            prev in authorized
+                            and prev in settled
+                            and prev < index
+                            and settled[prev]["outcome"] == "redirect"
+                            and reserves[prev]["worker"] == reserves[index]["worker"] == evidence["worker"]
+                            and authorized[prev]["worker"] == evidence["worker"]
+                        )
+                        a = SourceClient.canonical_url(hop["from_url"])
+                        b = SourceClient.canonical_url(hop["to_url"])
+                        h1, h2 = sha256(a.encode()).hexdigest(), sha256(b.encode()).hexdigest()
+                        require(
+                            evidence["source"] == authorized[prev]["source"] == reserves[prev]["destination"] == h1
+                            and evidence["destination"]
+                            == authorized[prev]["destination"]
+                            == reserves[index]["destination"]
+                            == h2
+                            and evidence["http_status"] == authorized[prev]["http_status"] == hop["status_code"]
+                            and any(
+                                x == {"from": a, "to": b, "status": hop["status_code"]}
+                                for x in self.host.p["redirects"]
+                            )
+                        )
+                        matched_hops.add(index)
+                        counted += settled[prev]["count"]
+                        index = prev
+                    require(
+                        reserves[index]["destination"] == sha256(url.encode()).hexdigest()
+                        and obs["network_attempts"] == len(chain) + 1
+                        and obs["total_response_body_bytes"] == counted
+                    )
+                else:
+                    require(final == url and i not in followed)
+                require(obs["response_bytes"] == settled[i]["count"] and i not in matched)
+                body, _ = self._r1_raw(obs["sha256"])
+                require(body.stat().st_size == obs["response_bytes"])
+                matched.add(i)
+                sources[(url, obs["sha256"], obs["observed_at"])] = obs
+        require(matched == responses and matched_hops == set(followed))
+        return sources
+
+    @staticmethod
+    def _r1_key(row: Mapping[str, Any], url: str, digest: str, observed: str) -> tuple[str, str, str]:
+        from shahab_mcp_core.source import SourceClient
+
+        return SourceClient.canonical_url(row[url]), row[digest], row[observed]
+
+    def _r1_check_registry(self, registry: Any, witnesses: Mapping) -> None:
+        """Use the existing registry identity checks plus generation-bound provenance."""
+        from shahab_mcp_core.source import SourceClient
+
+        profile = registry.profile.profile
+        configured = {k: {SourceClient.canonical_url(u) for u in vals} for k, vals in profile.category_routes.items()}
+        for k, vals in profile.source_routes.items():
+            configured.setdefault(k, set()).update(SourceClient.canonical_url(u) for u in vals)
+        feeds = {SourceClient.canonical_url(u) for u in profile.source_routes.get("rss", [])}
+
+        def observed(row, prefix="source_"):
+            key = self._r1_key(
+                row, prefix + "url", prefix + "sha256", "observed_at" if prefix == "source_" else "content_observed_at"
+            )
+            require(key in witnesses)
+            if key[1] not in verified_bodies:
+                self._r1_raw(key[1])
+                verified_bodies.add(key[1])
+
+        verified_bodies: set[str] = set()
+        for bucket in registry.BUCKETS:
+            for row in registry.values(bucket):
+                require(row.get("bank_id") == profile.bank_id)
+                if bucket == "feeds":
+                    require(
+                        row.get("configured") is True
+                        and SourceClient.canonical_url(row["url"]) in feeds
+                        and row["feed_url"] == row["url"]
+                        and row["title"] == row["url"]
+                    )
+                elif bucket == "categories":
+                    allowed = configured.get(row.get("category_key"), set())
+                    require(SourceClient.canonical_url(row["url"]) in allowed)
+                    for ref in row.get("source_urls", []):
+                        require(SourceClient.canonical_url(ref["url"]) in allowed)
+                        if ref.get("source_sha256"):
+                            observed(ref)
+                        else:
+                            require(ref.get("evidence_status") == "configured_not_fetched")
+                    if row.get("source_sha256"):
+                        observed(row)
+                    else:
+                        require(row.get("evidence_status") == "configured_not_fetched")
+                else:
+                    observed(row)
+                if row.get("content_source_sha256"):
+                    observed(row, "content_source_")
+        for relation in registry.relations(include_non_current=True):
+            require(relation.get("bank_id") == profile.bank_id)
+            for witness in relation["witnesses"]:
+                observed(witness)
+
+    def _r1_local_expected(self, registry: Any, tool: str, args: dict[str, Any], content: dict) -> None:
+        """Reuse only existing non-network tool code to validate local results.
+        The validation view never persists records or grants a destination.
+        """
+        from shahab_mcp_core.adapter import GenericBankAdapter
+        from shahab_mcp_core.banking import category_identifier
+        from shahab_mcp_core.parsers import entity_id
+        from shahab_mcp_core.registry import PublicRegistry
+        from shahab_mcp_core.source import SourceClient
+
+        class ReadView:
+            selection: set[bytes] | None = None
+            buckets: tuple[str, ...] = ()
+
+            def get(self, *a, **kw):
+                return registry.get(*a, **kw)
+
+            def values(self, bucket):
+                rows = registry.values(bucket)
+                if self.selection is not None and bucket in self.buckets:
+                    rows = [row for row in rows if encoded(row) in self.selection]
+                return rows
+
+            def relations(self, *a, **kw):
+                return registry.relations(*a, **kw)
+
+            def put(self, bucket, kind, url, row, id_field, *, identity_key=None):
+                # The worker already registered configured rows. Verify them
+                # against the same profile-derived arguments, without writing.
+                require(bucket in ("categories", "feeds"))
+                ident = (
+                    category_identifier(registry.bank_id, identity_key)
+                    if identity_key
+                    else entity_id(registry.bank_id, kind, url)
+                )
+                existing = registry.get(bucket, ident)
+                require(
+                    existing
+                    and existing[id_field] == ident
+                    and (
+                        existing["url"] == url
+                        or (bucket == "categories" and any(x["url"] == url for x in existing.get("source_urls", [])))
+                    )
+                )
+                for key, value in row.items():
+                    if key in ("source_urls", "source_url", "source_sha256", "observed_at", "evidence_status"):
+                        continue
+                    require(existing.get(key) == value)
+                return existing
+
+        view = ReadView()
+        # These deliberately read-only test-of-evidence adapters use a non-networking
+        # sentinel and a registry view implementing the used methods only.
+        adapter = GenericBankAdapter(
+            registry.profile, client=cast(SourceClient, object()), registry=cast(PublicRegistry, view)
+        )
+        # Only branches that, by contract and arguments, do not fetch.
+        category = tool in ("sitemap", "categories", "list_pages", "search")
+        discovery = tool == "rss" and not args.get("feed_id")
+        relation = tool == "documents" and bool(args.get("service_id"))
+        missing = (
+            (tool == "service_details" and not registry.get("services", args.get("service_id")))
+            or (tool == "read_document" and not registry.get("documents", args.get("document_id")))
+            or (
+                tool == "read_page"
+                and args.get("page_id")
+                and not args.get("reference_id")
+                and not registry.get("pages", args["page_id"])
+            )
+            or (tool == "rss" and args.get("feed_id") and not registry.get("feeds", args["feed_id"]))
+            or (
+                tool == "digital_systems"
+                and args.get("service_id")
+                and not registry.get("services", args["service_id"])
+            )
+        )
+        unsupported = tool == "faq" and bool(args.get("service_id"))
+        unconfigured = tool in (
+            "services",
+            "documents",
+            "digital_systems",
+            "contact",
+            "branches",
+            "news",
+            "rss",
+            "faq",
+        ) and not registry.profile.profile.source_routes.get(tool)
+        require(category or discovery or relation or missing or unsupported or unconfigured)
+        expected = adapter.call(tool, args).model_dump(mode="json")
+        # Registry JSON is written with sorted keys; the worker's in-memory
+        # insertion order can differ. These local inventories do not promise
+        # a semantic order. Compare exact records, not dictionary order.
+        if tool in ("sitemap", "categories", "list_pages", "documents"):
+            left, right = content.get("data"), expected["data"]
+            if isinstance(left, dict) and isinstance(right, dict) and "items" in left and "items" in right:
+                require(isinstance(left["items"], list) and isinstance(right["items"], list))
+                require(
+                    {k: v for k, v in left.items() if k != "items"} == {k: v for k, v in right.items() if k != "items"}
+                )
+                actual_items = sorted(map(encoded, left["items"]))
+                if actual_items != sorted(map(encoded, right["items"])):
+                    # The on-disk registry is key-sorted, so an unordered limited
+                    # window need not contain the worker's same ordered subset.
+                    # Check its exact records using the existing filter on a
+                    # read-only selected view, plus the full result's count,
+                    # status and cursor. Do not invent a new ordering contract.
+                    buckets = {
+                        "categories": ("categories", "pages"),
+                        "list_pages": ("pages",),
+                        "documents": ("documents",),
+                    }
+                    require(
+                        tool in buckets
+                        and len(actual_items) == len(right["items"])
+                        and len(actual_items) == len(set(actual_items))
+                    )
+                    view.selection, view.buckets = set(actual_items), buckets[tool]
+                    selected_args = dict(args)
+                    if tool == "list_pages":
+                        selected_args["page_token"] = None
+                    selected = adapter.call(tool, selected_args).model_dump(mode="json")
+                    require(actual_items == sorted(map(encoded, selected["data"]["items"])))
+                require(
+                    all(
+                        content.get(k) == expected[k]
+                        for k in ("status", "freshness", "sources", "coverage", "warnings", "error")
+                    )
+                )
+                return
+        for key in ("status", "data", "freshness", "sources", "coverage", "warnings", "error"):
+            require(content.get(key) == expected[key])
+
+    def _r1_validate_result(self, route: Route, args: dict[str, Any], content: dict, before: int) -> bool:
+        from shahab_mcp_core.models import MCPResponse
+        from shahab_mcp_core.registry import PublicRegistry
+
+        # Pydantic validates the existing Core contract, not a new schema.
+        MCPResponse.model_validate(content, strict=True)
+        require(content["status"] in ("ok", "partial", "not_found", "not_supported") and content["error"] is None)
+        current = self._r1_sources(before)
+        witnesses = {**self._r1_witnesses, **current}
+        # Registry content provenance uses the final URL; MCP source
+        # provenance keeps the original requested URL and exact audit chain.
+        for obs in current.values():
+            if obs.get("redirect_chain"):
+                final_key = self._r1_key(obs, "url", "sha256", "observed_at")
+                require(final_key not in witnesses or witnesses[final_key] == obs)
+                witnesses[final_key] = obs
+        registry = PublicRegistry(self.host.loaded)
+        self._r1_check_registry(registry, witnesses)
+        if content["freshness"] == "live":
+            require(content["status"] in ("ok", "partial", "not_found") and content["sources"] and current)
+            used = set()
+            for source in content["sources"]:
+                require(source.get("bank_id", self.host.p["bank_id"]) == self.host.p["bank_id"])
+                key = self._r1_key(source, "requested_url", "sha256", "observed_at")
+                require(key in current and key not in used)
+                observed = current[key]
+                for field in (
+                    "url",
+                    "status_code",
+                    "response_bytes",
+                    "freshness",
+                    "tls_verification",
+                    "content_type",
+                    "cache_origin",
+                    "method",
+                    "request_sha256",
+                ):
+                    require(source[field] == observed[field])
+                require(
+                    source["freshness"] == "live"
+                    and source["tls_verification"] == "verified"
+                    and 200 <= source["status_code"] < 300
+                )
+                if observed.get("redirect_chain"):
+                    require(
+                        all(
+                            source[f] == observed[f]
+                            for f in ("redirect_chain", "network_attempts", "total_response_body_bytes")
+                        )
+                    )
+                used.add(key)
+            require(used == set(current))
+            data = content["data"]
+            if isinstance(data, dict):
+                for collection in ("items", "services", "systems"):
+                    for row in data.get(collection, []):
+                        if isinstance(row, dict) and "bank_id" in row:
+                            require(row["bank_id"] == self.host.p["bank_id"])
+                # Where the network operation returns registered entities,
+                # bind the exact rows as well as the source observations.
+                registered = {
+                    "services": ("services", "service_id", ("items", "services")),
+                    "documents": ("documents", "document_id", ("items",)),
+                    "digital_systems": ("systems", "system_id", ("items", "systems")),
+                }
+                if route.tool in registered:
+                    bucket, identity, collections = registered[route.tool]
+                    for collection in collections:
+                        for row in data.get(collection, []):
+                            require(isinstance(row, dict) and row == registry.get(bucket, cast(str, row.get(identity))))
+            local = False
+        elif (
+            route.tool == "digital_systems"
+            and args.get("service_id")
+            and content["status"] == "partial"
+            and content["warnings"] == ["service_system_relation_not_observed"]
+        ):
+            # That branch performs a live index fetch, then returns an explicitly
+            # local association result without top-level sources. Verify actual
+            # successful dispatches and each reference against the observed HTML.
+            require(
+                content["freshness"] == "offline"
+                and not content["sources"]
+                and current
+                and self.host.requests - before == len(current)
+                and registry.get("services", args["service_id"])
+            )
+            data = content["data"]
+            require(
+                set(data) == {"systems", "external_references", "association_status"}
+                and data["systems"] == []
+                and data["association_status"] == "association_not_observed"
+                and isinstance(data["external_references"], list)
+            )
+            # Existing Core parser: verify precise observed link occurrences.
+            from shahab_mcp_core.adapter import GenericBankAdapter
+            from shahab_mcp_core.source import SourceClient
+
+            verifier = GenericBankAdapter(self.host.loaded, client=cast(SourceClient, object()), registry=registry)
+            parsed = {}
+            for key, obs in current.items():
+                body, _ = self._r1_raw(key[1])
+                parsed[key] = verifier._parse_html(body.read_bytes(), url=obs["url"], route="digital_systems")
+            for ref in data["external_references"]:
+                key = self._r1_key(ref, "source_url", "source_sha256", "observed_at")
+                require(key in current and ref["destination_fetched"] is False)
+                page = parsed[key]
+                occurrences = page.get("link_occurrences")
+                if occurrences is None:
+                    occurrences = page.get("links", []) + page.get("external_references", [])
+                require(
+                    any(
+                        link.get("occurrence_id") == ref.get("occurrence_id")
+                        and (link.get("url") or "") == ref.get("url")
+                        and link.get("href_raw") == ref.get("href_raw")
+                        and (link.get("text") or None) == ref.get("label")
+                        for link in occurrences
+                    )
+                )
+            local = True
+        else:
+            require(
+                content["freshness"] in ("cached", "offline")
+                and not content["sources"]
+                and self.host.requests == before
+                and not current
+            )
+            self._r1_local_expected(registry, route.tool, args, content)
+            local = True
+        # Record only eligible references actually returned by an accepted
+        # producer against its current-generation R1 source witness. This
+        # witness is not a grant. Host recomputes occurrence/identity from raw.
+        if self.bank.selected_scopes and route.tool == "digital_systems":
+            data = content.get("data")
+            refs = data.get("external_references", []) if isinstance(data, dict) else []
+            if isinstance(refs, list):
+                from shahab_mcp_core.source import SourceClient, SourceError
+
+                for ref in refs:
+                    try:
+                        if not isinstance(ref, dict) or ref.get("destination_fetched") is not False:
+                            continue
+                        identifier = ref.get("reference_id")
+                        occurrence = ref.get("occurrence_id")
+                        if not all(
+                            isinstance(v, str) and len(v) == 24 and all(c in "0123456789abcdef" for c in v)
+                            for v in (identifier, occurrence)
+                        ):
+                            continue
+                        if not isinstance(ref.get("href_raw"), str):
+                            continue
+                        key = self._r1_key(ref, "source_url", "source_sha256", "observed_at")
+                        target = SourceClient.canonical_url(ref["url"])
+                        scopes = [
+                            s
+                            for s in self.host.p.get("selected_scopes", ())
+                            if s["producer"] == route.tool
+                            and s["bank"] == route.bank
+                            and s["parent"] == key[0]
+                            and self.runtime.get.authority.selected_scope_matches(s, target)
+                        ]
+                        if key not in current or len(scopes) != 1:
+                            continue
+                        # The same bounded source witness already belongs to this
+                        # generation; do not keep an independent registry.
+                        row = dict(
+                            reference_id=identifier,
+                            url=ref["url"],
+                            occurrence_id=occurrence,
+                            href_raw=ref["href_raw"],
+                            scope_id=scopes[0]["scope_id"],
+                            producer=route.tool,
+                            producer_args=self.runtime.parse(encoded(args)),
+                            producer_domain=route.domain,
+                            producer_service=route.service,
+                            producer_capability=route.capability,
+                        )
+                        rows = witnesses[key].setdefault("_selected_refs", [])
+                        if row not in rows:
+                            rows.append(row)
+                    except (KeyError, TypeError, ValueError, SourceError):
+                        continue
+        self._r1_witnesses = witnesses
+        self._r1_state_pin = self._r1_registry_pin()
+        return local
+
+    def _verify_durable_result(self, route: Route, content: dict[str, Any]) -> None:
+        """Verify the same persistent Host receipt and current-source identity, not a local replay."""
+        host = self.host
+        require(content.get("status") in ("ok", "partial", "not_found"))
+        rows = content["data"]["items"]
+        require(type(rows) is list)
+        sources = content.get("sources", [])
+        require(type(sources) is list and host.requests <= len(sources))
+        current = sources[-host.requests :] if host.requests else []
+        audit = [json.loads(line) for line in host.audit.read_text("utf8").splitlines()]
+        pairs = [[r["request_sha256"], r["sha256"]] for r in audit if r.get("redacted")]
+        require(len(pairs) == host.requests and pairs == [[r["request_sha256"], r["sha256"]] for r in current])
+        require(
+            all(
+                r["tls_verification"] == "verified" and 200 <= r["status_code"] < 300 and r["freshness"] == "live"
+                for r in current
+            )
+        )
+        require(
+            any(r.get("event") == "p16_native_cumulative_settled" for r in audit)
+            and any(r.get("event") == "resource_receipt_reconciliation" and r.get("consistent") is True for r in audit)
+        )
+        bound = host.binding
+        if not host.requests and not rows and content["status"] in ("ok", "not_found"):
+            # DurableHost accepts this closure only if the previous terminal delivery
+            # has been acknowledged and its existing checkpoint consumed atomically.
+            require(bound.previous_session is not None and bound.delivered_through is not None)
+            self._r1_local_accepted = True
+            return
+        rule = self.runtime.parse(self.bank.read_contract)
+        store = host.checkpoint_store
+        key = host._key(
+            dict(bank_id=route.bank, operation=route.tool, contract=rule["contract"], filters=rule["filters"]), rule
+        )
+        lease = store.acquire(key)
+        try:
+            record = lease.read_record()
+            require(record is not None and record["native_accounting"]["complete"])
+            payload = record["envelope"]["payload"]
+            require(payload["run"] == host.p["run_id"] and payload["session_id"] == bound.session)
+            delivery = payload["delivery_v1"]
+            prior = bound.delivered_through or 0
+            require(delivery["acknowledged"] == prior and delivery["offered"] == prior + len(rows))
+            require(payload["rows"][prior : delivery["offered"]] == rows)
+            token = dict(
+                actor=bound.actor,
+                bank=self.bank.binding(),
+                continuation=bound.continuation,
+                session=bound.session,
+                run=host.p["run_id"],
+                delivered=delivery["offered"],
+            )
+            self.continuation_token = store.cipher.encrypt(encoded(token)).decode("ascii")
+            if not host.requests:
+                self._r1_local_accepted = True
+        finally:
+            lease.close()
+
     async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Accept only the agent's selection. Do not select or retry a tool."""
         require(self.owner is asyncio.current_task() and not self.closed and self.current is None)
@@ -528,12 +1547,21 @@ class SessionV2:
                 require(dict(route.arguments) == args)
             else:
                 validator = getattr(self.runtime, "Draft202012Validator", None)
-                require(validator is not None and validator(spec.json_schema()).is_valid(args))
+                schema = (
+                    spec.json_schema(read_contract=True) if self.bank.read_contract is not None else spec.json_schema()
+                )
+                require(validator is not None and validator(schema).is_valid(args))
             self.calls += 1
             self._generation_calls += 1
             self.cost += self.prices[route]
             self.current = route
+            if self.bank.catalog_scopes or self.bank.selected_scopes:
+                self._catalog_arguments = self.runtime.parse(encoded(args))
             self._check(route)
+            standard_get = self._r1_standard_get(route)
+            before = self.host.requests
+            if standard_get:
+                require(await asyncio.to_thread(self._r1_registry_pin) == self._r1_state_pin)
             async with asyncio.timeout(min(self.host.remaining(), remaining / 1e9)):
                 result = await self._rpc("tools/call", dict(name=tool, arguments=args))
             self._check(route)
@@ -542,11 +1570,27 @@ class SessionV2:
             content = result.get("structuredContent")
             if not isinstance(content, dict):
                 raise Denied("invalid_response")
-            require(content.get("status") in ("ok", "partial", "not_found"))
-            require(content.get("freshness") == "live" and content.get("sources"))
-            for source in content["sources"]:
-                require(source["freshness"] == "live" and source["tls_verification"] == "verified")
-                require(200 <= source["status_code"] < 300)
+            if standard_get:
+                local = await asyncio.to_thread(self._r1_validate_result, route, args, content, before)
+                self._check(route)
+                self._r1_local_accepted |= local
+            elif self.bank.durable is not None:
+                await asyncio.to_thread(self._verify_durable_result, route, content)
+                self._check(route)
+                # History is provenance, not another live network request.
+                content = dict(
+                    content, current_sources=content["sources"][-self.host.requests :] if self.host.requests else []
+                )
+                if not self.host.requests:
+                    content["freshness"] = "local_checkpoint"
+            else:
+                # The dedicated POST worker retains its original result contract.
+                # _issue rejects any non-standard route in a real deployment.
+                require(content.get("status") in ("ok", "partial", "not_found"))
+                require(content.get("freshness") == "live" and content.get("sources"))
+                for source in content["sources"]:
+                    require(source["freshness"] == "live" and source["tls_verification"] == "verified")
+                    require(200 <= source["status_code"] < 300)
             return dict(content)
         except BaseException:
             self.failed = True
@@ -554,6 +1598,8 @@ class SessionV2:
             raise
         finally:
             self.current = None
+            self._catalog_arguments = None
+            self._selected_context = None
 
     async def _close(self) -> None:
         if self.closed:
@@ -574,6 +1620,7 @@ class SessionV2:
 
     async def _settle(self, *, renewing: bool = False) -> None:
         child, host = self.child, self.host
+        native = getattr(host, "resource_runtime", None) if host is not None else None
         try:
             if child is not None:
                 child.stdin.close()
@@ -581,9 +1628,12 @@ class SessionV2:
                     await asyncio.wait_for(child.wait(), 2)
                 except TimeoutError:
                     self.failed = True
-                    if child.returncode is None:
-                        child.kill()
-                    await child.wait()
+                    if native is None:
+                        if child.returncode is None:
+                            child.kill()
+                        await child.wait()
+                    # For a resource-bearing run Host.close owns native cleanup,
+                    # including independently verified children and reservations.
         finally:
             try:
                 if self.job is not None:
@@ -591,16 +1641,48 @@ class SessionV2:
             finally:
                 if host is not None:
                     await asyncio.to_thread(host.close)
-                    settled = not (host.failure or host.active or host.reserved or host.flows)
+                    native_clear = True
+                    if native is not None:
+                        proof = native.final_evidence
+                        native_clear = bool(
+                            proof is not None and proof.get("active_processes", len(proof.get("members", []))) == 0
+                        )
+                        if child is not None and child.returncode is None:
+                            try:
+                                await asyncio.wait_for(child.wait(), 2)
+                            except TimeoutError:
+                                # Fail closed and clean only this owned child if
+                                # native shutdown failed. Never call it settled.
+                                native_clear = False
+                                self.failed = True
+                                if child.returncode is None:
+                                    child.kill()
+                                    await child.wait()
+                    settled = native_clear and not (host.failure or host.active or host.reserved or host.flows)
                     self._total_requests += host.requests
                     self._total_bytes += host.used
+                    # A zero-dispatch generation can complete technically only
+                    # after a verified local result and a final valid authority check.
+                    if not renewing and not host.requests and self._r1_local_accepted and not self.failed:
+                        try:
+                            require(
+                                not self.cancelled.is_set()
+                                and self.owner is not None
+                                and not self.owner.done()
+                                and not self.owner.cancelling()
+                            )
+                            for route in self.prices:
+                                policy, _ = self.scope.check(route, starting=False)
+                                require(policy.mcp_binding == self.bank.binding())
+                        except Exception:
+                            self.failed = True
                     completed = bool(
                         settled
                         and not self.failed
                         and not self.cancelled.is_set()
                         and child is not None
                         and child.returncode == 0
-                        and host.requests
+                        and (host.requests or self._r1_local_accepted)
                         and all(self.runtime.get.authority.digest(k) == v for k, v in host.pins.items())
                     )
                     self.audit(
