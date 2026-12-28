@@ -271,9 +271,18 @@ def main() -> int:
     parser.add_argument("--adviser-private", type=Path)
     parser.add_argument("--adviser-publication", type=Path)
     parser.add_argument("--adviser-publication-sha256")
+    parser.add_argument("--adviser-bank", nargs=4, action="append",
+                        metavar=("PROFILE", "PRIVATE", "PUBLICATION", "SHA256"),
+                        help="Register one independently approved bank; repeat for other banks.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8769, type=int)
     args = parser.parse_args()
+    if args.adviser_bank:
+        if not args.local_owner_20q:
+            parser.error("bank publications require the existing local owner policy")
+        if any(value is not None for value in (args.adviser_profile, args.adviser_private,
+                                               args.adviser_publication, args.adviser_publication_sha256)):
+            parser.error("choose either an existing single bank or the publication collection")
     if args.adviser_publication is not None or args.adviser_publication_sha256 is not None:
         if not args.local_owner_20q:
             parser.error("publication is only supported for the local owner policy")
@@ -328,7 +337,7 @@ def main() -> int:
     if args.local_owner_20q:
         if settings.environment is not AppEnvironment.LOCAL:
             parser.error("the local owner policy is available only in the local environment")
-        if args.adviser_profile is None or args.adviser_private is None:
+        if not args.adviser_bank and (args.adviser_profile is None or args.adviser_private is None):
             parser.error("local owner mode requires an existing bank profile and private session directory")
         from backend.app.accounts.access import AccountAccess, MockOtpProvider
         from backend.app.accounts.identity import AccountActor
@@ -337,79 +346,19 @@ def main() -> int:
         from backend.app.api.v1.adviser import AdviserRead, LocalAdviserIdentity
         from backend.app.application.mcp_session import ReceiptV2
 
-        profile_path = args.adviser_profile
-        if not profile_path.is_absolute() or not profile_path.is_file() or profile_path.is_symlink():
-            parser.error("adviser profile must be an existing absolute regular file")
-        profile_raw = profile_path.read_bytes()
-        if not 0 < len(profile_raw) <= 1_000_000:
-            parser.error("adviser profile size is invalid")
-        profile = runtime.parse(profile_raw)
-        if (
-            not isinstance(profile, dict)
-            or not isinstance(profile.get("bank_id"), str)
-            or not isinstance(profile.get("official_domains"), list)
-            or not profile["official_domains"]
-            or not all(isinstance(d, str) and d and not d.endswith((".test", ".invalid", ".localhost", ".example"))
-                       for d in profile["official_domains"])
-            or not _profile_https(profile.get("base_url"), profile["official_domains"])
-        ):
-            parser.error("local owner policy requires an independently published HTTPS profile")
-        private = args.adviser_private
-        if not private.is_absolute():
-            parser.error("adviser private directory must be absolute")
-        private.mkdir(parents=True, exist_ok=True)
-        if private.is_symlink() or private.resolve(strict=True) != private:
-            parser.error("adviser private directory must be a real directory")
-
-        try:
-            bank = _published_bank(runtime, profile_raw, profile, private,
-                                   args.adviser_publication, args.adviser_publication_sha256)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            parser.error(f"adviser publication rejected: {type(error).__name__}")
-        bank_id = profile["bank_id"]
-        domain = bank_id + "-public"
-        source_routes = profile.get("source_routes")
-        if not isinstance(source_routes, dict):
-            parser.error("published bank profile is missing source routes")
-        from shahab_mcp_core.source import SourceClient
-
-        destinations = sorted(
-            {
-                SourceClient.canonical_url(url)
-                for values in source_routes.values()
-                if isinstance(values, list)
-                for url in values
-                if _profile_https(url, profile["official_domains"])
-            }
-        )
-        if not destinations:
-            parser.error("published bank profile has no trusted HTTPS source routes")
-        if bank.read_contract is None:
-            routes = frozenset(
-                Route(domain, bank_id, name, destination, (), "public-content", "public-read")
-                for name in runtime.SPECS
-                for destination in destinations
-            )
-        else:
-            contract = runtime.parse(bank.read_contract)
-            # Existing exact public-read POST action is published by the
-            # authenticated C02 Backend, never supplied by a caller manifest.
-            if bank.seed not in destinations:
-                parser.error("reviewed public-read seed is not published")
-            selection = runtime.get.runner.selection(contract)
-            routes = frozenset({Route(domain, bank_id, contract["operation"],
-                                      contract["steps"][-1]["url"], tuple(sorted(selection.items())),
-                                      "public-content", "public-read")})
+        specs = [(Path(profile), Path(private), Path(publication), digest)
+                 for profile, private, publication, digest in args.adviser_bank] if args.adviser_bank else [
+                     (args.adviser_profile, args.adviser_private,
+                      args.adviser_publication, args.adviser_publication_sha256)]
         actor_id = uuid4()
+        tenant = uuid4()
         access = AccountAccess(MockOtpProvider())
         challenge = access.request_code("local-owner", "127.0.0.1")
         token = access.verify_code(challenge, "123456")
         access.bind_account(token, actor_id)
         actor = AccountActor(actor_id, "local-owner")
-        policy = _c02_policy(bank, routes, actor_id, uuid4(), access.remaining(token), monotonic_ns(), domain)
         receipts_path = ROOT / "outputs" / "adviser-live-receipts.jsonl"
         receipts_path.parent.mkdir(parents=True, exist_ok=True)
-        tool_trace_path = ROOT / "outputs" / "adviser-agent-tool-trace.jsonl"
         receipt_lock = threading.Lock()
 
         def audit(correlation: str, receipt: ReceiptV2) -> None:
@@ -428,11 +377,87 @@ def main() -> int:
                 stream.write(json.dumps(item, sort_keys=True) + "\n")
                 stream.flush()
 
-
-        accepted = {route: 1 for route in routes}
         from backend.app.application.tunnel_session import TraceTarget
-        trace_target = TraceTarget(tool_trace_path, bank_id, runtime.launcher, Path(__file__).resolve())
-        adviser_read = AdviserRead(policy, accepted, bank, runtime, private, audit, trace_target)
+        from backend.app.api.v1.adviser import published_bindings
+        bindings = {}
+        for spec in specs:
+            profile_path, private, publication, publication_sha256 = spec
+            if not profile_path.is_absolute() or not profile_path.is_file() or profile_path.is_symlink():
+                parser.error("adviser profile must be an existing absolute regular file")
+            profile_raw = profile_path.read_bytes()
+            if not 0 < len(profile_raw) <= 1_000_000:
+                parser.error("adviser profile size is invalid")
+            profile = runtime.parse(profile_raw)
+            if (
+                not isinstance(profile, dict)
+                or not isinstance(profile.get("bank_id"), str)
+                or not isinstance(profile.get("official_domains"), list)
+                or not profile["official_domains"]
+                or not all(isinstance(d, str) and d and not d.endswith((".test", ".invalid", ".localhost", ".example"))
+                           for d in profile["official_domains"])
+                or not _profile_https(profile.get("base_url"), profile["official_domains"])
+            ):
+                parser.error("local owner policy requires an independently published HTTPS profile")
+            if not private.is_absolute():
+                parser.error("adviser private directory must be absolute")
+            private.mkdir(parents=True, exist_ok=True)
+            if private.is_symlink() or private.resolve(strict=True) != private:
+                parser.error("adviser private directory must be a real directory")
+
+            try:
+                bank = _published_bank(runtime, profile_raw, profile, private,
+                                       publication, publication_sha256)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                parser.error(f"adviser publication rejected: {type(error).__name__}")
+            bank_id = profile["bank_id"]
+            domain = bank_id + "-public"
+            source_routes = profile.get("source_routes")
+            if not isinstance(source_routes, dict):
+                parser.error("published bank profile is missing source routes")
+            from shahab_mcp_core.source import SourceClient
+
+            destinations = sorted(
+                {
+                    SourceClient.canonical_url(url)
+                    for values in source_routes.values()
+                    if isinstance(values, list)
+                    for url in values
+                    if _profile_https(url, profile["official_domains"])
+                }
+            )
+            if not destinations:
+                parser.error("published bank profile has no trusted HTTPS source routes")
+            if bank.read_contract is None:
+                routes = frozenset(
+                    Route(domain, bank_id, name, destination, (), "public-content", "public-read")
+                    for name in runtime.SPECS
+                    for destination in destinations
+                )
+            else:
+                contract = runtime.parse(bank.read_contract)
+                # Existing exact public-read POST action is published by the
+                # authenticated C02 Backend, never supplied by a caller manifest.
+                if bank.seed not in destinations:
+                    parser.error("reviewed public-read seed is not published")
+                selection = runtime.get.runner.selection(contract)
+                routes = frozenset({Route(domain, bank_id, contract["operation"],
+                                          contract["steps"][-1]["url"], tuple(sorted(selection.items())),
+                                          "public-content", "public-read")})
+            if bank_id in bindings or any(private.is_relative_to(row.private)
+                                          or row.private.is_relative_to(private)
+                                          for row in bindings.values()):
+                parser.error("bank publications must have distinct identities and private directories")
+            policy = _c02_policy(bank, routes, actor_id, tenant, access.remaining(token), monotonic_ns(), domain)
+            accepted = {route: 1 for route in routes}
+            trace_name = ("adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"
+                          if args.adviser_bank else "adviser-agent-tool-trace.jsonl")
+            trace_target = TraceTarget(ROOT / "outputs" / trace_name, bank_id, runtime.launcher, Path(__file__).resolve())
+            bindings[bank_id] = AdviserRead(policy, accepted, bank, runtime, private, audit, trace_target)
+        try:
+            checked = published_bindings(bindings)
+        except (ValueError, KeyError, TypeError) as error:
+            parser.error(f"adviser publication collection rejected: {type(error).__name__}")
+        adviser_read = checked if args.adviser_bank else next(iter(checked.values()))
         local_access, local_actor, local_token = access, actor, token
         adviser_mcp_identity = LocalAdviserIdentity(access, actor, token)
 

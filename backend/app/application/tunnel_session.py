@@ -10,7 +10,7 @@ from pathlib import Path
 import logging
 import math
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import uuid4
 
@@ -356,7 +356,11 @@ class TunnelRead:
 class AdviserTunnel:
     """The same instance is used by build_server and the authenticated endpoint."""
 
-    def __init__(self, trace_tool: TraceTarget | Callable[[str, str, dict[str, Any], object], None] | None = None) -> None:
+    def __init__(self, trace_tool: TraceTarget | Callable[[str, str, dict[str, Any], object], None] | None = None,
+                 *, trace_targets: Mapping[str, TraceTarget | None] | None = None) -> None:
+        self.bank_inventory: Callable[[], list[dict[str, object]]] | None = None
+        self.trace_targets = dict(trace_targets or {})
+        self.trace_writers: dict[str, _DiagnosticTrace] = {}
         self.pending: TunnelRead | None = None
         self._submitted: asyncio.Task[str] | None = None
         self.opened = False
@@ -385,6 +389,8 @@ class AdviserTunnel:
                 read.task.cancel()
                 await asyncio.gather(read.task, return_exceptions=True)
             await self.trace_writer.aclose()
+            for writer in self.trace_writers.values():
+                await writer.aclose()
 
     def _submission_done(self, task: asyncio.Task[str]) -> None:
         if self._submitted is task:
@@ -448,7 +454,15 @@ class AdviserTunnel:
         if self.pending is not None or (self._submitted is not None and not self._submitted.done()
                                         and asyncio.current_task() is not self._submitted):
             raise Denied("unavailable")
-        read = TunnelRead(session, correlation, receipts, self.trace_tool, trace_writer=self.trace_writer)
+        bank = next(iter(session.prices)).bank
+        target = self.trace_targets.get(bank, self.trace_tool)
+        writer = self.trace_writer
+        if bank in self.trace_targets:
+            if bank not in self.trace_writers:
+                self.trace_writers[bank] = (_ProcessDiagnosticTrace(target) if isinstance(target, TraceTarget)
+                                            else _DiagnosticTrace(target))
+            writer = self.trace_writers[bank]
+        read = TunnelRead(session, correlation, receipts, target, trace_writer=writer)
         self.pending = read
         if admission is not None:
             admission.set_result(read)
@@ -456,7 +470,7 @@ class AdviserTunnel:
             read.task = asyncio.create_task(retrieve_mcp(session, question, read.decide))
             return await read.task
         finally:
-            self.trace_writer.note_pending(correlation)
+            read.trace_writer.note_pending(correlation)
             read.acceptance = read.evidence.evaluate(sum(r.calls for r in receipts))
             if acceptance is not None:
                 acceptance.update(read.acceptance)
@@ -512,7 +526,10 @@ class AdviserTunnel:
                     arguments=dict(route.arguments),
                 )
             )
-        return dict(mode="BACKEND_V2", get_sessions=rows, active_get=active, post_actions=posts)
+        inventory = dict(mode="BACKEND_V2", get_sessions=rows, active_get=active, post_actions=posts)
+        if self.bank_inventory is not None:
+            inventory["available_banks"] = self.bank_inventory()
+        return inventory
 
     def match(self, handle: str, bank: str) -> TunnelRead:
         read = self.pending

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -22,7 +22,7 @@ from .api.middleware import correlation_id_middleware
 from .api.observability import OperationalMetrics, operational_observability_middleware
 from .api.timing import development_timing_middleware
 from .api.transport import transport_hardening_middleware
-from .api.v1.adviser import AdviserRead, LocalAdviserIdentity, submit_local_question
+from .api.v1.adviser import AdviserRead, LocalAdviserIdentity, available_banks, published_bindings, submit_local_question
 from .api.v1.adviser import router as adviser_router
 from .api.v1.router import router as api_v1_router
 from .application.tunnel_session import AdviserTunnel
@@ -66,11 +66,18 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         binding = getattr(app.state, "adviser_read", None)
         runtime = binding.runtime if isinstance(binding, AdviserRead) else getattr(app.state, "adviser_runtime", None)
+        bindings = binding if isinstance(binding, Mapping) else None
+        if bindings:
+            runtime = next(iter(bindings.values())).runtime
         if runtime is not None:
-            tunnel = AdviserTunnel(binding.trace_tool if isinstance(binding, AdviserRead) else None)
+            targets = {bank: row.trace_tool for bank, row in bindings.items()} if bindings is not None else None
+            tunnel = AdviserTunnel(binding.trace_tool if isinstance(binding, AdviserRead) else None,
+                                    trace_targets=targets)
             app.state.adviser_tunnel = tunnel
             identity = getattr(app.state, "adviser_mcp_identity", None)
             if isinstance(identity, LocalAdviserIdentity) and app.state.settings.environment is AppEnvironment.LOCAL:
+                if bindings is not None:
+                    tunnel.bank_inventory = lambda: available_banks(app, identity)
                 async def submit_question(question: str, bank: str, delivery_limit: int | None = None,
                                           continuation: str | None = None) -> dict[str, object]:
                     return await submit_local_question(app, identity, question, bank, delivery_limit, continuation)
@@ -92,7 +99,7 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
 def create_app(
     settings: Settings | None = None,
     *,
-    adviser_read: AdviserRead | None = None,
+    adviser_read: AdviserRead | Mapping[str, AdviserRead] | None = None,
     adviser_runtime: object | None = None,
     adviser_mcp_identity: LocalAdviserIdentity | None = None,
 ) -> FastAPI:
@@ -141,7 +148,7 @@ def create_app(
 
     app.include_router(api_v1_router, prefix=active_settings.api_v1_prefix)
     if active_settings.environment in (AppEnvironment.LOCAL, AppEnvironment.TEST):
-        app.state.adviser_read = adviser_read
+        app.state.adviser_read = published_bindings(adviser_read) if isinstance(adviser_read, Mapping) else adviser_read
         app.state.adviser_runtime = adviser_runtime
         app.state.adviser_mcp_identity = adviser_mcp_identity if active_settings.environment is AppEnvironment.LOCAL else None
         app.include_router(adviser_router, prefix=active_settings.api_v1_prefix)

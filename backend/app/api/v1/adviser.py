@@ -3,6 +3,9 @@
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from hashlib import sha256
+import json
+from time import monotonic_ns
 from typing import Annotated, Any
 from uuid import UUID, uuid4
 
@@ -39,6 +42,70 @@ class AdviserRead:
     trace_tool: TraceTarget | None = None
 
 
+def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | None,
+                        bank: str) -> AdviserRead | None:
+    """Select only a server-published binding; do not construct authority from a proposal."""
+    if isinstance(installed, AdviserRead):
+        return installed if any(route.bank == bank for route in installed.accepted) else None
+    if isinstance(installed, Mapping):
+        binding = installed.get(bank)
+        if isinstance(binding, AdviserRead):
+            return binding
+    return None
+
+
+def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, AdviserRead]:
+    """Validate the existing publication collection, without creating or enlarging grants."""
+    result = {}
+    runtime = None
+    artifact = None
+    for bank, binding in installed.items():
+        if not isinstance(binding, AdviserRead) or not isinstance(bank, str) or not bank:
+            raise ValueError("invalid adviser publication")
+        profile = json.loads(binding.bank.profile)
+        if (profile.get("bank_id") != bank or not binding.accepted
+                or sha256(binding.bank.profile).hexdigest() != binding.bank.profile_digest
+                or any(r.bank != bank for r in binding.accepted)
+                or any(r.bank != bank for r in binding.policy.routes)
+                or binding.policy.mcp_binding != binding.bank.binding()
+                or (runtime is not None and runtime is not binding.runtime)
+                or (artifact is not None and dict(binding.bank.artifact) != artifact)
+                or any(b.private.is_relative_to(binding.private) or binding.private.is_relative_to(b.private)
+                       for b in result.values())
+                or (isinstance(binding.trace_tool, TraceTarget) and binding.trace_tool.bank != bank)):
+            raise ValueError("inconsistent adviser publication binding")
+        runtime = binding.runtime
+        artifact = dict(binding.bank.artifact)
+        result[bank] = binding
+    return result
+
+
+def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str, object]]:
+    """Metadata only; eligibility is checked again by the existing C02/SessionV2 path."""
+    if (getattr(app.state, "adviser_mcp_identity", None) is not identity
+            or identity.access.actor(identity.token) != identity.actor.account_id):
+        return []
+    installed = app.state.adviser_read
+    if not isinstance(installed, Mapping):
+        return []
+    now = monotonic_ns()
+    rows = []
+    for bank, binding in sorted(installed.items()):
+        policy = binding.policy
+        if (policy.actor != identity.actor.account_id or not policy.execution_allowed
+                or not policy.plan_entitled or not policy.source_permitted
+                or now >= min(policy.consent_until, policy.authority_until)
+                or policy.mcp_binding != binding.bank.binding()):
+            continue
+        eligible = set(binding.accepted) & policy.routes & policy.live_need & policy.published
+        tools = sorted({r.tool for r in eligible if r.bank == bank})
+        if tools:
+            rows.append(dict(bank_id=bank, profile_digest=binding.bank.profile_digest,
+                             mode="get" if binding.bank.read_contract is None else "post",
+                             tools=tools))
+    return rows
+
+
 class Proposal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -61,7 +128,8 @@ def prepare_public_read(
     token: str, correlation: str,
 ) -> tuple[AdviserTunnel, SessionV2, list[ReceiptV2]]:
     """One admission path for the authenticated HTTP and local MCP entrances."""
-    binding = app.state.adviser_read
+    installed = app.state.adviser_read
+    binding = select_adviser_read(installed, proposal.bank)
     unavailable = ApiError(
         status_code=503,
         code=ErrorCode.SERVICE_UNAVAILABLE,
@@ -69,15 +137,17 @@ def prepare_public_read(
     )
     tunnel = getattr(app.state, "adviser_tunnel", None)
     server = getattr(app.state, "adviser_server", None)
-    if not isinstance(binding, AdviserRead) or not isinstance(tunnel, AdviserTunnel) or not server or server.done():
+    if not isinstance(tunnel, AdviserTunnel) or not server or server.done() or installed is None:
         raise unavailable
+    if binding is None:
+        raise ApiError(status_code=403, code=ErrorCode.FORBIDDEN, message="Public read denied.")
 
     # AccountAccess.actor rechecks the credential and active account on every
     # check, including reserve. Never switch deployments during a retrieval.
     scoped_policy = binding.policy
 
     def current(account_id: UUID) -> ReadPolicyV1 | None:
-        live = app.state.adviser_read
+        live = select_adviser_read(app.state.adviser_read, proposal.bank)
         if live is not binding or account_id != actor.account_id or live.policy.actor != account_id:
             return None
         return scoped_policy
