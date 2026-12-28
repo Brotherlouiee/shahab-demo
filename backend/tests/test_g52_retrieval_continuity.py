@@ -1,5 +1,6 @@
 """G52 controlled regressions for request continuity, not live acceptance."""
 
+import asyncio
 import tempfile
 import time
 import unittest
@@ -158,6 +159,33 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
             # Controlled Host-only expiry; no actual bank request or clock
             # change. Worker settlement now precedes the selected second tool.
             session.host.end = time.monotonic() - 1
+            second = await session.call("alpha_contact", {})
+            self.assertEqual(second["status"], "ok")
+            self.assertNotEqual(session.identifier, first_id)
+            self.assertEqual(session.scope.generation, 2)
+            self.assertEqual((session._total_requests, session._total_bytes), (used, decoded))
+            self.assertEqual(session.cost, 2)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
+        self.assertTrue(all(r.settled and r.completed for r in receipts))
+
+    async def test_real_host_natural_idle_expiry_then_next_selected_call(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts)
+        # Regression-only fixture with an independently expiring generation.
+        # Neither the production policy nor the clock is modified.
+        session.policy = replace(session.policy, ttl_ns=8_000_000_000)
+        async with session:
+            first = await session.call("alpha_services", {})
+            self.assertEqual(first["status"], "ok")
+            old = session.host
+            first_id = session.identifier
+            used, decoded = old.requests, old.used
+            self.assertTrue(await asyncio.to_thread(old.stopped.wait, 12))
+            self.assertTrue(old.expired_idle)
+            self.assertEqual(old.remaining(), 0)
+            self.assertIsNone(old.failure)
+            self.assertFalse(old.active or old.reserved or old.flows)
             second = await session.call("alpha_contact", {})
             self.assertEqual(second["status"], "ok")
             self.assertNotEqual(session.identifier, first_id)

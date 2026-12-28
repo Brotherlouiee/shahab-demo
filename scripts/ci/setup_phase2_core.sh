@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# CI-only installation of the one canonical unified DEV20 wheel. Nothing is rebuilt.
+# CI-only installation of the one canonical unified DEV21 wheel. Nothing is rebuilt.
 set -euo pipefail
 repo="$RUNNER_TEMP/shahab-core-ci"
 venv="$RUNNER_TEMP/shahab-backend-ci-venv"
-ref=49745a617cd2a9a30e1b40cde45627ca02bc1f64
+ref=830b53203ea74d2b645ff1023a7735d5ad14a438
 git init "$repo"
 git -C "$repo" remote add origin https://github.com/Brotherlouiee/shahab-mcp.git
 git -C "$repo" fetch --depth=1 origin "$ref"
@@ -14,7 +14,7 @@ python -m venv "$venv"
 py="$venv/bin/python"
 "$py" -m pip install --upgrade pip
 "$py" -m pip install -e "$GITHUB_WORKSPACE[test,quality]" \
-  -r "$core/requirements-0.2.7.dev20.lock" \
+  -r "$core/requirements-0.2.7.dev21.lock" \
   -r "$core/scripts/requirements-post-optional-v2.lock" \
   -r "$core/scripts/requirements-post-legacy.lock" \
   -r "$core/scripts/requirements-post-formats.lock" \
@@ -25,16 +25,16 @@ cd "$core"
 "$py" -I -B - <<'PY'
 import hashlib, json, pathlib
 root = pathlib.Path.cwd().parent
-manifest = root / "mcp core/reports/POST-READ-UNIFIED/wheel-0.2.7.dev20-manifest.json"
+manifest = root / "mcp core/reports/POST-READ-UNIFIED/wheel-0.2.7.dev21-manifest.json"
 raw = manifest.read_bytes()
-assert hashlib.sha256(raw).hexdigest() == "8f68bee508b5fc24bef0fcbc05bf0aec821f2318169cf5f35d67f5b834443a3f"
+assert hashlib.sha256(raw).hexdigest() == "73faf3d41db8dca4220eb773648405d72e809d2cd60eb515a9cab5ff25b0cce9"
 data = json.loads(raw)
 assert len(data["build"]["inputs"]) == 50
 for item in [*data["build"]["inputs"], data["lock"], data["legacy_lock"], data["format_lock"], data["optional_lock"], data["wheel"]]:
     blob = (root / item["path"]).read_bytes()
     assert len(blob) == item["size_bytes"] and hashlib.sha256(blob).hexdigest() == item["sha256"], item["path"]
 PY
-"$py" -m pip install --no-deps dist/shahab_mcp_core-0.2.7.dev20-py3-none-any.whl
+"$py" -m pip install --no-deps dist/shahab_mcp_core-0.2.7.dev21-py3-none-any.whl
 "$py" -m pip check
 "$py" -I -B -c 'import sys; sys.path[:0] = ["scripts", "tests_candidate"]; from test_p17_candidate_runtime import artifact; from run_post_candidate import verify; verify(**artifact())'
 # No PYTHONPATH override and no source-checkout package shadowing.
