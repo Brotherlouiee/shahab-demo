@@ -55,7 +55,7 @@ def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | Non
 
 def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, AdviserRead]:
     """Validate the existing publication collection, without creating or enlarging grants."""
-    result = {}
+    result: dict[str, AdviserRead] = {}
     runtime = None
     artifact = None
     for bank, binding in installed.items():

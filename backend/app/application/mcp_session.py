@@ -13,12 +13,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccountAccess
 from backend.app.accounts.public_read import Denied, PolicyReader, ReadScope, Route
+
+if TYPE_CHECKING:
+    from p16_durable_host import ContinuationBinding as _ContinuationBinding
 
 
 @dataclass(frozen=True)
@@ -190,13 +193,14 @@ class SessionV2:
             and args["bank_id"] == route.bank
             and args["operation"] == self.runtime.get.authority.SELECTED
         )
+        route = cast(Route, route)  # established by the existing require above
         self._check(route)
-        identifier = self._catalog_arguments.get("reference_id")
+        identifier = cast(dict[str, Any], self._catalog_arguments).get("reference_id")
         require(
             isinstance(identifier, str)
             and len(identifier) == 24
             and all(c in "0123456789abcdef" for c in identifier)
-            and self._catalog_arguments.get("page_id") is None
+            and cast(dict[str, Any], self._catalog_arguments).get("page_id") is None
         )
         if method == "read":
             ref = args["reference"]
@@ -238,7 +242,7 @@ class SessionV2:
             )
         else:
             require(method == "reserve" and args["method"] == "GET" and args["request_bytes"] == 0)
-            context = self._selected_context
+            context = cast(dict[str, Any], self._selected_context)
             require(
                 context is not None
                 and context["reference_id"] == identifier
@@ -331,7 +335,7 @@ class SessionV2:
                     ]
                     require(len(candidates) == 1)
                     s = candidates[0]
-                    identifier = self._catalog_arguments.get(s["id_arg"])
+                    identifier = cast(dict[str, Any], self._catalog_arguments).get(s["id_arg"])
                     require(
                         isinstance(identifier, str)
                         and len(identifier) == 24
@@ -351,7 +355,14 @@ class SessionV2:
                     require(len(parents) == 1)
                     remaining = self._check(parents[0])
                     require(0 < args["deadline_seconds"] <= remaining / 1e9)
-                    return (s["scope_id"], route.bank, route.tool, identifier, s["parent"], self.identifier.hex)
+                    return (
+                        s["scope_id"],
+                        route.bank,
+                        route.tool,
+                        cast(str, identifier),
+                        s["parent"],
+                        self.identifier.hex,
+                    )
             try:
                 origin = urlsplit(route.destination)
                 target = urlsplit(args["exact_url"])
@@ -396,6 +407,7 @@ class SessionV2:
                     exact = args["method"] == "GET" and args["exact_url"] == get_page_url(rule, page)
             require(exact)
         require(0 < args["deadline_seconds"] <= remaining / 1e9)
+        return None
 
     def _bind(self, base: type[Any]) -> type[Any]:
         # Called inside Host.serve's lock. Re-enter the backend event loop so
@@ -660,7 +672,8 @@ class SessionV2:
         candidate = get.runner.candidate
         pinned.update({candidate.WHEEL: bank.artifact["wheel"], candidate.MANIFEST: bank.artifact["manifest"]})
         pinned[candidate.LOCK] = bank.artifact["lock"]
-        store = durable_binding = None
+        store = None
+        durable_binding: _ContinuationBinding | None = None
         if bank.durable is not None:
             require(bool(reads))
             from p16_durable_host import ContinuationBinding
@@ -673,7 +686,7 @@ class SessionV2:
             )
             store = get.runner.durable_store(config)
             actor = policy.actor.hex
-            durable_binding = dict(actor=actor, continuation=uuid4().hex, session=self.identifier.hex)
+            binding_data: dict[str, Any] = dict(actor=actor, continuation=uuid4().hex, session=self.identifier.hex)
             if self.resume_token is not None:
                 # Existing checkpoint encryption authenticates opaque continuation metadata.
                 # Its contents do not grant any authority and are revalidated by DurableHost.
@@ -685,7 +698,7 @@ class SessionV2:
                     require(previous["actor"] == actor and previous["bank"] == bank.binding())
                     require(type(previous["delivered"]) is int and previous["delivered"] >= 0)
                     require(all(UUID(hex=previous[k]).hex == previous[k] for k in ("continuation", "session", "run")))
-                    durable_binding.update(
+                    binding_data.update(
                         continuation=previous["continuation"],
                         previous_session=previous["session"],
                         previous_run=previous["run"],
@@ -693,13 +706,13 @@ class SessionV2:
                     )
                 except (InvalidToken, ValueError, UnicodeError, KeyError, TypeError) as error:
                     raise Denied("invalid_continuation") from error
-            config.update(binding=durable_binding, delivery_limit=self.delivery_limit)
+            config.update(binding=binding_data, delivery_limit=self.delivery_limit)
             with (folder / "durable.json").open("xb") as stream:
                 stream.write(encoded(config))
             require(get.runner.durable_spec(folder, reads[0]) == config)
             pinned[folder / "durable.json"] = authority.digest(folder / "durable.json")
             pinned[Path(config["dev_manifest"]).resolve(strict=True)] = config["dev_manifest_sha256"]
-            durable_binding = ContinuationBinding(**durable_binding)
+            durable_binding = ContinuationBinding(**binding_data)
         if reads and bank.signing is not None:
             binding = get.runner.signing_binding(folder, reads[0])
             require(binding is not None and pinned[folder / "signing.json"] == sha256(bank.signing).hexdigest())
@@ -802,7 +815,9 @@ class SessionV2:
             if identity is not None:
                 native.prepare_owned_launch(mailbox, identity)
             self.job = None
-            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            options: dict[str, Any] = {}
+            if sys.platform == "win32":
+                options["creationflags"] = subprocess.CREATE_NO_WINDOW
             self.child = await asyncio.create_subprocess_exec(
                 *command,
                 cwd=folder,
@@ -1136,10 +1151,12 @@ class SessionV2:
         from shahab_mcp_core.adapter import GenericBankAdapter
         from shahab_mcp_core.banking import category_identifier
         from shahab_mcp_core.parsers import entity_id
+        from shahab_mcp_core.registry import PublicRegistry
+        from shahab_mcp_core.source import SourceClient
 
         class ReadView:
-            selection = None
-            buckets = ()
+            selection: set[bytes] | None = None
+            buckets: tuple[str, ...] = ()
 
             def get(self, *a, **kw):
                 return registry.get(*a, **kw)
@@ -1178,7 +1195,11 @@ class SessionV2:
                 return existing
 
         view = ReadView()
-        adapter = GenericBankAdapter(registry.profile, client=object(), registry=view)
+        # These deliberately read-only test-of-evidence adapters use a non-networking
+        # sentinel and a registry view implementing the used methods only.
+        adapter = GenericBankAdapter(
+            registry.profile, client=cast(SourceClient, object()), registry=cast(PublicRegistry, view)
+        )
         # Only branches that, by contract and arguments, do not fetch.
         category = tool in ("sitemap", "categories", "list_pages", "search")
         discovery = tool == "rss" and not args.get("feed_id")
@@ -1324,7 +1345,7 @@ class SessionV2:
                     bucket, identity, collections = registered[route.tool]
                     for collection in collections:
                         for row in data.get(collection, []):
-                            require(isinstance(row, dict) and row == registry.get(bucket, row.get(identity)))
+                            require(isinstance(row, dict) and row == registry.get(bucket, cast(str, row.get(identity))))
             local = False
         elif (
             route.tool == "digital_systems"
@@ -1351,8 +1372,9 @@ class SessionV2:
             )
             # Existing Core parser: verify precise observed link occurrences.
             from shahab_mcp_core.adapter import GenericBankAdapter
+            from shahab_mcp_core.source import SourceClient
 
-            verifier = GenericBankAdapter(self.host.loaded, client=object(), registry=registry)
+            verifier = GenericBankAdapter(self.host.loaded, client=cast(SourceClient, object()), registry=registry)
             parsed = {}
             for key, obs in current.items():
                 body, _ = self._r1_raw(key[1])

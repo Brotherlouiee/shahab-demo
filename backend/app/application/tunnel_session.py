@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 from uuid import uuid4
 
 from backend.app.accounts.public_read import Denied
@@ -19,6 +19,12 @@ from backend.app.application.mcp_session import ReceiptV2, SessionV2
 from backend.app.application.source_access import retrieve_mcp
 
 Call = Callable[[str, dict[str, Any]], Awaitable[dict[str, object]]]
+
+
+class _BaseExecutable(Protocol):
+    """CPython runtime attribute used by the existing isolated child launch."""
+
+    _base_executable: str
 
 
 def _json_value(value: object) -> bool:
@@ -89,7 +95,7 @@ class _DiagnosticTrace:
     """Bounded, ordered best-effort writes, owned by this tunnel's event loop."""
 
     def __init__(self, write: Callable[[str, str, dict[str, Any], object], None] | None):
-        self.write = write
+        self.write: TraceTarget | Callable[[str, str, dict[str, Any], object], None] | None = write
         self.pending: deque[tuple] = deque()
         self.active: tuple | None = None
         self.closed = False
@@ -106,7 +112,7 @@ class _DiagnosticTrace:
     def _write(self, record: tuple) -> bool:
         try:
             if self.write is not None:
-                self.write(*record[:4])
+                cast(Callable[[str, str, dict[str, Any], object], None], self.write)(*record[:4])
             return True
         except Exception as error:
             # Do not log raw arguments, values, exception text or bank data.
@@ -127,7 +133,7 @@ class _DiagnosticTrace:
             future.add_done_callback(self._done)
             return
 
-    def _done(self, future: asyncio.Future[None]) -> None:
+    def _done(self, future: asyncio.Future[bool]) -> None:
         active = self.active
         if active is None:
             return
@@ -190,7 +196,7 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
         super().__init__(None)
         self.write = target
         self.target = target
-        self.child = None
+        self.child: asyncio.subprocess.Process | None = None
         self.job = None
         self.started = False
         self.broken = False
@@ -203,9 +209,11 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
         env = {
             k: v for k, v in os.environ.items() if k.upper() in {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "SYSTEMDRIVE"}
         }
-        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+        kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         self.child = await asyncio.create_subprocess_exec(
-            sys._base_executable,
+            cast(_BaseExecutable, sys)._base_executable,
             "-I",
             "-B",
             "-u",
@@ -248,7 +256,7 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
             return False
         # Encode bounded protocol values in chunks; never synchronously write a pipe.
         try:
-            parts = []
+            parts: list[bytes] = []
             for part in json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).iterencode(
                 [correlation, ordinal, tool, arguments, result]
             ):
@@ -261,15 +269,19 @@ class _ProcessDiagnosticTrace(_DiagnosticTrace):
         try:
             if self.child is None:
                 await self._start_child()
-            for part in parts:
-                for offset in range(0, len(part), 65536):
-                    self.child.stdin.write(part[offset : offset + 65536])
-                    await self.child.stdin.drain()
-                if len(part) >= 65536:
+            for chunk in parts:
+                for offset in range(0, len(chunk), 65536):
+                    cast(asyncio.StreamWriter, cast(asyncio.subprocess.Process, self.child).stdin).write(
+                        chunk[offset : offset + 65536]
+                    )
+                    await cast(asyncio.StreamWriter, cast(asyncio.subprocess.Process, self.child).stdin).drain()
+                if len(chunk) >= 65536:
                     await asyncio.sleep(0)
-            self.child.stdin.write(b"\n")
-            await self.child.stdin.drain()
-            ack = json.loads(await self.child.stdout.readline())
+            cast(asyncio.StreamWriter, cast(asyncio.subprocess.Process, self.child).stdin).write(b"\n")
+            await cast(asyncio.StreamWriter, cast(asyncio.subprocess.Process, self.child).stdin).drain()
+            ack = json.loads(
+                await cast(asyncio.StreamReader, cast(asyncio.subprocess.Process, self.child).stdout).readline()
+            )
             if (
                 ack.get("correlation") != correlation
                 or type(ack.get("ordinal")) is not int
@@ -324,7 +336,7 @@ class TunnelRead:
         session: SessionV2,
         correlation: str,
         receipts: list[ReceiptV2],
-        trace_tool: Callable[[str, str, dict[str, Any], object], None] | None = None,
+        trace_tool: TraceTarget | Callable[[str, str, dict[str, Any], object], None] | None = None,
         *,
         trace_writer: _DiagnosticTrace | None = None,
     ):
@@ -332,7 +344,11 @@ class TunnelRead:
         self.correlation = correlation
         self.receipts = receipts
         self.trace_tool = trace_tool
-        self.trace_writer = trace_writer if trace_writer is not None else _DiagnosticTrace(trace_tool)
+        self.trace_writer = (
+            trace_writer
+            if trace_writer is not None
+            else _DiagnosticTrace(cast(Callable[[str, str, dict[str, Any], object], None] | None, trace_tool))
+        )
         self.evidence = _TraceEvidence(correlation)
         self.acceptance: dict[str, object] = {}
         self.handle = uuid4().hex
@@ -431,8 +447,13 @@ class AdviserTunnel:
                         "Submit a natural question to the Backend. "
                         "Use the approved session tools and close it before answering."
                     ),
-                    annotations=ToolAnnotations(
-                        readOnlyHint=True, destructiveHint=False, idempotentHint=False, openWorldHint=False
+                    annotations=ToolAnnotations.model_validate(
+                        {
+                            "readOnlyHint": True,
+                            "destructiveHint": False,
+                            "idempotentHint": False,
+                            "openWorldHint": False,
+                        }
                     ),
                 )
             await server.run_stdio_async()
