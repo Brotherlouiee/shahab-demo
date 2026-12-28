@@ -56,6 +56,7 @@ class PublishedBank:
     durable: bytes | None = None
     # Signed reusable publication policy; not itself an execution grant.
     request_policy: bytes | None = None
+    publication_digest: str | None = None
     # Stable publication identity for existing authenticated durable checkpoint
     # linkage. Execution always compares the fresh request's binding below.
     publication_identity: str | None = None
@@ -89,6 +90,7 @@ class PublishedBank:
             data["durable"] = sha256(self.durable).hexdigest()
         if self.request_policy is not None:
             data["request_policy"] = sha256(self.request_policy).hexdigest()
+            data["publication_digest"] = self.publication_digest
         if self.publication_identity is not None:
             data["publication_identity"] = self.publication_identity
         return sha256(encoded(data)).hexdigest()
@@ -105,6 +107,9 @@ class ReceiptV2:
     audit_digest: str
     settled: bool
     completed: bool
+    c02_assessment_sha256: str | None = None
+    c02_budget: Mapping[str, int] | None = None
+    publication_identity: str | None = None
 
 
 def require(condition: object) -> None:
@@ -1737,6 +1742,9 @@ class SessionV2:
                             self.runtime.get.authority.digest(host.audit),
                             settled,
                             completed,
+                            self.bank.c02_assessment_sha256 if self.bank.publication_identity is not None else None,
+                            dict(self.bank.c02_limits or {}) if self.bank.publication_identity is not None else None,
+                            self.bank.publication_identity,
                         )
                     )
                     if not (renewing and settled and not host.requests and not self.failed):

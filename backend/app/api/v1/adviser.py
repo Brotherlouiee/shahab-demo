@@ -84,6 +84,7 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             or (isinstance(binding.trace_tool, TraceTarget) and binding.trace_tool.bank != bank)
             or (binding.publication_claim is not None and not binding.publication_claim.is_absolute())
             or (binding.issue_request is not None) != (binding.bank.request_policy is not None)
+            or (binding.bank.publication_digest is not None) != (binding.bank.request_policy is not None)
             or (binding.issue_request is not None and binding.publication_claim is not None)
             or binding.bank.publication_identity is not None
         ):

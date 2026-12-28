@@ -210,6 +210,7 @@ def _published_bank(
         signing=(json.dumps(signing, sort_keys=True, separators=(",", ":")).encode() if signing is not None else None),
         durable=(json.dumps(durable, sort_keys=True, separators=(",", ":")).encode() if durable is not None else None),
         request_policy=request_policy,
+        publication_digest=publication_sha256 if request_policy is not None else None,
     )
 
 
@@ -288,7 +289,7 @@ def _issue_c02_request(bank, routes, actor_id, tenant, remaining, now, domain, q
     """Issue fresh request-local C02 authority inside the signed publication."""
     from backend.app.accounts.public_read import evaluate_request_policy
 
-    if bank.request_policy is None:
+    if bank.request_policy is None or bank.publication_digest is None:
         raise ValueError("reusable C02 policy unavailable")
     assessment, limits = evaluate_request_policy(bank.request_policy, question)
     # Bind this evaluation to exactly one submission, never the previous grant.
@@ -710,6 +711,13 @@ def main() -> int:
                 "settled": receipt.settled,
                 "completed": receipt.completed,
             }
+            if receipt.publication_identity is not None:
+                item.update(
+                    sessionId=receipt.session.hex,
+                    publicationIdentity=receipt.publication_identity,
+                    c02AssessmentSha256=receipt.c02_assessment_sha256,
+                    c02Budget=dict(receipt.c02_budget or {}),
+                )
             with receipt_lock, receipts_path.open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(item, sort_keys=True) + "\n")
                 stream.flush()

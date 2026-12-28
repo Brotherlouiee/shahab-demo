@@ -108,6 +108,7 @@ class RequestPolicy(unittest.TestCase):
             owner_approval_ref=f.doc["approval_ref"],
         )
         self.assertEqual(approved.request_policy, reviewed_request_policy(RULES, f.doc["limits"]))
+        self.assertEqual(approved.publication_digest, digest)
         f.doc["c02_assessment"] = {**f.doc["c02_assessment"], "risk": "changed"}
         f.write()
         with self.assertRaises(ValueError):
@@ -139,6 +140,7 @@ class ReusableIngress(unittest.IsolatedAsyncioTestCase):
             c02_limits=CEILING,
             c02_assessment_sha256=sha256(json.dumps(ASSESSMENT).encode()).hexdigest(),
             request_policy=raw,
+            publication_digest=sha256(b"controlled reusable publication").hexdigest(),
         )
         tenant = f.policy.tenant
         routes = f.auth.routes
@@ -215,6 +217,9 @@ class ReusableIngress(unittest.IsolatedAsyncioTestCase):
             receipts = [r for _, r in f.receipts]
             self.assertEqual(len(receipts), 3)
             self.assertEqual(len({r.session for r in receipts}), 3)
+            self.assertEqual(len({r.c02_assessment_sha256 for r in receipts}), 3)
+            self.assertEqual([r.c02_budget["requests"] for r in receipts], [2, 8, 2])
+            self.assertEqual({r.publication_identity for r in receipts}, {self.binding.bank.binding()})
             self.assertEqual([(r.calls, r.requests, r.decoded_bytes) for r in receipts], [(1, 1, 3)] * 3)
             self.assertTrue(all(r.settled and r.completed for r in receipts))
             self.assertEqual(list(self.root.glob("c02-claimed-*")), [])
@@ -230,6 +235,21 @@ class ReusableIngress(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(f.sessions), 3)
             write(3, [row])
             self.assertIsNone(manager.refresh())  # explicitly revoked digest stays retired
+
+    async def test_issuer_cannot_expand_publication_budget_or_scope(self):
+        f = self.f
+        original = self.binding.issue_request
+
+        def excessive(question, correlation):
+            bank, policy = original(question, correlation)
+            limits = {**bank.c02_limits, "requests": CEILING["requests"] + 1}
+            bank = replace(bank, requests=limits["requests"], c02_limits=limits)
+            return bank, replace(policy, requests=limits["requests"], mcp_binding=bank.binding())
+
+        f.app.state.adviser_read = {"fixture": replace(self.binding, issue_request=excessive)}
+        async with f.running():
+            self.assertEqual((await f.submit())["status"], "blocked")
+            self.assertEqual(f.sessions, [])
 
     async def test_expiry_denies_new_request(self):
         f = self.f
