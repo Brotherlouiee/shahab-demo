@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -69,6 +69,7 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
     app.state.questionnaire_session_cache = cache
     server = None
+    refresh_task = None
     try:
         binding = getattr(app.state, "adviser_read", None)
         runtime = binding.runtime if isinstance(binding, AdviserRead) else getattr(app.state, "adviser_runtime", None)
@@ -95,8 +96,28 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
             else:
                 server = asyncio.create_task(tunnel.serve(runtime))
             app.state.adviser_server = server
+            refresh = getattr(app.state, "adviser_refresh", None)
+            if refresh is not None:
+
+                async def refresh_publications() -> None:
+                    while True:
+                        # File verification/validation is isolated from live request dispatch.
+                        updated = await asyncio.to_thread(refresh)
+                        if updated is not None:
+                            checked = published_bindings(updated)
+                            previous = app.state.adviser_read
+                            revoked = {bank for bank, row in previous.items() if checked.get(bank) is not row}
+                            # No await between snapshot swap and fencing old sessions.
+                            app.state.adviser_read = checked
+                            tunnel.refresh_publications({key: row.trace_tool for key, row in checked.items()}, revoked)
+                        await asyncio.sleep(1)
+
+                refresh_task = asyncio.create_task(refresh_publications())
         yield
     finally:
+        if refresh_task is not None:
+            refresh_task.cancel()
+            await asyncio.gather(refresh_task, return_exceptions=True)
         if server is not None:
             server.cancel()
             await asyncio.gather(server, return_exceptions=True)
@@ -112,6 +133,7 @@ def create_app(
     adviser_read: AdviserRead | Mapping[str, AdviserRead] | None = None,
     adviser_runtime: object | None = None,
     adviser_mcp_identity: LocalAdviserIdentity | None = None,
+    adviser_refresh: Callable[[], Mapping[str, AdviserRead] | None] | None = None,
 ) -> FastAPI:
     """Compose the API without importing domain, ORM, or feature implementation code."""
     active_settings = settings or get_settings()
@@ -160,6 +182,13 @@ def create_app(
     if active_settings.environment in (AppEnvironment.LOCAL, AppEnvironment.TEST):
         app.state.adviser_read = published_bindings(adviser_read) if isinstance(adviser_read, Mapping) else adviser_read
         app.state.adviser_runtime = adviser_runtime
+        if adviser_refresh is not None and (
+            active_settings.environment is not AppEnvironment.LOCAL
+            or not isinstance(adviser_read, Mapping)
+            or adviser_mcp_identity is None
+        ):
+            raise ValueError("dynamic publication requires the existing local owner path")
+        app.state.adviser_refresh = adviser_refresh
         app.state.adviser_mcp_identity = (
             adviser_mcp_identity if active_settings.environment is AppEnvironment.LOCAL else None
         )

@@ -1,6 +1,7 @@
 """Local Adviser ingress. Only the server may install or replace a read binding."""
 
 import json
+import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -40,6 +41,8 @@ class AdviserRead:
     private: Path
     audit: Callable[[str, ReceiptV2], None]
     trace_tool: TraceTarget | None = None
+    # Managed publications are one-use C02 grants, durably fenced before dispatch.
+    publication_claim: Path | None = None
 
 
 def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | None, bank: str) -> AdviserRead | None:
@@ -76,6 +79,7 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
                 for b in result.values()
             )
             or (isinstance(binding.trace_tool, TraceTarget) and binding.trace_tool.bank != bank)
+            or (binding.publication_claim is not None and not binding.publication_claim.is_absolute())
         ):
             raise ValueError("inconsistent adviser publication binding")
         runtime = binding.runtime
@@ -99,7 +103,11 @@ def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str
     for bank, binding in sorted(installed.items()):
         policy = binding.policy
         if (
-            policy.actor != identity.actor.account_id
+            (
+                binding.publication_claim is not None
+                and (binding.publication_claim.exists() or binding.publication_claim.is_symlink())
+            )
+            or policy.actor != identity.actor.account_id
             or not policy.execution_allowed
             or not policy.plan_entitled
             or not policy.source_permitted
@@ -206,6 +214,24 @@ def prepare_public_read(
         scoped_policy = replace(
             policy, routes=frozenset({route}), live_need=frozenset({route}), published=frozenset({route})
         )
+    # Claim only after all request checks, and before any dispatch/await. An
+    # already running predecessor must settle before a replacement is admitted.
+    if binding.publication_claim is not None:
+        if (
+            tunnel.bank_busy(proposal.bank)
+            or not policy.execution_allowed
+            or not policy.plan_entitled
+            or not policy.source_permitted
+            or monotonic_ns() >= min(policy.consent_until, policy.authority_until)
+        ):
+            raise forbidden
+        try:
+            with binding.publication_claim.open("x", encoding="ascii") as marker:
+                marker.write(binding.bank.binding())
+                marker.flush()
+                os.fsync(marker.fileno())
+        except OSError as error:
+            raise forbidden from error
     session = SessionV2.from_backend(
         access,
         token,
