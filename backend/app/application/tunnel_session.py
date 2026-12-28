@@ -698,19 +698,28 @@ class AdviserTunnel:
             reason = None
             if tool not in read.schemas:
                 reason = "unknown_tool"
-            elif not _json_value(args) or not read.session.runtime.Draft202012Validator(read.schemas[tool]).is_valid(args):
+            elif not _json_value(args) or not read.session.runtime.Draft202012Validator(read.schemas[tool]).is_valid(
+                args
+            ):
                 reason = "invalid_arguments"
             if reason is not None:
                 # The carrier received an invalid choice, not a worker call.
                 # Preserve the authorized request and its budget; the model
                 # decides whether/how to correct it, without automatic retry.
                 data = dict(
-                    status="recoverable_error", reason=reason, dispatch_started=False,
-                    session_id=handle, bank_id=bank, tool=tool, correlation_id=read.correlation,
+                    status="recoverable_error",
+                    reason=reason,
+                    dispatch_started=False,
+                    session_id=handle,
+                    bank_id=bank,
+                    tool=tool,
+                    correlation_id=read.correlation,
                 )
                 if read.trace_tool is not None:
                     read.trace_writer.submit(
-                        read.correlation, tool, args if _json_value(args) else {},
+                        read.correlation,
+                        tool,
+                        args if _json_value(args) else {},
                         dict(traceOutcome="rejected_before_dispatch", deniedReason=reason),
                     )
                 return data
@@ -728,8 +737,13 @@ class AdviserTunnel:
                 correlation_id=read.correlation,
                 technical="PENDING_SESSION_CLOSE",
                 **(
-                    {"generation_transition": {"from": generation_before, "to": generation_after,
-                    "context": "Previous observations remain historical; rediscover generation-local identifiers if needed."}}
+                    {
+                        "generation_transition": {
+                            "from": generation_before,
+                            "to": generation_after,
+                            "context": "Rediscover generation-local identifiers if needed.",
+                        }
+                    }
                     if generation_after != generation_before
                     else {}
                 ),

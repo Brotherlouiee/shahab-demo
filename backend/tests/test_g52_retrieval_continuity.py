@@ -1,6 +1,7 @@
 """G52 controlled regressions for request continuity, not live acceptance."""
 
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -73,7 +74,7 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
             first = session.identifier
             f.now += f.policy.ttl_ns
             inventory = (await f.tool("list_routes"))["data"]
-            self.assertEqual(inventory["active_get"]["session_id"], data["session_id"])
+            self.assertEqual(inventory["active_get"], data["session_id"])
             self.assertEqual(len(f.sessions), 1)  # discovery did not dispatch or renew
             detail = await f.get(data, "fixture_detail")
             self.assertEqual(detail["status"], "ok", detail)
@@ -96,7 +97,7 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
             # Diagnose the real Host deadline rounding boundary without changing
             # the request's clock/authority or resetting accounting.
             session.host.remaining = lambda: 0
-            self.assertEqual((await f.tool("list_routes"))["data"]["active_get"]["session_id"], data["session_id"])
+            self.assertEqual((await f.tool("list_routes"))["data"]["active_get"], data["session_id"])
             result = await f.get(data, "fixture_detail")
             self.assertEqual(result["status"], "ok")
             self.assertNotEqual(session.identifier, old)
@@ -132,21 +133,49 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
         receipts = []
         session = ControlledSession(self.root, receipts)
         async with session:
-            result = await session.call("alpha_sitemap", {"page_token": "invalid"})
+            categories = await session.call("alpha_categories", {})
+            category = categories["data"]["items"][0]["category_id"]
+            result = await session.call("alpha_list_pages", {"category_id": category, "page_token": "invalid"})
             self.assertEqual(result["status"], "error")
             self.assertEqual(result["error"]["code"], "invalid_source_or_argument")
             self.assertEqual(session.dispatches, [])
             self.assertFalse(session.cancelled.is_set())
             result = await session.call("alpha_services", {})
             self.assertEqual(result["status"], "ok")
-        self.assertEqual(receipts[-1].calls, 2)
+        self.assertEqual(receipts[-1].calls, 3)
         self.assertTrue(receipts[-1].completed and receipts[-1].settled)
+
+    async def test_real_worker_generation_rotation_keeps_request_ledger(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts)
+        async with session:
+            first = await session.call("alpha_services", {})
+            self.assertEqual(first["status"], "ok")
+            first_id = session.identifier
+            used = session.host.requests
+            decoded = session.host.used
+            self.assertGreater(used, 0)
+            # Controlled Host-only expiry; no actual bank request or clock
+            # change. Worker settlement now precedes the selected second tool.
+            session.host.end = time.monotonic() - 1
+            second = await session.call("alpha_contact", {})
+            self.assertEqual(second["status"], "ok")
+            self.assertNotEqual(session.identifier, first_id)
+            self.assertEqual(session.scope.generation, 2)
+            self.assertEqual((session._total_requests, session._total_bytes), (used, decoded))
+            self.assertEqual(session.cost, 2)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
+        self.assertTrue(all(r.settled and r.completed for r in receipts))
 
     async def test_network_error_disguised_as_local_rejection_still_fences(self):
         receipts = []
         session = ControlledSession(self.root, receipts)
         session.mutate = lambda c: c.update(
-            status="error", freshness="offline", data=None, sources=[],
+            status="error",
+            freshness="offline",
+            data=None,
+            sources=[],
             error={"code": "invalid_source_or_argument", "message": "controlled tamper"},
         )
         with self.assertRaises(Denied):
