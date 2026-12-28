@@ -687,14 +687,6 @@ class AdviserTunnel:
             self.match(handle, bank)
             if not read.opened:
                 raise Denied("scope")
-            try:
-                for route in read.session.prices:
-                    read.session._check_available(route)
-            except (Denied, AccessFailure):
-                read.session.cancel()
-                if read.task is not None:
-                    read.task.cancel()
-                raise
             reason = None
             if tool not in read.schemas:
                 reason = "unknown_tool"
@@ -703,6 +695,14 @@ class AdviserTunnel:
             ):
                 reason = "invalid_arguments"
             if reason is not None:
+                try:
+                    for route in read.session.prices:
+                        read.session._check_available(route)
+                except (Denied, AccessFailure):
+                    read.session.cancel()
+                    if read.task is not None:
+                        read.task.cancel()
+                    raise
                 # The carrier received an invalid choice, not a worker call.
                 # Preserve the authorized request and its budget; the model
                 # decides whether/how to correct it, without automatic retry.
