@@ -33,11 +33,19 @@ def digest(b):
 
 
 class ControlledSession(SessionV2):
-    def __init__(self, path, receipts, mutate=None):
+    def __init__(self, path, receipts, mutate=None, *, source_timeout=False, only_timeout=False):
         # The existing public GET component fixture uses the reserved .example.org
         # domain, exactly as test_mission_public_get.bundle does.
         data = json.loads(json.dumps(fixture("alpha", "alpha")).replace(".example.test", ".example.org"))
         profile = data["profile"]
+        self.source_timeout = source_timeout
+        self.only_timeout = only_timeout
+        self.clock = [0.0]
+        self.timeout_url = "https://alpha.example.org/slow-service"
+        if source_timeout:
+            profile["source_routes"]["services"] = [self.timeout_url] + (
+                [] if only_timeout else profile["source_routes"]["services"]
+            )
         self.fixtures = {f["url"]: f for f in data["fixtures"]}
         self.dispatches = []
         self.mutate = mutate
@@ -95,8 +103,12 @@ class ControlledSession(SessionV2):
         )
 
     def respond(self, req):
-        assert req.method == "GET" and str(req.url) in self.fixtures
+        assert req.method == "GET"
         self.dispatches.append(str(req.url))
+        if self.source_timeout and str(req.url) == self.timeout_url:
+            self.clock[0] += 5.0
+            raise httpx.ReadTimeout("controlled source timeout", request=req)
+        assert str(req.url) in self.fixtures
         f = self.fixtures[str(req.url)]
         return httpx.Response(200, content=f["body"].encode(), headers={"content-type": f["content_type"]})
 
@@ -113,6 +125,8 @@ class ControlledSession(SessionV2):
             await asyncio.to_thread(
                 runtime.get.worker, folder, mailbox, pins, transport=httpx.MockTransport(self.respond)
             )
+        if self.source_timeout:
+            self.adapter.client._monotonic = lambda: self.clock[0]
         self.prefix = "alpha_"
 
         async def wait():
@@ -147,6 +161,45 @@ class ResultContractR1(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.receipts[-1].requests, 1)
         self.assertFalse(self.receipts[-1].completed)
         self.assertTrue(self.receipts[-1].settled)
+
+    async def test_settled_source_timeout_allows_distinct_source_and_partial_evidence(self):
+        s = ControlledSession(self.root, self.receipts, source_timeout=True)
+        async with s:
+            await s.call("alpha_categories", {})
+            result = await s.call("alpha_services", {})
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["freshness"], "live")
+            self.assertEqual(result["sources"][-1]["error_code"], "deadline_exceeded")
+            self.assertEqual(result["sources"][-1]["transport_kind"], "ReadTimeout")
+            self.assertEqual(len(result["data"]["items"]), 1)
+        self.assertEqual(s.dispatches, [s.timeout_url, "https://alpha.example.org/services"])
+        self.assertEqual(self.receipts[-1].requests, 2)
+        self.assertTrue(self.receipts[-1].completed and self.receipts[-1].settled)
+
+    async def test_all_sources_timeout_keeps_typed_failure_and_not_completed(self):
+        s = ControlledSession(self.root, self.receipts, source_timeout=True, only_timeout=True)
+        with self.assertRaisesRegex(Denied, "public_source_deadline_exceeded"):
+            async with s:
+                await s.call("alpha_categories", {})
+                await s.call("alpha_services", {})
+        self.assertEqual(s.dispatches, [s.timeout_url])
+        self.assertEqual(self.receipts[-1].requests, 1)
+        self.assertEqual(self.receipts[-1].decoded_bytes, 0)
+        self.assertTrue(self.receipts[-1].settled)
+        self.assertFalse(self.receipts[-1].completed)
+
+    async def test_forged_timeout_row_stays_fatal(self):
+        def corrupt(content):
+            if content["status"] == "partial":
+                content["sources"][-1]["requested_url"] = "https://alpha.example.org/services"
+
+        s = ControlledSession(self.root, self.receipts, corrupt, source_timeout=True)
+        with self.assertRaises(Denied):
+            async with s:
+                await s.call("alpha_services", {})
+        self.assertEqual(self.receipts[-1].requests, 2)
+        self.assertTrue(self.receipts[-1].settled)
+        self.assertFalse(self.receipts[-1].completed)
 
     async def test_live_without_evidence(self):
         await self.malformed(lambda c: c.update(sources=[]))
