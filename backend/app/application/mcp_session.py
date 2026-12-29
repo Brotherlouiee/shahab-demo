@@ -265,9 +265,7 @@ class SessionV2:
         the existing dispatch admission; each network reservation still checks
         the actual Host/C02 authority independently.
         """
-        if minimum is None or route.tool not in (
-            "contact", "branches", "news", "faq", "digital_systems", "documents"
-        ):
+        if minimum is None or route.tool not in ("contact", "branches", "news", "faq", "digital_systems", "documents"):
             return None
         if route.tool in ("faq", "digital_systems", "documents") and args.get("service_id"):
             return None

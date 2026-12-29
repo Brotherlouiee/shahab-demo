@@ -245,17 +245,15 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(old.remaining(), minimum)
             self.assertLess(old.remaining(), preferred)
             self.assertFalse(session._check_available(route, dispatch_window=minimum))
-            self.assertTrue(session._check_available(
-                route, dispatch_window=minimum, preferred_window=preferred
-            ))
+            self.assertTrue(session._check_available(route, dispatch_window=minimum, preferred_window=preferred))
             result = await session.call("alpha_contact", {})
             self.assertEqual(result["status"], "ok")
             self.assertNotEqual(session.identifier, original_id)
             self.assertEqual(session.scope.generation, 2)
             self.assertEqual((session._total_requests, session._total_bytes), (used, decoded))
-            self.assertEqual(session.dispatches[:len(before)], before)
+            self.assertEqual(session.dispatches[: len(before)], before)
             planned = session.runtime.parse(session.bank.profile)["source_routes"]["contact"]
-            self.assertEqual(session.dispatches[len(before):], planned)
+            self.assertEqual(session.dispatches[len(before) :], planned)
         self.assertEqual(len(receipts), 2)
         self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
         self.assertTrue(all(r.settled and r.completed for r in receipts))
@@ -273,13 +271,12 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
             old = session.host
             old.end = time.monotonic() + (minimum + preferred) / 2
             self.assertGreater(old.remaining(), minimum)
-            self.assertFalse(session._check_available(
-                route, dispatch_window=minimum, preferred_window=preferred
-            ))
-            self.assertFalse(session._check_available(
-                route, dispatch_window=minimum,
-                preferred_window=session.policy.ttl_ns / 1e9 + minimum
-            ))
+            self.assertFalse(session._check_available(route, dispatch_window=minimum, preferred_window=preferred))
+            self.assertFalse(
+                session._check_available(
+                    route, dispatch_window=minimum, preferred_window=session.policy.ttl_ns / 1e9 + minimum
+                )
+            )
             self.assertEqual(session.scope.generation, 1)
         self.assertTrue(receipts[-1].settled and receipts[-1].completed)
 

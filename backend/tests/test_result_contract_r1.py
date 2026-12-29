@@ -52,11 +52,13 @@ class ControlledSession(SessionV2):
             # or forcing external timing.
             extra = "https://alpha.example.org/contact-secondary"
             profile["source_routes"]["contact"].append(extra)
-            data["fixtures"].append({
-                "url": extra,
-                "body": '<main><a href="tel:02112345678">Secondary contact</a></main>',
-                "content_type": "text/html",
-            })
+            data["fixtures"].append(
+                {
+                    "url": extra,
+                    "body": '<main><a href="tel:02112345678">Secondary contact</a></main>',
+                    "content_type": "text/html",
+                }
+            )
         self.fixtures = {f["url"]: f for f in data["fixtures"]}
         self.dispatches = []
         self.mutate = mutate
