@@ -469,3 +469,46 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         self.fixture.policy = replace(self.fixture.policy, live_need=frozenset((self.route,)))
         self.assertFalse(await asyncio.to_thread(host.handle, "w", "reserve", args))
         self.assertEqual(host.events, ["reserve"])
+
+    def test_exact_stateless_get_paging_authorizes_only_host_next_page(self):
+        from shahab_mcp_core.read_paging import get_page_url
+
+        base = "https://bank.example.org/branches?province=tehran&page=1"
+        rule = {
+            "steps": [{"url": base, "method": "GET"}],
+            "paging": {"version": 2, "kind": "page", "source": {"kind": "page_count"}, "start": 1, "field": "page"},
+        }
+        session = SimpleNamespace(
+            current=SimpleNamespace(bank="fixture", tool="branches", destination=base),
+            _check=lambda route: 10_000_000_000,
+            bank=SimpleNamespace(selected_scopes=(), read_contract=json.dumps(rule).encode(), durable=None),
+            runtime=SimpleNamespace(parse=json.loads),
+            host=SimpleNamespace(flows={"worker": {"index": 1, "get_page_start": 1}}),
+        )
+        next_page = get_page_url(rule, 2)
+        args = {
+            "bank_id": "fixture",
+            "operation": "branches",
+            "method": "GET",
+            "exact_url": next_page,
+            "deadline_seconds": 1,
+        }
+        # The same Host flow authorizes its exact page in ordinary and durable reads.
+        for durable in (None, {}):
+            session.bank.durable = durable
+            with self.subTest(durable=durable):
+                self.assertIsNone(SessionV2._authorize(session, args, "worker"))
+                for wrong, owner in (
+                    (args | {"exact_url": get_page_url(rule, 3)}, "worker"),
+                    (args | {"exact_url": next_page.replace("tehran", "other")}, "worker"),
+                    (args | {"exact_url": next_page.replace("bank.example.org", "other.example.org")}, "worker"),
+                    (args | {"method": "POST"}, "worker"),
+                    (args | {"bank_id": "other"}, "worker"),
+                    (args, "other-worker"),
+                    (args | {"deadline_seconds": 11}, "worker"),
+                ):
+                    with self.assertRaises(Denied):
+                        SessionV2._authorize(session, wrong, owner)
+        session.bank.read_contract = json.dumps({**rule, "paging": None}).encode()
+        with self.assertRaises(Denied):
+            SessionV2._authorize(session, args, "worker")
