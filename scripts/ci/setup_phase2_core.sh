@@ -3,7 +3,7 @@
 set -euo pipefail
 repo="$RUNNER_TEMP/shahab-core-ci"
 venv="$RUNNER_TEMP/shahab-backend-ci-venv"
-ref=a5584f395bf0b6897740b653477ac67121a5bd8a
+ref=d8bdfaca84ff03215ef4d3bbeba2072ced5fa4f8
 git init "$repo"
 git -C "$repo" remote add origin https://github.com/Brotherlouiee/shahab-mcp.git
 git -C "$repo" fetch --depth=1 origin "$ref"
