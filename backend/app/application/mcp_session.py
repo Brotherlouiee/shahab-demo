@@ -668,11 +668,7 @@ class SessionV2:
             require(
                 steps
                 and steps[-1]["url"] == first.destination
-                and (
-                    any(step["method"] == "POST" for step in steps)
-                    or bank.signing is not None
-                    or bank.durable is not None
-                )
+                and all(step["method"] in {"GET", "HEAD", "OPTIONS", "POST"} for step in steps)
             )
             require(authority.expiry(rule["expires"]) >= datetime.fromisoformat(expires).timestamp())
             reads = [dict(rule, expires=expires)]
