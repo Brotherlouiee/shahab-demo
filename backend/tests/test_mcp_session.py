@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from backend.app.accounts.access import AccessFailure
 from backend.app.accounts.public_read import Denied, ReadScope
-from backend.app.application.mcp_session import PublishedBank, SessionV2
+from backend.app.application.mcp_session import PublishedBank, SessionV2, _rar_worker_failure
 from backend.app.application.source_access import retrieve_mcp
 from backend.tests import test_public_read
 
@@ -512,3 +512,23 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         session.bank.read_contract = json.dumps({**rule, "paging": None}).encode()
         with self.assertRaises(Denied):
             SessionV2._authorize(session, args, "worker")
+
+
+class RarWorkerFailure(unittest.TestCase):
+    def test_only_fixed_rar_codes_survive_worker_error(self):
+        def result(code, diagnostic=None, status="blocked"):
+            return {"structuredContent": {"status": status, "error": {
+                "code": code, "message": "private detail", "diagnostic_json": diagnostic,
+            }}}
+        for code in ("rar_decoder_unavailable", "rar_decode_failed"):
+            with self.subTest(code=code):
+                self.assertEqual(_rar_worker_failure(result(code)), code)
+                diagnostic = json.dumps({"primary_error_code": code, "flow_close_denied": True,
+                                         "raw": "do not disclose"})
+                self.assertEqual(_rar_worker_failure(result("request_budget_authority_error", diagnostic)), code)
+                self.assertIsNone(_rar_worker_failure(result(code, status="ok")))
+        for raw in (None, {}, "not json", '{"primary_error_code":"arbitrary"}',
+                    '{"primary_error_code":{"secret":"x"}}'):
+            self.assertIsNone(_rar_worker_failure(result("request_budget_authority_error", raw)))
+        self.assertIsNone(_rar_worker_failure(result("arbitrary", '{"primary_error_code":"rar_decode_failed"}')))
+        self.assertIsNone(_rar_worker_failure({"structuredContent": {"status":"blocked","error":"raw"}}))

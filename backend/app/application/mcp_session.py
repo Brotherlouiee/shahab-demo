@@ -121,6 +121,37 @@ def encoded(data: object) -> bytes:
     return json.dumps(data, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
 
 
+def _rar_worker_failure(result: object) -> str | None:
+    """Preserve only fixed decoder classifications; never echo worker messages."""
+    if not isinstance(result, dict):
+        return None
+    content = result.get("structuredContent")
+    if not isinstance(content, dict) or content.get("status") != "blocked":
+        return None
+    error = content.get("error")
+    if not isinstance(error, dict):
+        return None
+    allowed = ("rar_decoder_unavailable", "rar_decode_failed")
+    code = error.get("code")
+    if isinstance(code, str) and code in allowed:
+        return code
+    # Failed resource reconciliation preserves the original read error in the
+    # existing worker diagnostic. Keep the failure, not its raw contents.
+    if code == "request_budget_authority_error":
+        raw = error.get("diagnostic_json")
+        if not isinstance(raw, str):
+            return None
+        try:
+            diagnostic = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None
+        if isinstance(diagnostic, dict):
+            primary = diagnostic.get("primary_error_code")
+            if isinstance(primary, str) and primary in allowed:
+                return primary
+    return None
+
+
 class SessionV2:
     """One R01 retrieval on the same host as the installed PR31 launcher.
 
@@ -1816,13 +1847,18 @@ class SessionV2:
             async with asyncio.timeout(min(self.host.remaining(), remaining / 1e9)):
                 result = await self._rpc("tools/call", dict(name=tool, arguments=args))
             self._check(route)
+            rar_failure = _rar_worker_failure(result)
             if self.host.failure or self.host.active or self.host.reserved:
-                raise Denied("host_dispatch_not_settled")
+                # Preserve terminal denial and settlement precedence; include
+                # only a known decoder classification in the internal reason.
+                raise Denied("host_dispatch_not_settled" + (f":{rar_failure}" if rar_failure else ""))
             if result.get("isError", False) is not False:
                 raise Denied("mcp_worker_call_error")
             content = result.get("structuredContent")
             if not isinstance(content, dict):
                 raise Denied("invalid_response")
+            if rar_failure:
+                raise Denied(rar_failure)
             if standard_get:
                 try:
                     local = await asyncio.to_thread(self._r1_validate_result, route, args, content, before)
