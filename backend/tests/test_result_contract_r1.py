@@ -33,7 +33,7 @@ def digest(b):
 
 
 class ControlledSession(SessionV2):
-    def __init__(self, path, receipts, mutate=None, *, source_timeout=False, only_timeout=False):
+    def __init__(self, path, receipts, mutate=None, *, source_timeout=False, only_timeout=False, multi_contact=False):
         # The existing public GET component fixture uses the reserved .example.org
         # domain, exactly as test_mission_public_get.bundle does.
         data = json.loads(json.dumps(fixture("alpha", "alpha")).replace(".example.test", ".example.org"))
@@ -45,6 +45,19 @@ class ControlledSession(SessionV2):
         if source_timeout:
             profile["source_routes"]["services"] = [self.timeout_url] + (
                 [] if only_timeout else profile["source_routes"]["services"]
+            )
+        if multi_contact:
+            # Offline fixture only: two distinct exact public contact sources,
+            # matching the real sequential operation shape without reproducing
+            # or forcing external timing.
+            extra = "https://alpha.example.org/contact-secondary"
+            profile["source_routes"]["contact"].append(extra)
+            data["fixtures"].append(
+                {
+                    "url": extra,
+                    "body": '<main><a href="tel:02112345678">Secondary contact</a></main>',
+                    "content_type": "text/html",
+                }
             )
         self.fixtures = {f["url"]: f for f in data["fixtures"]}
         self.dispatches = []

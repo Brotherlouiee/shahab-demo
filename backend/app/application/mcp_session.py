@@ -203,7 +203,9 @@ class SessionV2:
         require(policy.mcp_binding == self.bank.binding())
         return remaining
 
-    def _check_available(self, route: Route, *, dispatch_window: float | None = None) -> bool:
+    def _check_available(
+        self, route: Route, *, dispatch_window: float | None = None, preferred_window: float | None = None
+    ) -> bool:
         """Observe authority and whether the next selected call needs a fresh generation.
 
         Inventory and opening never renew or fence a still-valid request merely
@@ -222,6 +224,14 @@ class SessionV2:
             renew = host_remaining <= 0
             if dispatch_window is not None:
                 renew |= min(host_remaining, remaining / 1e9, self._bank_remaining()) <= dispatch_window
+            # A known sequential route may need several independent network
+            # dispatches. Prefer a fresh authorized generation if its real lease
+            # can accommodate the route; the preference is not a new admission cap.
+            if not renew and preferred_window is not None:
+                remaining_window = min(host_remaining, remaining / 1e9, self._bank_remaining())
+                fresh_window = min(policy.ttl_ns / 1e9, hard / 1e9, self._bank_remaining())
+                if self.scope.generation <= policy.renewals and preferred_window < fresh_window:
+                    renew = remaining_window <= preferred_window
         if renew:
             if self.scope.generation > policy.renewals:
                 raise Denied("session_expired")
@@ -244,6 +254,26 @@ class SessionV2:
         from shahab_mcp_core.profile import BankProfile
 
         return float(BankProfile.model_validate(self.runtime.parse(self.bank.profile)).runtime.timeout_seconds)
+
+    def _preferred_route_dispatch_window(
+        self, route: Route, args: dict[str, Any], minimum: float | None
+    ) -> float | None:
+        """Estimate directly configured sequential GETs from their approved source plan.
+
+        This is a rotation preference, never a hard source-count or time limit.
+        Dynamic discovery, local reads and exact single-destination tools retain
+        the existing dispatch admission; each network reservation still checks
+        the actual Host/C02 authority independently.
+        """
+        if minimum is None or route.tool not in ("contact", "branches", "news", "faq", "digital_systems", "documents"):
+            return None
+        if route.tool in ("faq", "digital_systems", "documents") and args.get("service_id"):
+            return None
+        from shahab_mcp_core.profile import BankProfile
+
+        profile = BankProfile.model_validate(self.runtime.parse(self.bank.profile))
+        count = len(profile.source_routes.get(route.tool, ()))
+        return minimum * count if count > 1 else None
 
     def _authorize_selected(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
         """Trusted in-process context, never a worker-supplied grant or policy."""
@@ -1001,10 +1031,16 @@ class SessionV2:
         generation_window = min(self.bank.seconds, policy.ttl_ns / 1_000_000_000)
         return min(hard_remaining, self._bank_remaining(), current + additional * generation_window)
 
-    async def _renew(self, route: Route, *, dispatch_window: float | None = None) -> None:
+    async def _renew(
+        self, route: Route, *, dispatch_window: float | None = None, preferred_window: float | None = None
+    ) -> None:
         """Rotate a settled technical worker before the next chosen call."""
         require(self.current is None and not self.cancelled.is_set() and not self.failed and not self.closed)
-        require(self._check_available(route, dispatch_window=dispatch_window))
+        if not self._check_available(route, dispatch_window=dispatch_window, preferred_window=preferred_window):
+            # The soft preference may cease to fit as request time elapses.
+            # Do not reject an otherwise valid selected call on that basis.
+            require(preferred_window is not None)
+            return
         await self._settle(renewing=True)
         # A Host's real deadline can precede the scope clock by rounding. Once
         # settled, retire that generation explicitly; the original request's
@@ -1754,12 +1790,16 @@ class SessionV2:
                 )
                 require(validator is not None and validator(schema).is_valid(args))
             dispatch_window = self._selected_dispatch_window(route, args)
-            needs_renewal = self._check_available(route, dispatch_window=dispatch_window)
+            preferred_window = self._preferred_route_dispatch_window(route, args, dispatch_window)
+            needs_renewal = self._check_available(
+                route, dispatch_window=dispatch_window, preferred_window=preferred_window
+            )
             # Retain generation-denial precedence and do not open a new worker
             # when the actual request cost authorization is already exhausted.
             require(self.cost + self.prices[route] <= policy.cost_limit)
             if needs_renewal:
-                await self._renew(route, dispatch_window=dispatch_window)
+                await self._renew(route, dispatch_window=dispatch_window, preferred_window=preferred_window)
+                # Recheck the existing minimum, not the soft route estimate.
                 # No loop and no replay. If even the fresh authorized generation
                 # cannot fit the existing dispatch timeout, deny before dispatch.
                 if self._check_available(route, dispatch_window=dispatch_window):
@@ -1780,13 +1820,20 @@ class SessionV2:
             async with asyncio.timeout(min(self.host.remaining(), remaining / 1e9)):
                 result = await self._rpc("tools/call", dict(name=tool, arguments=args))
             self._check(route)
-            require(not self.host.failure and not self.host.active and not self.host.reserved)
-            require(result.get("isError", False) is False)
+            if self.host.failure or self.host.active or self.host.reserved:
+                raise Denied("host_dispatch_not_settled")
+            if result.get("isError", False) is not False:
+                raise Denied("mcp_worker_call_error")
             content = result.get("structuredContent")
             if not isinstance(content, dict):
                 raise Denied("invalid_response")
             if standard_get:
-                local = await asyncio.to_thread(self._r1_validate_result, route, args, content, before)
+                try:
+                    local = await asyncio.to_thread(self._r1_validate_result, route, args, content, before)
+                except Denied as error:
+                    if str(error) == "mcp_session_denied":
+                        raise Denied("public_result_contract_denied") from None
+                    raise
                 self._check(route)
                 self._r1_local_accepted |= local
             elif self.bank.durable is not None:
