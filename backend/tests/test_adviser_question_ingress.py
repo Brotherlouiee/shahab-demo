@@ -193,11 +193,41 @@ class Fixture:
                     self.client = client
                     yield self
 
-    async def tool(self, name, args=None):
+    async def raw_tool(self, name, args=None):
         response = await self.client.call_tool(name, args or {})
         assert not response.is_error, response
         data = response.structured_content
         assert isinstance(data, dict), response
+        return data
+
+    async def receive_operation(self, row):
+        if row.get("status") != "ok" or "operation_id" not in row["data"]:
+            return row
+        op = row["data"]
+        identity = {k: op[k] for k in ("operation_id", "session_id", "bank_id")}
+        while True:
+            poll = await self.raw_tool("read_operation", identity)
+            if poll["status"] != "ok":
+                return poll
+            detail = poll["data"]
+            if detail["status"] == "pending":
+                await asyncio.sleep(0.005)
+                continue
+            assert detail["status"] in ("completed", "failed"), detail
+            ack = await self.raw_tool("read_operation", {**identity, "acknowledge": True})
+            assert ack["status"] == "ok" and ack["data"]["status"] == "acknowledged", ack
+            if detail["status"] == "failed":
+                return {"status": "blocked", "data": {"reason": detail["reason"]}}
+            return {"status": "ok", "data": detail["result"]}
+
+    async def tool(self, name, args=None):
+        data = await self.raw_tool(name, args)
+        if name in ("call_get", "call_post"):
+            data = await self.receive_operation(data)
+        elif name == "call_parallel" and data["status"] == "ok":
+            rows = data["data"]["results"]
+            delivered = await asyncio.gather(*(self.receive_operation(row) for row in rows))
+            data["data"]["results"] = [{**row, **result} for row, result in zip(rows, delivered, strict=True)]
         print("CLIENT", name, json.dumps(args or {}), json.dumps(data, default=str), flush=True)
         return data
 
@@ -241,7 +271,7 @@ class QuestionIngress(unittest.IsolatedAsyncioTestCase):
     async def test_AC01(self):
         async with self.fixture() as f:
             names = {x.name for x in (await f.client.list_tools()).tools}
-            self.assertEqual(names, NAMES | {"submit_question", "call_parallel"})
+            self.assertEqual(names, NAMES | {"submit_question", "call_parallel", "read_operation"})
             independent = runtime.build_server(object.__new__(runtime.DiscoveryOnly))
             async with Client(InMemoryTransport(independent)) as client:
                 self.assertEqual({x.name for x in (await client.list_tools()).tools}, NAMES)

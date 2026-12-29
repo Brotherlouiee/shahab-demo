@@ -10,9 +10,10 @@ import sys
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from backend.app.accounts.access import AccessFailure
 from backend.app.accounts.public_read import Denied
@@ -415,6 +416,40 @@ class TunnelRead:
                 reply.cancel()
 
 
+@dataclass
+class DeliveryOperation:
+    """One carrier-independent execution, owned by the admitted request."""
+
+    operation_id: str
+    handle: str
+    bank: str
+    correlation: str
+    mode: str
+    tool: str
+    arguments_key: str
+    guard: Callable[[], bool]
+    task: asyncio.Task[dict[str, Any]] | None
+
+    def metadata(self) -> dict[str, Any]:
+        if self.task is None:
+            state = "acknowledged"
+        elif not self.task.done():
+            state = "pending"
+        elif self.task.cancelled() or self.task.exception() is not None:
+            state = "failed"
+        else:
+            state = "completed"
+        return dict(
+            operation_id=self.operation_id,
+            session_id=self.handle,
+            bank_id=self.bank,
+            correlation_id=self.correlation,
+            mode=self.mode,
+            tool=self.tool,
+            status=state,
+        )
+
+
 class AdviserTunnel:
     """One shared Launcher, independent request-scoped bank sessions."""
 
@@ -432,6 +467,7 @@ class AdviserTunnel:
         # One registry and owner task per admitted bank/session. No shared active bank.
         self.reads: dict[str, TunnelRead] = {}
         self.submissions: dict[str, asyncio.Task[str]] = {}
+        self.delivery_operations: dict[str, DeliveryOperation] = {}
         self.shutting_down = False
         self.trace_tool = trace_tool
         self.trace_writer = (
@@ -471,7 +507,8 @@ class AdviserTunnel:
         """Protocol lifetime cleanup is separate from closing a selected session."""
         self.shutting_down = True
         reads = tuple(self.reads.values())
-        tasks = set(self.submissions.values())
+        tasks: set[asyncio.Task[Any]] = set(self.submissions.values())
+        tasks.update(op.task for op in self.delivery_operations.values() if op.task is not None)
         for read in reads:
             read.session.cancel()
             if read.task is not None:
@@ -483,6 +520,7 @@ class AdviserTunnel:
             await asyncio.gather(*tasks, return_exceptions=True)
         if reads:
             await asyncio.gather(*(read.finished.wait() for read in reads))
+        self.delivery_operations.clear()
         await self.trace_writer.aclose()
         for writer in self.trace_writers.values():
             await writer.aclose()
@@ -501,6 +539,9 @@ class AdviserTunnel:
     def refresh_publications(self, targets: Mapping[str, TraceTarget | None], revoked: set[str]) -> None:
         """Change publication metadata without replacing the launcher or any surviving bank."""
         self.trace_targets = dict(targets)
+        for key, op in tuple(self.delivery_operations.items()):
+            if op.bank in revoked:
+                self.delivery_operations.pop(key, None)
         for read in tuple(self.reads.values()):
             if read.bank in revoked:
                 read.session.cancel()
@@ -607,9 +648,140 @@ class AdviserTunnel:
             if acceptance is not None:
                 acceptance.update(read.acceptance)
             self.reads.pop(read.handle, None)
+            for key, op in tuple(self.delivery_operations.items()):
+                if op.handle == read.handle and op.task is None:
+                    self.delivery_operations.pop(key, None)
             read.finished.set()
 
+    def _prune_delivery(self) -> None:
+        # Revocation/expiry makes delivery unavailable. The existing SessionV2
+        # cancellation and settlement path remains the only owner of network work.
+        for key, op in tuple(self.delivery_operations.items()):
+            if not op.guard():
+                self.delivery_operations.pop(key, None)
+                read = self.reads.get(op.handle)
+                if read is not None and read.task is not None and not read.task.done():
+                    read.session.cancel()
+                    read.task.cancel()
+                if op.task is not None and not op.task.done():
+                    op.task.cancel()
+
+    @staticmethod
+    def _operation_key(operation_id: str | None) -> str:
+        if operation_id is None:
+            return uuid4().hex
+        try:
+            return UUID(operation_id).hex
+        except (ValueError, TypeError, AttributeError) as error:
+            raise Denied("invalid_operation_id") from error
+
+    async def queue_read(
+        self, handle: str | None, bank: str, mode: str, tool: str, args: dict[str, Any], operation_id: str | None = None
+    ) -> dict[str, Any]:
+        """Acknowledge once, then let the existing session task own execution.
+
+        This is delivery scheduling, not a second request path or an authority
+        grant. Carrier cancellation cannot cancel the registered execution.
+        A lost acknowledgement is recoverable from inventory or the supplied
+        operation_id; polling never calls a bank.
+        """
+        self._prune_delivery()
+        key = self._operation_key(operation_id)
+        if mode not in ("get", "post") or type(args) is not dict or not _json_value(args) or not isinstance(tool, str):
+            raise Denied("invalid_arguments")
+        arguments_key = sha256(
+            json.dumps(args, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        prior = self.delivery_operations.get(key)
+        if prior is not None:
+            if (prior.handle, prior.bank, prior.mode, prior.tool, prior.arguments_key) != (
+                handle,
+                bank,
+                mode,
+                tool,
+                arguments_key,
+            ):
+                raise Denied("scope")
+            return prior.metadata()
+        read = self.match(handle, bank) if handle is not None else self._bank_read(bank)
+        if read is None or read.task is None or read.task.done() or read.bank != bank:
+            raise Denied("inactive")
+        handle = read.handle
+        for op in self.delivery_operations.values():
+            if op.handle == handle and op.task is not None:
+                # The caller must acknowledge delivery before selecting the next
+                # operation; never discard an undelivered response to admit work.
+                return dict(op.metadata(), status="operation_pending")
+        if mode == "get":
+            if not read.opened or read.session.bank.read_contract is not None:
+                raise Denied("scope")
+            if tool not in read.schemas or not read.session.runtime.Draft202012Validator(read.schemas[tool]).is_valid(
+                args
+            ):
+                # The existing validated local rejection path records the reason.
+                return await self.call_get(handle, bank, tool, args)
+            execute = self.call_get(handle, bank, tool, args)
+        else:
+            if read.opened or read.session.bank.read_contract is None:
+                raise Denied("scope")
+            (route,) = read.session.prices
+            if tool != route.tool or args != dict(route.arguments):
+                raise Denied("scope")
+            execute = self.call_post(bank, tool, args, handle)
+        try:
+            # The guard is for result retrieval only; execution rechecks the
+            # exact selected tool and budget in the unchanged dispatch path.
+            for route in read.session.prices:
+                read.session._check_available(route)
+            guard = read.session.scope.delivery_guard(next(iter(read.session.prices)))
+        except BaseException:
+            execute.close()
+            raise
+        task = asyncio.create_task(execute)
+        op = DeliveryOperation(key, handle, bank, read.correlation, mode, tool, arguments_key, guard, task)
+        self.delivery_operations[key] = op
+        task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+        return op.metadata()
+
+    async def read_operation(
+        self, operation_id: str, session_id: str, bank_id: str, acknowledge: bool = False
+    ) -> dict[str, Any]:
+        """Poll only; no bank dispatch, replay, renewal, or extra authorization."""
+        self._prune_delivery()
+        key = self._operation_key(operation_id)
+        op = self.delivery_operations.get(key)
+        if op is None or op.handle != session_id or op.bank != bank_id or not op.guard():
+            raise Denied("inactive")
+        row = op.metadata()
+        if op.task is None:
+            return row
+        if not op.task.done():
+            if acknowledge:
+                raise Denied("operation_pending")
+            return row
+        if acknowledge:
+            # Retain only the operation identity until the GET session closes;
+            # a delayed duplicate must not cause another dispatch.
+            op.task = None
+            if op.handle not in self.reads:
+                self.delivery_operations.pop(key, None)
+            return op.metadata()
+        if op.task.cancelled():
+            return dict(row, status="failed", reason="scope_or_execution_denied")
+        try:
+            result = op.task.result()
+        except Exception as error:
+            reason = (
+                str(error)
+                if isinstance(error, Denied)
+                and str(error) in {"public_source_timeout", "public_source_deadline_exceeded"}
+                else "scope_or_execution_denied"
+            )
+            return dict(row, status="failed", reason=reason)
+        return dict(row, result=result)
+
     def inventory(self) -> dict[str, Any]:
+        self._prune_delivery()
         rows: list[dict[str, Any]] = []
         posts: list[dict[str, Any]] = []
         active: list[dict[str, str]] = []
@@ -656,6 +828,10 @@ class AdviserTunnel:
         )
         if self.bank_inventory is not None:
             inventory["available_banks"] = self.bank_inventory()
+        if self.delivery_operations:
+            inventory["delivery_operations"] = [
+                op.metadata() for op in self.delivery_operations.values() if op.task is not None
+            ]
         return inventory
 
     def match(self, handle: str, bank: str) -> TunnelRead:
@@ -769,6 +945,9 @@ class AdviserTunnel:
             raise Denied("scope")
         else:
             read = self.match(handle, bank)
+        for op in self.delivery_operations.values():
+            if op.handle == read.handle and op.task is not None and not op.task.done():
+                return dict(op.metadata(), status="operation_pending")
         async with read.operation_lock:
             self.match(read.handle, read.bank)
             task = read.task
@@ -779,6 +958,9 @@ class AdviserTunnel:
             await read.finished.wait()
             if not read.receipts or not read.receipts[-1].completed or not all(r.settled for r in read.receipts):
                 raise Denied("incomplete")
+            for key, op in tuple(self.delivery_operations.items()):
+                if op.handle == read.handle:
+                    self.delivery_operations.pop(key, None)
             return dict(
                 status="closed",
                 session_id=read.handle,
