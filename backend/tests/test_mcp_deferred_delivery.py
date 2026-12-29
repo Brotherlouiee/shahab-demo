@@ -23,6 +23,7 @@ class DeferredDelivery(unittest.IsolatedAsyncioTestCase):
                 bank=SimpleNamespace(read_contract={} if post else None),
                 runtime=SimpleNamespace(Draft202012Validator=Draft202012Validator),
                 prices={route: 1}, _check_available=lambda route: True,
+                cancel=lambda: gate.update(allowed=False),
                 scope=SimpleNamespace(delivery_guard=lambda route: lambda: gate["allowed"]),
             ),
         )
@@ -102,6 +103,29 @@ class DeferredDelivery(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual((await tunnel.read_operation(a["operation_id"], first, "saman"))["result"]["bank"], "saman")
         self.assertCountEqual(seen, ["saman", "tourism"])
+
+    async def test_expired_pending_operation_is_fenced_without_replay(self):
+        tunnel = AdviserTunnel()
+        handle, gate = self.make_read(tunnel, "saman")
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def execute(*args):
+            started.set()
+            await release.wait()
+            return {"status": "result"}
+
+        tunnel.call_get = execute
+        accepted = await tunnel.queue_read(handle, "saman", "get", "contact", {})
+        await started.wait()
+        task = tunnel.delivery_operations[accepted["operation_id"]].task
+        gate["allowed"] = False
+        with self.assertRaises(Denied):
+            await tunnel.read_operation(accepted["operation_id"], handle, "saman")
+        await asyncio.sleep(0)
+        self.assertTrue(task.cancelled())
+        self.assertTrue(tunnel.reads[handle].task.cancelled())
+        self.assertFalse(tunnel.delivery_operations)
 
     def test_delivery_guard_does_not_extend_expiry_or_survive_binding_change(self):
         now = [10]
