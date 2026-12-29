@@ -431,7 +431,14 @@ class DeliveryOperation:
     task: asyncio.Task[dict[str, Any]] | None
 
     def metadata(self) -> dict[str, Any]:
-        state = "acknowledged" if self.task is None else "completed" if self.task.done() else "pending"
+        if self.task is None:
+            state = "acknowledged"
+        elif not self.task.done():
+            state = "pending"
+        elif self.task.cancelled() or self.task.exception() is not None:
+            state = "failed"
+        else:
+            state = "completed"
         return dict(operation_id=self.operation_id, session_id=self.handle, bank_id=self.bank,
                     correlation_id=self.correlation, mode=self.mode, tool=self.tool, status=state)
 
@@ -634,6 +641,9 @@ class AdviserTunnel:
             if acceptance is not None:
                 acceptance.update(read.acceptance)
             self.reads.pop(read.handle, None)
+            for key, op in tuple(self.delivery_operations.items()):
+                if op.handle == read.handle and op.task is None:
+                    self.delivery_operations.pop(key, None)
             read.finished.set()
 
     def _prune_delivery(self) -> None:
@@ -642,6 +652,12 @@ class AdviserTunnel:
         for key, op in tuple(self.delivery_operations.items()):
             if not op.guard():
                 self.delivery_operations.pop(key, None)
+                read = self.reads.get(op.handle)
+                if read is not None and read.task is not None and not read.task.done():
+                    read.session.cancel()
+                    read.task.cancel()
+                if op.task is not None and not op.task.done():
+                    op.task.cancel()
 
     @staticmethod
     def _operation_key(operation_id: str | None) -> str:
