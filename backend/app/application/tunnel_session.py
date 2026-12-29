@@ -10,6 +10,7 @@ import sys
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Protocol, cast
 from uuid import UUID, uuid4
@@ -492,7 +493,7 @@ class AdviserTunnel:
         """Protocol lifetime cleanup is separate from closing a selected session."""
         self.shutting_down = True
         reads = tuple(self.reads.values())
-        tasks = set(self.submissions.values())
+        tasks: set[asyncio.Task[Any]] = set(self.submissions.values())
         tasks.update(op.task for op in self.delivery_operations.values() if op.task is not None)
         for read in reads:
             read.session.cancel()
@@ -662,9 +663,11 @@ class AdviserTunnel:
         """
         self._prune_delivery()
         key = self._operation_key(operation_id)
-        if mode not in ("get", "post") or not _json_value(args) or not isinstance(tool, str):
+        if mode not in ("get", "post") or type(args) is not dict or not _json_value(args) or not isinstance(tool, str):
             raise Denied("invalid_arguments")
-        arguments_key = json.dumps(args, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+        arguments_key = sha256(
+            json.dumps(args, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
         prior = self.delivery_operations.get(key)
         if prior is not None:
             if (prior.handle, prior.bank, prior.mode, prior.tool, prior.arguments_key) != (
@@ -788,10 +791,13 @@ class AdviserTunnel:
             active_get=active[0]["session_id"] if len(active) == 1 else None,
             active_get_sessions=active,
             post_actions=posts,
-            delivery_operations=[op.metadata() for op in self.delivery_operations.values() if op.task is not None],
         )
         if self.bank_inventory is not None:
             inventory["available_banks"] = self.bank_inventory()
+        if self.delivery_operations:
+            inventory["delivery_operations"] = [
+                op.metadata() for op in self.delivery_operations.values() if op.task is not None
+            ]
         return inventory
 
     def match(self, handle: str, bank: str) -> TunnelRead:
