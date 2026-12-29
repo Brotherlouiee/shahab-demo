@@ -13,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import unified_local_runtime as runtime
+from shahab_mcp_core.parsers import entity_id
 from test_p08_r2_e2e import (
     REQUEST,
     REQUEST_MID,
@@ -23,6 +24,7 @@ from test_p08_r2_e2e import (
     WORK_OUT,
     native_spec,
 )
+from test_p17_get_documents import get_setup
 from test_payload import payload_plan
 from test_read_flow import fixture
 
@@ -34,35 +36,39 @@ from scripts import phase2_tunnel_host as publisher
 core = Path(runtime.get.runner.HERE).resolve().parents[1]
 
 
-def make_session(private, receipt):
+def make_session(private, receipt, *, get_document=False):
     f = private / "fixture-input"
     f.mkdir()
     p, plan, loaded, path, profile = fixture(f)
-    rule = payload_plan(p, "json", "application/json", {"q": {"$field": "q"}})
-    step = rule["steps"][0]
-    step["wire"] = dict(
-        version="1.1",
-        request=["gzip", "deflate"],
-        response=["gzip", "deflate"],
-        raw_limit=len(RESPONSE_WIRE),
-        ratio=100,
-    )
-    rule["quota"] = dict(outbound=len(REQUEST_WIRE), raw=len(RESPONSE_WIRE), streams=1)
-    rule["resource_policy_v1"] = dict(
-        version=1,
-        step_limits={
-            step["id"]: dict(
-                representation_bytes=len(REQUEST),
-                encode_intermediate_bytes=[len(REQUEST_MID)],
-                decode_intermediate_bytes=[len(RESPONSE_MID)],
-            )
-        },
-        codec_input_bytes_total=WORK_IN,
-        codec_output_bytes_total=WORK_OUT,
-        managed_live_bytes=1024 * 1024,
-        runtime_memory=native_spec(),
-        r2_capacity={"fields": 8192, "layers": 4, "ratio_max": 1000},
-    )
+    if get_document:
+        rule = get_setup(p, "pdf")
+        rule["operation"] = "read_document"
+    else:
+        rule = payload_plan(p, "json", "application/json", {"q": {"$field": "q"}})
+        step = rule["steps"][0]
+        step["wire"] = dict(
+            version="1.1",
+            request=["gzip", "deflate"],
+            response=["gzip", "deflate"],
+            raw_limit=len(RESPONSE_WIRE),
+            ratio=100,
+        )
+        rule["quota"] = dict(outbound=len(REQUEST_WIRE), raw=len(RESPONSE_WIRE), streams=1)
+        rule["resource_policy_v1"] = dict(
+            version=1,
+            step_limits={
+                step["id"]: dict(
+                    representation_bytes=len(REQUEST),
+                    encode_intermediate_bytes=[len(REQUEST_MID)],
+                    decode_intermediate_bytes=[len(RESPONSE_MID)],
+                )
+            },
+            codec_input_bytes_total=WORK_IN,
+            codec_output_bytes_total=WORK_OUT,
+            managed_live_bytes=1024 * 1024,
+            runtime_memory=native_spec(),
+            r2_capacity={"fields": 8192, "layers": 4, "ratio_max": 1000},
+        )
     # Existing controlled fixture, never a live publication. Change its reserved
     # test hostname for the Backend's existing offline structural checks only.
     rule = json.loads(json.dumps(rule).replace(".example.test", ".example.org"))
@@ -70,6 +76,12 @@ def make_session(private, receipt):
     raw = profile.read_bytes().replace(b".example.test", b".example.org")
     prof = json.loads(raw)
     seed = prof["source_routes"]["branches"][0]
+    if get_document:
+        seed = rule["steps"][0]["url"]
+        prof["source_routes"]["documents"] = [seed]
+        prof["read_contracts"] = {"read_document": rule["contract"]}
+        rule["filters"] = {"document_id": entity_id(prof["bank_id"], "document", seed)}
+        raw = json.dumps(prof).encode()
     c = runtime.get.runner.candidate
 
     def digest(b):
@@ -96,7 +108,7 @@ def make_session(private, receipt):
     route = Route(
         "alpha-public",
         "alpha",
-        "branches",
+        rule["operation"],
         rule["steps"][-1]["url"],
         tuple(sorted(args.items())),
         "public-content",
@@ -192,11 +204,17 @@ class NativePostComposition(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(receipts, [])
 
     async def test_c02_publisher_preserves_reviewed_native_contract(self):
+        await self.verify_published_native_contract(get_document=False)
+
+    async def test_c02_publisher_preserves_reviewed_get_document_contract(self):
+        await self.verify_published_native_contract(get_document=True)
+
+    async def verify_published_native_contract(self, *, get_document):
         self.needs_native()
         with tempfile.TemporaryDirectory(prefix="p04-native-post-publisher-") as td:
             private = Path(td).resolve()
             receipts = []
-            s = make_session(private, receipts)
+            s = make_session(private, receipts, get_document=get_document)
             r = json.loads(s.bank.read_contract)
             raw = s.bank.profile
             profile = json.loads(raw)
@@ -262,6 +280,20 @@ class NativePostComposition(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(json.loads(b.read_contract), r)
             self.assertEqual(b.code, code)
             self.assertEqual(b.seed, s.bank.seed)
+            if get_document:
+                self.assertEqual(r["operation"], "read_document")
+                self.assertEqual([step["method"] for step in r["steps"]], ["GET"])
+                self.assertIsNone(b.signing)
+                self.assertIsNone(b.durable)
+                # No mutation method becomes authorized by an exact digest.
+                r["steps"][0]["method"] = "PUT"
+                bad_content = json.dumps(approval, sort_keys=True).encode()
+                path.write_bytes(bad_content)
+                bad_digest = digest(bad_content)
+                with patch.dict(publisher._C02_APPROVALS, {bad_digest: approval["approval_ref"]}, clear=True):
+                    with self.assertRaises(ValueError):
+                        publisher._published_bank(runtime, raw, profile, private, path, bad_digest)
+                r["steps"][0]["method"] = "GET"
             # Missing native component inside an otherwise independently
             # pinned fixture publication must be rejected at publication.
             approval["code"].pop("resource_gate.py")
