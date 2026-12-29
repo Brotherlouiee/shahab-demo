@@ -226,6 +226,63 @@ class Continuity(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
         self.assertTrue(all(r.settled and r.completed for r in receipts))
 
+    async def test_two_source_contact_prefers_fresh_generation_before_dispatch(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts, multi_contact=True)
+        route = next(r for r in session.prices if r.tool == "contact")
+        minimum = session._selected_dispatch_window(route, {})
+        preferred = session._preferred_route_dispatch_window(route, {}, minimum)
+        self.assertEqual(preferred, minimum * 2)
+        async with session:
+            await session.call("alpha_services", {})
+            old = session.host
+            original_id = session.identifier
+            used, decoded = old.requests, old.used
+            before = list(session.dispatches)
+            # Controlled Host timing only; remaining exceeds the single-source
+            # minimum but not the reviewed two-source preference.
+            old.end = time.monotonic() + (minimum + preferred) / 2
+            self.assertGreater(old.remaining(), minimum)
+            self.assertLess(old.remaining(), preferred)
+            self.assertFalse(session._check_available(route, dispatch_window=minimum))
+            self.assertTrue(session._check_available(
+                route, dispatch_window=minimum, preferred_window=preferred
+            ))
+            result = await session.call("alpha_contact", {})
+            self.assertEqual(result["status"], "ok")
+            self.assertNotEqual(session.identifier, original_id)
+            self.assertEqual(session.scope.generation, 2)
+            self.assertEqual((session._total_requests, session._total_bytes), (used, decoded))
+            self.assertEqual(session.dispatches[:len(before)], before)
+            planned = session.runtime.parse(session.bank.profile)["source_routes"]["contact"]
+            self.assertEqual(session.dispatches[len(before):], planned)
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual(sum(r.requests for r in receipts), len(session.dispatches))
+        self.assertTrue(all(r.settled and r.completed for r in receipts))
+
+    async def test_route_preference_does_not_create_new_admission_cap(self):
+        receipts = []
+        session = ControlledSession(self.root, receipts, multi_contact=True)
+        route = next(r for r in session.prices if r.tool == "contact")
+        minimum = session._selected_dispatch_window(route, {})
+        preferred = session._preferred_route_dispatch_window(route, {}, minimum)
+        # Existing authority permits calls, but not another renewal.
+        session.policy = replace(session.policy, renewals=0)
+        async with session:
+            await session.call("alpha_services", {})
+            old = session.host
+            old.end = time.monotonic() + (minimum + preferred) / 2
+            self.assertGreater(old.remaining(), minimum)
+            self.assertFalse(session._check_available(
+                route, dispatch_window=minimum, preferred_window=preferred
+            ))
+            self.assertFalse(session._check_available(
+                route, dispatch_window=minimum,
+                preferred_window=session.policy.ttl_ns / 1e9 + minimum
+            ))
+            self.assertEqual(session.scope.generation, 1)
+        self.assertTrue(receipts[-1].settled and receipts[-1].completed)
+
     async def test_network_error_disguised_as_local_rejection_still_fences(self):
         receipts = []
         session = ControlledSession(self.root, receipts)
