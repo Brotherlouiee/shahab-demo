@@ -96,11 +96,8 @@ def _published_bank(
             or not seed.startswith("https://")
             or profile.get("read_contracts", {}).get(contract.get("operation")) != contract.get("contract")
             or not any(seed in urls for urls in profile["source_routes"].values())
-            or not (
-                any(step["method"] == "POST" for step in contract.get("steps", ()))
-                or signing is not None
-                or durable is not None
-            )
+            or not contract.get("steps")
+            or not all(step["method"] in {"GET", "HEAD", "OPTIONS", "POST"} for step in contract["steps"])
         ):
             raise ValueError("reviewed public read contract and seed required")
         runner.selection(contract)
