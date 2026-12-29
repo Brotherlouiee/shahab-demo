@@ -523,12 +523,13 @@ class SessionV2:
             if method == "reserve" or selected:
                 future = asyncio.run_coroutine_threadsafe(verify(method, args, owner), loop)
                 try:
-                    context = future.result(timeout=min(2.0, host.remaining()))
+                    context = future.result(timeout=max(0.0, host.remaining()))
                 except Exception:
                     future.cancel()
                     self.cancel()
                     return False
-                if self.cancelled.is_set():
+                if self.cancelled.is_set() or host.remaining() <= 0:
+                    self.cancel()
                     return False
             # Only the trusted Backend sends a context, in-process. The IPC
             # arguments never carry it. Existing exact/settlement paths unchanged.
@@ -943,6 +944,7 @@ class SessionV2:
                 str(os.getpid()),
                 str(gate),
                 str(Path(sys.prefix).resolve()),
+                str(self.host.end),
                 *args,
                 cwd=folder,
                 env=env,
@@ -1376,6 +1378,73 @@ class SessionV2:
         for key in ("status", "data", "freshness", "sources", "coverage", "warnings", "error"):
             require(content.get(key) == expected[key])
 
+    def _r1_timeout_failures(self, route: Route, content: dict, before: int) -> list[dict]:
+        """Accept only distinct, settled zero-byte timeouts as failure metadata.
+
+        They are not observations and cannot establish registry/source provenance.
+        Authorization or accounting failures remain fatal.
+        """
+        from shahab_mcp_core.source import TRANSPORT_ERROR_KINDS, SourceClient
+
+        failures = [row for row in content["sources"] if row.get("status") == "error"]
+        if not failures:
+            return []
+        require(route.tool == "services" and content["status"] in ("partial", "blocked", "error"))
+        require("one_or_more_configured_sources_failed" in content["warnings"])
+        allowed = {"deadline_exceeded", "timeout"}
+        configured = {
+            SourceClient.canonical_url(url) for url in self.host.loaded.profile.source_routes.get("services", [])
+        }
+        events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+        reserves = {e["index"]: e for e in events if e["event"] == "reserved" and e["index"] > before}
+        settles = {e["index"]: e for e in events if e["event"] == "settled" and e["index"] > before}
+        require(set(reserves) == set(settles) == set(range(before + 1, self.host.requests + 1)))
+        matched: set[int] = set()
+        seen: set[str] = set()
+        keys = {
+            "requested_url",
+            "url",
+            "status",
+            "error_code",
+            "status_code",
+            "freshness",
+            "observed_at",
+            "sha256",
+            "network_attempts",
+            "response_body_bytes",
+        }
+        for row in failures:
+            require(set(row) in (keys, keys | {"transport_kind"}))
+            require(
+                row["error_code"] in allowed
+                and row["status_code"] is None
+                and row["freshness"] == "offline"
+                and row["observed_at"] is None
+                and row["sha256"] is None
+                and type(row["network_attempts"]) is int
+                and row["network_attempts"] == 1
+                and type(row["response_body_bytes"]) is int
+                and row["response_body_bytes"] == 0
+                and ("transport_kind" not in row or row["transport_kind"] in TRANSPORT_ERROR_KINDS)
+            )
+            url = SourceClient.canonical_url(row["requested_url"])
+            require(url == SourceClient.canonical_url(row["url"]) and url in configured and url not in seen)
+            digest = sha256(url.encode()).hexdigest()
+            indices = [
+                i
+                for i, reserve in reserves.items()
+                if reserve["method"] == "GET"
+                and reserve["operation"] == "read_source"
+                and reserve["destination"] == digest
+                and settles[i]["outcome"] == "transport_error"
+                and settles[i]["count"] == 0
+            ]
+            require(len(indices) == 1 and indices[0] not in matched)
+            matched.add(indices[0])
+            seen.add(url)
+        require(matched == {i for i, e in settles.items() if e["outcome"] == "transport_error"})
+        return failures
+
     def _r1_validate_result(self, route: Route, args: dict[str, Any], content: dict, before: int) -> bool:
         from shahab_mcp_core.models import MCPResponse
         from shahab_mcp_core.registry import PublicRegistry
@@ -1398,7 +1467,29 @@ class SessionV2:
                 and self._r1_registry_pin() == self._r1_state_pin
             )
             return False
+        failures = self._r1_timeout_failures(route, content, before)
+        if failures and content["status"] in ("blocked", "error"):
+            # A fully failed source read is not a successful retrieval. Preserve
+            # only the fixed verified failure class before closing this session.
+            require(
+                content["freshness"] == "offline"
+                and content["sources"] == failures
+                and not self._r1_sources(before)
+                and isinstance(content["error"], dict)
+                and content["error"].get("code") == failures[0]["error_code"]
+                and self._r1_registry_pin() == self._r1_state_pin
+            )
+            data = content["data"]
+            require(
+                isinstance(data, dict)
+                and set(data) == {"items", "services", "next_page_token"}
+                and data["items"] == data["services"] == []
+                and data["next_page_token"] is None
+            )
+            raise Denied("public_source_" + failures[0]["error_code"])
         require(content["status"] in ("ok", "partial", "not_found", "not_supported") and content["error"] is None)
+        if failures:
+            require(content["status"] == "partial" and content["freshness"] == "live")
         current = self._r1_sources(before)
         witnesses = {**self._r1_witnesses, **current}
         # Registry content provenance uses the final URL; MCP source
@@ -1414,6 +1505,8 @@ class SessionV2:
             require(content["status"] in ("ok", "partial", "not_found") and content["sources"] and current)
             used = set()
             for source in content["sources"]:
+                if source in failures:
+                    continue
                 require(source.get("bank_id", self.host.p["bank_id"]) == self.host.p["bank_id"])
                 key = self._r1_key(source, "requested_url", "sha256", "observed_at")
                 require(key in current and key not in used)
