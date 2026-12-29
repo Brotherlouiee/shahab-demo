@@ -520,9 +520,9 @@ class SessionV2:
             rule = self.runtime.parse(self.bank.read_contract)
             require(rule["steps"][-1]["url"] == route.destination and args["operation"] == route.tool)
             exact = any((s["method"], s["url"]) == (args["method"], args["exact_url"]) for s in rule["steps"])
-            if not exact and self.bank.durable is not None:
-                # The existing Host derives the exact next page from the persisted flow.
-                # C02 checks that same URL, never a caller-selected origin.
+            if not exact:
+                # The existing Host derives the exact next page from its trusted flow
+                # (ordinary or durable). C02 checks the same URL, never a caller-selected origin.
                 from shahab_mcp_core.read_paging import get_page_enabled, get_page_url
 
                 state = self.host.flows.get(owner)
