@@ -517,18 +517,32 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
 class RarWorkerFailure(unittest.TestCase):
     def test_only_fixed_rar_codes_survive_worker_error(self):
         def result(code, diagnostic=None, status="blocked"):
-            return {"structuredContent": {"status": status, "error": {
-                "code": code, "message": "private detail", "diagnostic_json": diagnostic,
-            }}}
+            return {
+                "structuredContent": {
+                    "status": status,
+                    "error": {
+                        "code": code,
+                        "message": "private detail",
+                        "diagnostic_json": diagnostic,
+                    },
+                }
+            }
+
         for code in ("rar_decoder_unavailable", "rar_decode_failed"):
             with self.subTest(code=code):
                 self.assertEqual(_rar_worker_failure(result(code)), code)
-                diagnostic = json.dumps({"primary_error_code": code, "flow_close_denied": True,
-                                         "raw": "do not disclose"})
+                diagnostic = json.dumps(
+                    {"primary_error_code": code, "flow_close_denied": True, "raw": "do not disclose"}
+                )
                 self.assertEqual(_rar_worker_failure(result("request_budget_authority_error", diagnostic)), code)
                 self.assertIsNone(_rar_worker_failure(result(code, status="ok")))
-        for raw in (None, {}, "not json", '{"primary_error_code":"arbitrary"}',
-                    '{"primary_error_code":{"secret":"x"}}'):
+        for raw in (
+            None,
+            {},
+            "not json",
+            '{"primary_error_code":"arbitrary"}',
+            '{"primary_error_code":{"secret":"x"}}',
+        ):
             self.assertIsNone(_rar_worker_failure(result("request_budget_authority_error", raw)))
         self.assertIsNone(_rar_worker_failure(result("arbitrary", '{"primary_error_code":"rar_decode_failed"}')))
-        self.assertIsNone(_rar_worker_failure({"structuredContent": {"status":"blocked","error":"raw"}}))
+        self.assertIsNone(_rar_worker_failure({"structuredContent": {"status": "blocked", "error": "raw"}}))
