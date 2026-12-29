@@ -8,7 +8,7 @@ from typing import Any
 from unicodedata import normalize
 from uuid import UUID, uuid4
 
-from .access import AccountAccess, AccessFailure
+from .access import AccessFailure, AccountAccess
 
 
 class Denied(Exception):

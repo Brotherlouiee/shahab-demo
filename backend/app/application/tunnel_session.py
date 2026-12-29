@@ -439,8 +439,15 @@ class DeliveryOperation:
             state = "failed"
         else:
             state = "completed"
-        return dict(operation_id=self.operation_id, session_id=self.handle, bank_id=self.bank,
-                    correlation_id=self.correlation, mode=self.mode, tool=self.tool, status=state)
+        return dict(
+            operation_id=self.operation_id,
+            session_id=self.handle,
+            bank_id=self.bank,
+            correlation_id=self.correlation,
+            mode=self.mode,
+            tool=self.tool,
+            status=state,
+        )
 
 
 class AdviserTunnel:
@@ -668,8 +675,9 @@ class AdviserTunnel:
         except (ValueError, TypeError, AttributeError) as error:
             raise Denied("invalid_operation_id") from error
 
-    async def queue_read(self, handle: str | None, bank: str, mode: str, tool: str,
-                         args: dict[str, Any], operation_id: str | None = None) -> dict[str, Any]:
+    async def queue_read(
+        self, handle: str | None, bank: str, mode: str, tool: str, args: dict[str, Any], operation_id: str | None = None
+    ) -> dict[str, Any]:
         """Acknowledge once, then let the existing session task own execution.
 
         This is delivery scheduling, not a second request path or an authority
@@ -687,7 +695,11 @@ class AdviserTunnel:
         prior = self.delivery_operations.get(key)
         if prior is not None:
             if (prior.handle, prior.bank, prior.mode, prior.tool, prior.arguments_key) != (
-                handle, bank, mode, tool, arguments_key
+                handle,
+                bank,
+                mode,
+                tool,
+                arguments_key,
             ):
                 raise Denied("scope")
             return prior.metadata()
@@ -703,7 +715,9 @@ class AdviserTunnel:
         if mode == "get":
             if not read.opened or read.session.bank.read_contract is not None:
                 raise Denied("scope")
-            if tool not in read.schemas or not read.session.runtime.Draft202012Validator(read.schemas[tool]).is_valid(args):
+            if tool not in read.schemas or not read.session.runtime.Draft202012Validator(read.schemas[tool]).is_valid(
+                args
+            ):
                 # The existing validated local rejection path records the reason.
                 return await self.call_get(handle, bank, tool, args)
             execute = self.call_get(handle, bank, tool, args)
@@ -729,8 +743,9 @@ class AdviserTunnel:
         task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
         return op.metadata()
 
-    async def read_operation(self, operation_id: str, session_id: str, bank_id: str,
-                             acknowledge: bool = False) -> dict[str, Any]:
+    async def read_operation(
+        self, operation_id: str, session_id: str, bank_id: str, acknowledge: bool = False
+    ) -> dict[str, Any]:
         """Poll only; no bank dispatch, replay, renewal, or extra authorization."""
         self._prune_delivery()
         key = self._operation_key(operation_id)
@@ -756,9 +771,12 @@ class AdviserTunnel:
         try:
             result = op.task.result()
         except Exception as error:
-            reason = str(error) if isinstance(error, Denied) and str(error) in {
-                "public_source_timeout", "public_source_deadline_exceeded"
-            } else "scope_or_execution_denied"
+            reason = (
+                str(error)
+                if isinstance(error, Denied)
+                and str(error) in {"public_source_timeout", "public_source_deadline_exceeded"}
+                else "scope_or_execution_denied"
+            )
             return dict(row, status="failed", reason=reason)
         return dict(row, result=result)
 

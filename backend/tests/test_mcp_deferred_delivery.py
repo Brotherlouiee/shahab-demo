@@ -1,4 +1,5 @@
 """Regression only: carrier loss must never replay or cross delivery ownership."""
+
 import asyncio
 import unittest
 from types import SimpleNamespace
@@ -16,13 +17,18 @@ class DeferredDelivery(unittest.IsolatedAsyncioTestCase):
         gate = {"allowed": True}
         route = Route("public", bank, "contact", "https://example.invalid/", (), "public-content", "public-read")
         read = SimpleNamespace(
-            handle=handle, bank=bank, correlation=uuid4().hex, opened=not post,
-            ready=asyncio.Event(), task=asyncio.get_running_loop().create_future(),
+            handle=handle,
+            bank=bank,
+            correlation=uuid4().hex,
+            opened=not post,
+            ready=asyncio.Event(),
+            task=asyncio.get_running_loop().create_future(),
             schemas={"contact": {"type": "object", "additionalProperties": False}},
             session=SimpleNamespace(
                 bank=SimpleNamespace(read_contract={} if post else None),
                 runtime=SimpleNamespace(Draft202012Validator=Draft202012Validator),
-                prices={route: 1}, _check_available=lambda route: True,
+                prices={route: 1},
+                _check_available=lambda route: True,
                 cancel=lambda: gate.update(allowed=False),
                 scope=SimpleNamespace(delivery_guard=lambda route: lambda: gate["allowed"]),
             ),
@@ -50,7 +56,9 @@ class DeferredDelivery(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(len(calls), 1)
         self.assertEqual((await tunnel.queue_read(handle, "saman", "get", "contact", {}, key))["operation_id"], key)
-        self.assertEqual((await tunnel.queue_read(handle, "saman", "get", "contact", {}))["status"], "operation_pending")
+        self.assertEqual(
+            (await tunnel.queue_read(handle, "saman", "get", "contact", {}))["status"], "operation_pending"
+        )
         self.assertEqual((await tunnel.close(handle, "saman"))["status"], "operation_pending")
         self.assertEqual((await tunnel.read_operation(key, handle, "saman"))["status"], "pending")
         with self.assertRaises(Denied):
@@ -63,7 +71,9 @@ class DeferredDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual((await tunnel.read_operation(key, handle, "saman")), result)
         self.assertEqual((await tunnel.read_operation(key, handle, "saman", True))["status"], "acknowledged")
-        self.assertEqual((await tunnel.queue_read(handle, "saman", "get", "contact", {}, key))["status"], "acknowledged")
+        self.assertEqual(
+            (await tunnel.queue_read(handle, "saman", "get", "contact", {}, key))["status"], "acknowledged"
+        )
         self.assertEqual(len(calls), 1)
         gate["allowed"] = False
         with self.assertRaises(Denied):
@@ -95,7 +105,10 @@ class DeferredDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await tunnel.read_operation(a["operation_id"], first, "saman"))["status"], "pending")
         r = await tunnel.read_operation(b["operation_id"], second, "tourism")
         self.assertTrue(r["result"]["accounting"]["settled"])
-        self.assertEqual((await tunnel.queue_read(second, "tourism", "post", "contact", {}, b["operation_id"]))["status"], "completed")
+        self.assertEqual(
+            (await tunnel.queue_read(second, "tourism", "post", "contact", {}, b["operation_id"]))["status"],
+            "completed",
+        )
         gate["allowed"] = False
         with self.assertRaises(Denied):
             await tunnel.read_operation(b["operation_id"], second, "tourism")
