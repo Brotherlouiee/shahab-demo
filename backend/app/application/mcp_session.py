@@ -523,12 +523,13 @@ class SessionV2:
             if method == "reserve" or selected:
                 future = asyncio.run_coroutine_threadsafe(verify(method, args, owner), loop)
                 try:
-                    context = future.result(timeout=min(2.0, host.remaining()))
+                    context = future.result(timeout=max(0.0, host.remaining()))
                 except Exception:
                     future.cancel()
                     self.cancel()
                     return False
-                if self.cancelled.is_set():
+                if self.cancelled.is_set() or host.remaining() <= 0:
+                    self.cancel()
                     return False
             # Only the trusted Backend sends a context, in-process. The IPC
             # arguments never carry it. Existing exact/settlement paths unchanged.
@@ -943,6 +944,7 @@ class SessionV2:
                 str(os.getpid()),
                 str(gate),
                 str(Path(sys.prefix).resolve()),
+                str(self.host.end),
                 *args,
                 cwd=folder,
                 env=env,

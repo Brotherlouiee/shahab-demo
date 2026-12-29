@@ -60,6 +60,31 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         session.current = self.route
         return session._bind(Boundary)()
 
+    async def test_authorization_callback_uses_host_deadline(self):
+        host = self.bind()
+        timeout_seen = []
+        original = asyncio.run_coroutine_threadsafe
+
+        def submit(coro, loop):
+            future = original(coro, loop)
+
+            class ObservedFuture:
+                def result(self, timeout=None):
+                    timeout_seen.append(timeout)
+                    return future.result(timeout=timeout)
+
+                def cancel(self):
+                    return future.cancel()
+
+            return ObservedFuture()
+
+        with (
+            patch.object(Boundary, "remaining", return_value=7.5),
+            patch.object(asyncio, "run_coroutine_threadsafe", side_effect=submit),
+        ):
+            self.assertTrue(await asyncio.to_thread(host.handle, "worker", "reserve", self.args))
+        self.assertEqual(timeout_seen, [7.5])
+
     async def test_veto_between_dispatches_allows_settlement(self):
         host = self.bind()
         self.assertTrue(await asyncio.to_thread(host.handle, "worker", "reserve", self.args))
