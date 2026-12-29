@@ -8,7 +8,7 @@ from typing import Any
 from unicodedata import normalize
 from uuid import UUID, uuid4
 
-from .access import AccountAccess
+from .access import AccountAccess, AccessFailure
 
 
 class Denied(Exception):
@@ -155,6 +155,29 @@ class ReadScope:
         if now >= end:
             raise Denied("expired")
         return policy, end - now
+
+    def delivery_guard(self, route: Route) -> Callable[[], bool]:
+        """Retain only a read-result authority check, not a dispatch capability.
+
+        A completed POST has already closed its worker scope. The captured
+        reader must still observe the same authenticated owner, publication,
+        request policy and absolute deadline before any deferred result leaves
+        Backend. Closing a worker never renews these facts.
+        """
+        policy, _ = self.authority(route)
+        actor, current, clock = self._actor, self._current, self.clock
+
+        def allowed() -> bool:
+            try:
+                return (
+                    current is not None
+                    and current(actor()) == policy
+                    and clock() < min(policy.consent_until, policy.authority_until)
+                )
+            except (Denied, AccessFailure):
+                return False
+
+        return allowed
 
     def retire_generation(self) -> None:
         """Fence a settled technical generation; never extend its request authority."""
