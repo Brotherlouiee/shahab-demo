@@ -140,11 +140,12 @@ class ScanPolicyTests(unittest.TestCase):
             {"Name": "nginx", "Version": "1.30.7-r1"},
             {"Name": "krb5-libs", "Version": "1.22.5-r0"},
             {"Name": "busybox", "Version": "1.37.0-r35"},
-            {"Name": "sqlite-libs", "Version": "3.54.1-r1"},
+            {"Name": "busybox-binsh", "Version": "1.37.0-r35"},
+            {"Name": "sqlite-libs", "Version": "3.54.1-r2"},
             {"Name": "libcrypto3", "Version": "3.5.10-r0"},
             {"Name": "libssl3", "Version": "3.5.10-r0"},
-            {"Name": "musl", "Version": "1.2.6-r3"},
-            {"Name": "musl-utils", "Version": "1.2.6-r3"},
+            {"Name": "musl", "Version": "1.2.6-r5"},
+            {"Name": "musl-utils", "Version": "1.2.6-r5"},
         ]
         report["Results"][0]["Packages"] = packages
         assess_runtime_inventory(report, "api")
@@ -155,6 +156,8 @@ class ScanPolicyTests(unittest.TestCase):
             ("api", "old-zlib"),
             ("api", "old-krb5"),
             ("api", "old-busybox"),
+            ("api", "old-binsh"),
+            ("web", "old-binsh"),
             ("api", "old-sqlite"),
             ("web", "old-xpm"),
             ("web", "old-libxslt"),
@@ -172,6 +175,7 @@ class ScanPolicyTests(unittest.TestCase):
                     "old-zlib": "zlib",
                     "old-krb5": "krb5-libs",
                     "old-busybox": "busybox",
+                    "old-binsh": "busybox-binsh",
                     "old-sqlite": "sqlite-libs",
                     "old-openssl": "libcrypto3",
                     "old-xpm": "libxpm",
@@ -188,7 +192,7 @@ class ScanPolicyTests(unittest.TestCase):
     def test_old_or_missing_musl_blocks_both_runtime_images(self):
         for image in ("api", "web"):
             for name in ("musl", "musl-utils"):
-                for version in (None, "1.2.6-r2"):
+                for version in (None, "1.2.6-r2", "1.2.6-r3"):
                     packages = [
                         {"Name": n, "Version": v}
                         for n, v in (
@@ -200,11 +204,12 @@ class ScanPolicyTests(unittest.TestCase):
                             ("nginx", "1.30.7-r1"),
                             ("krb5-libs", "1.22.5-r0"),
                             ("busybox", "1.37.0-r35"),
-                            ("sqlite-libs", "3.54.1-r1"),
+                            ("busybox-binsh", "1.37.0-r35"),
+                            ("sqlite-libs", "3.54.1-r2"),
                             ("libcrypto3", "3.5.10-r0"),
                             ("libssl3", "3.5.10-r0"),
-                            ("musl", "1.2.6-r3"),
-                            ("musl-utils", "1.2.6-r3"),
+                            ("musl", "1.2.6-r5"),
+                            ("musl-utils", "1.2.6-r5"),
                         )
                     ]
                     packages = [p for p in packages if p["Name"] != name or version is not None]
@@ -228,11 +233,12 @@ class ScanPolicyTests(unittest.TestCase):
                     ("nginx", "1.30.7-r1"),
                     ("krb5-libs", "1.22.5-r0"),
                     ("busybox", "1.37.0-r35"),
-                    ("sqlite-libs", "3.54.1-r1"),
+                    ("busybox-binsh", "1.37.0-r35"),
+                    ("sqlite-libs", "3.54.1-r2"),
                     ("libcrypto3", "3.5.10-r0"),
                     ("libssl3", "3.5.10-r0"),
-                    ("musl", "1.2.6-r3"),
-                    ("musl-utils", "1.2.6-r3"),
+                    ("musl", "1.2.6-r5"),
+                    ("musl-utils", "1.2.6-r5"),
                 )
             ]
             if version is not None:
