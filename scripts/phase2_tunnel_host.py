@@ -946,6 +946,10 @@ def main() -> int:
                     fields | {"reviewed_post"},
                     fields | {"reviewed_configured_gets"},
                     fields | {"reviewed_api_gets", "reviewed_configured_gets"},
+                    fields | {"browser_render"},
+                    fields | {"browser_render", "reviewed_api_gets"},
+                    fields | {"browser_render", "reviewed_configured_gets"},
+                    fields | {"browser_render", "reviewed_api_gets", "reviewed_configured_gets"},
                 )
                 or not isinstance(row["approval_ref"], str)
                 or not row["approval_ref"].strip()
@@ -1001,6 +1005,15 @@ def main() -> int:
             expires = datetime.fromisoformat(row["expires_at"])
             if approved.utcoffset() is None or expires.utcoffset() is None or approved > now or expires <= now:
                 raise ValueError("invalid discovery authority lifetime")
+            from shahab_mcp_core.browser_render import validate_browser_policy
+
+            browser = validate_browser_policy(row.get("browser_render"), root, set(domains))
+            if browser is not None and (
+                datetime.fromisoformat(browser["approved_at"]) != approved
+                or datetime.fromisoformat(browser["expires_at"]) != expires
+                or row.get("reviewed_post") is not None
+            ):
+                raise ValueError("browser_scope_lifetime_or_effect_mismatch")
             candidate = runtime.get.runner.candidate
             artifact = {
                 "version": candidate.VERSION,
@@ -1060,6 +1073,7 @@ def main() -> int:
                 source_routes={"public_form": [seed]} if post_rule is not None else {},
                 read_contracts={post_rule["operation"]: post_rule["contract"]} if post_rule is not None else {},
                 configured_gets=configured_gets,
+                browser_render=browser,
             )
             raw = _management_bytes(profile.model_dump(mode="json"))
             assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
@@ -1086,6 +1100,7 @@ def main() -> int:
                         "mode": "observed_public_get",
                         **({"reviewed_api_gets": reviewed_api_gets} if reviewed_api_gets else {}),
                         **({"reviewed_configured_gets": configured_gets} if configured_gets else {}),
+                        **({"browser_render": browser} if browser is not None else {}),
                     }
                 ),
             )
@@ -1094,7 +1109,7 @@ def main() -> int:
             if post_rule is None:
                 routes = frozenset(
                     Route(domain, bank_id, name, root, (), "public-content", "public-read")
-                    for name in runtime.DISCOVERY_SPECS
+                    for name in (runtime.BROWSER_DISCOVERY_SPECS if browser is not None else runtime.DISCOVERY_SPECS)
                 )
             else:
                 selection = runtime.get.runner.selection(post_rule)

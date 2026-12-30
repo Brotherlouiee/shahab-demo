@@ -311,3 +311,81 @@ class DiscoveryGenerationCheckpointTests(unittest.TestCase):
             self.assertEqual(session.host.reserved, 0)
             self.assertEqual(session.cost, 0)
             self.assertEqual(session.calls, 0)
+
+
+class BrowserProjectionTests(unittest.TestCase):
+    def test_verified_projection_and_failure_accounting_reject_tampering(self):
+        from datetime import UTC, datetime, timedelta
+
+        from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            url = "https://example.test/"
+            api = url + "public.json"
+            now = datetime.now(UTC)
+            policy = {
+                "engine": "chromium_cdp_mediated",
+                "executable": str(root / "chrome"),
+                "sha256": "a" * 64,
+                "approved_at": (now - timedelta(seconds=10)).isoformat(),
+                "expires_at": (now + timedelta(minutes=2)).isoformat(),
+                "resources": [{"url": url, "query": "exact"}, {"url": api, "query": "exact"}],
+            }
+            profile = SiteProfile(
+                site_id="fixture_site",
+                site_name="Fixture",
+                official_domains=["example.test"],
+                base_url=url,
+                runtime=RuntimeConfig(evidence_dir="evidence", state_dir="state"),
+                browser_render=policy,
+            )
+            loaded = LoadedSiteProfile(profile, root / "site.json", root)
+            bank = SimpleNamespace(discovery_scope={"root": url, "browser_render": policy}, read_contract=None)
+            session = SessionV2(SimpleNamespace(), {}, bank, SimpleNamespace(), root, lambda _: None)
+            session.folder = root
+            audit = root / "audit.jsonl"
+            events = [
+                {"event": "reserved", "index": 1, "destination": sha256(api.encode()).hexdigest()},
+                {"event": "settled", "index": 1, "outcome": "http_error", "count": 0},
+            ]
+            audit.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+            session.host = SimpleNamespace(
+                loaded=loaded, p={"domains": ["example.test"]}, audit=audit, browser_projections=set()
+            )
+            projection = {"url": url, "text": "Rendered content", "links": [], "source_sha256": ["b" * 64]}
+            raw = json.dumps(projection).encode()
+            digest = sha256(raw).hexdigest()
+            target = root / "evidence" / "rendered" / (digest + ".json")
+            target.parent.mkdir(parents=True)
+            target.write_bytes(raw)
+            content = {
+                "data": {"url": url, "text": "Rendered", "links": [], "projection_sha256": digest},
+                "sources": [{"sha256": "b" * 64}],
+                "coverage": {
+                    "method": "controlled_browser_render",
+                    "automatic_traversal": False,
+                    "browser_direct_network": False,
+                    "failures": [
+                        {
+                            "url": api,
+                            "code": "http_error",
+                            "status_code": 401,
+                            "network_attempts": 1,
+                            "response_body_bytes": 0,
+                        }
+                    ],
+                },
+            }
+            session._verify_browser_projection({"max_chars": 8}, content, 0)
+            self.assertIn(digest, session.host.browser_projections)
+            content["data"]["text"] = "Forged!!"
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
+            content["data"]["text"] = "Rendered"
+            content["coverage"]["failures"][0]["url"] = url + "unapproved"
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
