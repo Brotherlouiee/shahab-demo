@@ -434,13 +434,14 @@ class SessionV2:
         self._selected_context = context
         return context
 
-    def _authorize(self, args: dict[str, Any], owner: str | None = None) -> tuple[str, ...] | dict[str, Any] | None:
+    def _authorize(self, args: dict[str, Any], owner: str | None = None) -> tuple[str | None, ...] | dict[str, Any] | None:
         route = self.current
         if route is None:
             raise Denied("inactive")
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
-        if getattr(self.bank, "discovery_scope", None) is not None:
+        discovery_scope = getattr(self.bank, "discovery_scope", None)
+        if discovery_scope is not None:
             require(
                 args["method"] == "GET"
                 and args["request_bytes"] == 0
@@ -448,7 +449,7 @@ class SessionV2:
                 and self._catalog_arguments is not None
                 and 0 < args["deadline_seconds"] <= remaining / 1e9
             )
-            selected = self._catalog_arguments
+            selected = cast(dict[str, Any], self._catalog_arguments)
             url = args["exact_url"]
             pending = self.host.pending.get(owner)
             if (
@@ -467,11 +468,11 @@ class SessionV2:
                 )
                 return pending[6]["context"]
             if route.tool == "open_site":
-                require(not selected and url == self.bank.discovery_scope["root"])
-                identifier = None
+                require(not selected and url == discovery_scope["root"])
+                identifier: str | None = None
             else:
                 require(route.tool == "read_page")
-                identifier = selected.get("page_id")
+                identifier = cast(str, selected.get("page_id"))
                 require(isinstance(identifier, str) and len(identifier) == 24)
                 path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
                 raw = path.read_bytes()
@@ -621,7 +622,7 @@ class SessionV2:
         # identity/policy readers are never called on the worker mailbox thread.
         loop = asyncio.get_running_loop()
 
-        async def verify(method: str, args: dict[str, Any], owner: str) -> tuple[str, ...] | dict[str, Any] | None:
+        async def verify(method: str, args: dict[str, Any], owner: str) -> tuple[str | None, ...] | dict[str, Any] | None:
             if method == "read":
                 return self._authorize_selected(method, args)
             return self._authorize(args, owner)
@@ -1459,19 +1460,21 @@ class SessionV2:
 
         view = ReadView()
         if self.bank.discovery_scope is not None:
+            from shahab_mcp_core.authorization import ReadAuthorizationProvider
             from shahab_mcp_core.discovery import SiteDiscoveryAdapter
+            from shahab_mcp_core.profile import LoadedSiteProfile
 
             require(
                 tool in ("list_pages", "search")
                 or (tool == "read_page" and not registry.get("pages", args.get("page_id")))
             )
-            adapter = SiteDiscoveryAdapter(
-                registry.profile,
+            discovery_adapter = SiteDiscoveryAdapter(
+                cast(LoadedSiteProfile, registry.profile),
                 client=cast(SourceClient, object()),
                 registry=cast(PublicRegistry, view),
-                authorization_provider=object(),
+                authorization_provider=cast(ReadAuthorizationProvider, object()),
             )
-            expected = adapter.call(tool, args).model_dump(mode="json")
+            expected = discovery_adapter.call(tool, args).model_dump(mode="json")
             for key in ("status", "data", "freshness", "sources", "coverage", "warnings", "error"):
                 require(content.get(key) == expected[key])
             return

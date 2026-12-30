@@ -118,7 +118,7 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
     def alias_key(value):
         return " ".join(normalize("NFKC", value).replace("�", "?").replace("�", "?").split()).casefold()
 
-    require_unique = set()
+    require_unique: set[str] = set()
     for key, row in result.items():
         local = {alias_key(alias) for alias in (key, *row.discovery_aliases)}
         if local & require_unique:
