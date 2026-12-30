@@ -434,7 +434,9 @@ class SessionV2:
         self._selected_context = context
         return context
 
-    def _authorize(self, args: dict[str, Any], owner: str | None = None) -> tuple[str | None, ...] | dict[str, Any] | None:
+    def _authorize(
+        self, args: dict[str, Any], owner: str | None = None
+    ) -> tuple[str | None, ...] | dict[str, Any] | None:
         route = self.current
         if route is None:
             raise Denied("inactive")
@@ -622,7 +624,9 @@ class SessionV2:
         # identity/policy readers are never called on the worker mailbox thread.
         loop = asyncio.get_running_loop()
 
-        async def verify(method: str, args: dict[str, Any], owner: str) -> tuple[str | None, ...] | dict[str, Any] | None:
+        async def verify(
+            method: str, args: dict[str, Any], owner: str
+        ) -> tuple[str | None, ...] | dict[str, Any] | None:
             if method == "read":
                 return self._authorize_selected(method, args)
             return self._authorize(args, owner)
