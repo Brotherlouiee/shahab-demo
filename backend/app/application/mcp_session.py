@@ -443,8 +443,12 @@ class SessionV2:
         require(args["bank_id"] == route.bank)
         discovery_scope = getattr(self.bank, "discovery_scope", None)
         if discovery_scope is not None and self.bank.read_contract is None:
+            cors = args.get("browser_cors")
             require(
-                args["method"] == "GET"
+                (
+                    args["method"] == "GET"
+                    or (route.tool == "render_page" and args["method"] == "OPTIONS" and cors is not None)
+                )
                 and args["request_bytes"] == 0
                 and args["operation"] == self.runtime.get.authority.SEED
                 and self._catalog_arguments is not None
@@ -453,7 +457,21 @@ class SessionV2:
             selected = cast(dict[str, Any], self._catalog_arguments)
             url = args["exact_url"]
             if route.tool == "render_page":
+                from shahab_mcp_core.browser_render import cors_dispatch_headers
+
                 require(discovery_scope.get("browser_render") is not None)
+                if cors is not None:
+                    require(
+                        cors_dispatch_headers(
+                            discovery_scope["browser_render"],
+                            url,
+                            args["method"],
+                            cors,
+                            discovery_scope["root"],
+                            set(self.host.p["domains"]),
+                        )
+                        is not None
+                    )
                 browser_id = selected.get("page_id")
                 if browser_id is not None:
                     require(isinstance(browser_id, str) and len(browser_id) == 24)
@@ -472,6 +490,7 @@ class SessionV2:
                 # Resource target itself is separately validated against the
                 # signed exact browser policy by Host, including first-page identity.
                 return ("site_browser", route.bank, route.tool, browser_id, self.identifier.hex, self.calls)
+            require("browser_cors" not in args)
             pending = self.host.pending.get(owner)
             if (
                 pending
@@ -1437,6 +1456,7 @@ class SessionV2:
                     for i in responses
                     if reserves[i]["timestamp"] <= stamp <= settled[i]["timestamp"]
                     and reserves[i]["destination"] == sha256(final.encode()).hexdigest()
+                    and reserves[i]["method"] == obs.get("method")
                 ]
                 if not candidates:
                     continue
@@ -1445,10 +1465,15 @@ class SessionV2:
                     obs["freshness"] == "live"
                     and obs["cache_origin"] == "network"
                     and obs["tls_verification"] == "verified"
-                    and obs["method"] == "GET"
+                    and obs["method"] in ("GET", "OPTIONS")
                     and 200 <= obs["status_code"] < 300
                 )
                 i = candidates[0]
+                if obs["method"] == "OPTIONS":
+                    require(self.bank.discovery_scope is not None and "browser_cors_sha256" in reserves[i])
+                    require(not obs["redirect_chain"] and obs["network_attempts"] == 1)
+                if "browser_cors_sha256" in reserves[i]:
+                    require(reserves[i]["browser_cors_sha256"] == obs["request_sha256"])
                 chain = obs["redirect_chain"]
                 if chain:
                     require(isinstance(chain, list) and chain[0]["from_url"] == url and chain[-1]["to_url"] == final)
@@ -1525,6 +1550,8 @@ class SessionV2:
                 require(
                     row["bank_id"] == profile.site_id
                     and self._r1_key(row, "source_url", "source_sha256", "observed_at") in witnesses
+                    and witnesses[self._r1_key(row, "source_url", "source_sha256", "observed_at")].get("method")
+                    == "GET"
                 )
                 self._r1_raw(row["source_sha256"])
                 if row.get("evidence_status") == "rendered_link":
@@ -1542,6 +1569,10 @@ class SessionV2:
                     require(
                         self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
                         in witnesses
+                        and witnesses[
+                            self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+                        ].get("method")
+                        == "GET"
                     )
                     self._r1_raw(row["content_source_sha256"])
             return
@@ -1812,7 +1843,7 @@ class SessionV2:
         return failures
 
     def _verify_browser_projection(self, args: dict[str, Any], content: dict, before: int) -> None:
-        from shahab_mcp_core.browser_render import policy_allows
+        from shahab_mcp_core.browser_render import cors_rule, policy_allows
         from shahab_mcp_core.source import SourceClient
 
         scope = self.bank.discovery_scope
@@ -1849,6 +1880,9 @@ class SessionV2:
                     "document_navigation",
                     "failed_no_replay",
                     "not_authorized_resource",
+                    "browser_request_cancelled",
+                    "cors_preflight_not_authorized",
+                    "cors_get_not_authorized",
                 }
                 and entry["resource_type"]
                 in {
@@ -1903,8 +1937,11 @@ class SessionV2:
         }
         matched = set()
         for f in coverage.get("failures", []):
-            require(set(f) == {"url", "code", "status_code", "network_attempts", "response_body_bytes"})
+            fields = {"url", "code", "status_code", "network_attempts", "response_body_bytes"}
+            require(set(f) in (fields, fields | {"method"}) and f.get("method", "GET") in ("GET", "OPTIONS"))
             uri = SourceClient.canonical_url(f["url"])
+            if f.get("method", "GET") == "OPTIONS":
+                require(cors_rule(scope["browser_render"], uri, scope["root"], self.host.p["domains"]) is not None)
             require(
                 policy_allows(scope["browser_render"], uri, scope["root"], self.host.p["domains"])
                 or (self.calls, uri) in getattr(self.host, "browser_static_approved", set())
@@ -1918,6 +1955,8 @@ class SessionV2:
                     if i not in matched
                     and failed[i]["count"] == 0
                     and reserves[i]["destination"] == sha256(uri.encode()).hexdigest()
+                    and reserves[i]["method"] == f.get("method", "GET")
+                    and (f.get("method", "GET") != "OPTIONS" or "browser_cors_sha256" in reserves[i])
                 ]
                 require(len(candidates) == 1)
                 matched.add(candidates[0])

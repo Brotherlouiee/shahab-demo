@@ -230,6 +230,7 @@ class DiscoveryGenerationCheckpointTests(unittest.TestCase):
                 "observed_at": stamp.isoformat(),
                 "response_bytes": len(raw),
                 "bank_id": "fixture_site",
+                "method": "GET",
             }
             registry = PublicRegistry(loaded)
             row = registry.put(
@@ -314,6 +315,108 @@ class DiscoveryGenerationCheckpointTests(unittest.TestCase):
 
 
 class BrowserProjectionTests(unittest.TestCase):
+    def test_options_witness_is_bound_to_method_and_signed_request_not_registry_content(self):
+        from datetime import UTC, datetime
+
+        from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
+        from shahab_mcp_core.registry import PublicRegistry
+        from shahab_mcp_core.source import SourceClient
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            url = "https://example.test/"
+            api = "https://api.example.test/guide"
+            profile = SiteProfile(
+                site_id="fixture_site",
+                site_name="Fixture",
+                official_domains=["example.test", "api.example.test"],
+                base_url=url,
+                runtime=RuntimeConfig(evidence_dir="evidence", state_dir="state"),
+            )
+            loaded = LoadedSiteProfile(profile, root / "site.json", root)
+            bank = SimpleNamespace(discovery_scope={"root": url}, read_contract=None)
+            session = SessionV2(SimpleNamespace(), {}, bank, SimpleNamespace(parse=json.loads), root, lambda _: None)
+            session.folder = root
+            now = datetime.now(UTC)
+            binding = {"method": "OPTIONS", "origin": "https://example.test", "header_names": ["x-language"]}
+            request_sha = SourceClient.request_digest("OPTIONS", api, "*/*", browser_cors=binding)
+            digest = sha256(b"").hexdigest()
+            raw = root / "evidence" / "raw"
+            raw.mkdir(parents=True)
+            (raw / (digest + ".body")).write_bytes(b"")
+            obs = {
+                "requested_url": api,
+                "url": api,
+                "sha256": digest,
+                "observed_at": now.isoformat(),
+                "bank_id": "fixture_site",
+                "freshness": "live",
+                "cache_origin": "network",
+                "tls_verification": "verified",
+                "method": "OPTIONS",
+                "operation": "read_source",
+                "status_code": 204,
+                "redirect_chain": [],
+                "network_attempts": 1,
+                "response_bytes": 0,
+                "total_response_body_bytes": 0,
+                "request_sha256": request_sha,
+            }
+            meta = raw / (digest + ".json")
+            meta.write_text(json.dumps({"observations": [obs]}), encoding="utf8")
+            audit = root / "audit.jsonl"
+            reserves = {
+                "event": "reserved",
+                "index": 1,
+                "method": "OPTIONS",
+                "destination": sha256(api.encode()).hexdigest(),
+                "timestamp": now.timestamp() - 1,
+                "browser_cors_sha256": request_sha,
+            }
+            settle = {
+                "event": "settled",
+                "index": 1,
+                "outcome": "response",
+                "count": 0,
+                "timestamp": now.timestamp() + 1,
+            }
+
+            def write_audit():
+                audit.write_text("\n".join(json.dumps(x) for x in [reserves, settle]), encoding="utf8")
+
+            write_audit()
+            session.host = SimpleNamespace(loaded=loaded, p={"bank_id": "fixture_site"}, audit=audit, requests=1)
+            key = (api, digest, now.isoformat())
+            witness = session._r1_sources(0)
+            self.assertEqual(witness[key], obs)
+            reserves["browser_cors_sha256"] = "f" * 64
+            write_audit()
+            with self.assertRaises(Denied):
+                session._r1_sources(0)
+            reserves["browser_cors_sha256"] = request_sha
+            reserves["method"] = "GET"
+            write_audit()
+            with self.assertRaises(Denied):
+                session._r1_sources(0)
+            registry = PublicRegistry(loaded)
+            registry.put(
+                "pages",
+                "page",
+                url + "forged",
+                {
+                    "source_url": api,
+                    "source_sha256": digest,
+                    "observed_at": now.isoformat(),
+                    "evidence_status": "observed_link",
+                },
+                "page_id",
+            )
+            with self.assertRaises(Denied):
+                session._r1_check_registry(registry, witness)
+
     def test_verified_projection_and_failure_accounting_reject_tampering(self):
         from datetime import UTC, datetime, timedelta
 
@@ -349,7 +452,7 @@ class BrowserProjectionTests(unittest.TestCase):
             session.folder = root
             audit = root / "audit.jsonl"
             events = [
-                {"event": "reserved", "index": 1, "destination": sha256(api.encode()).hexdigest()},
+                {"event": "reserved", "index": 1, "method": "GET", "destination": sha256(api.encode()).hexdigest()},
                 {"event": "settled", "index": 1, "outcome": "http_error", "count": 0},
             ]
             audit.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
@@ -382,6 +485,16 @@ class BrowserProjectionTests(unittest.TestCase):
             }
             session._verify_browser_projection({"max_chars": 8}, content, 0)
             self.assertIn(digest, session.host.browser_projections)
+            content["coverage"]["failures"][0]["method"] = "OPTIONS"
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
+            events[0]["method"] = "OPTIONS"
+            audit.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
+            events[0]["method"] = "GET"
+            audit.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+            del content["coverage"]["failures"][0]["method"]
             content["data"]["text"] = "Forged!!"
             with self.assertRaises(Denied):
                 session._verify_browser_projection({"max_chars": 8}, content, 0)
@@ -395,6 +508,12 @@ class BrowserProjectionTests(unittest.TestCase):
                 {"url": url + "api/public", "resource_type": "Fetch", "reason": "credential_header", "count": 1}
             ]
             session._verify_browser_projection({"max_chars": 8}, content, 0)
+            content["coverage"]["denied_public_resources"][0]["reason"] = "browser_request_cancelled"
+            session._verify_browser_projection({"max_chars": 8}, content, 0)
+            content["coverage"]["denied_public_resources"][0]["reason"] = "unrecognized"
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
+            content["coverage"]["denied_public_resources"][0]["reason"] = "browser_request_cancelled"
             content["coverage"]["denied_public_resources"][0]["url"] = url + "private/secret"
             with self.assertRaises(Denied):
                 session._verify_browser_projection({"max_chars": 8}, content, 0)
