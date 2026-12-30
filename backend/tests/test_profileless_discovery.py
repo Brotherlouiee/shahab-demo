@@ -100,6 +100,45 @@ class DiscoveryIngressTests(unittest.TestCase):
         app.state.adviser_read = {"fixture_site": expired}
         self.assertEqual(available_discovery(app, self.identity), [])
 
+    def test_exact_post_discovery_scope_is_not_operational_bank(self):
+        row = self.binding()
+        bank = replace(
+            row.bank,
+            read_contract=b'{"operation":"branches"}',
+            seed="https://example.test/branches",
+            discovery_scope={
+                "root": "https://example.test/",
+                "mode": "reviewed_public_post",
+                "seed": "https://example.test/branches",
+            },
+        )
+        route = Route(
+            "fixture_site-public",
+            "fixture_site",
+            "branches",
+            "https://example.test/branches",
+            (),
+            "public-content",
+            "public-read",
+        )
+        row = replace(
+            row,
+            bank=bank,
+            accepted={route: 1},
+            policy=replace(
+                row.policy,
+                mcp_binding=bank.binding(),
+                routes=frozenset({route}),
+                published=frozenset({route}),
+                live_need=frozenset({route}),
+            ),
+        )
+        checked = published_bindings({"fixture_site": row})
+        app = SimpleNamespace(state=SimpleNamespace(adviser_read=checked, adviser_mcp_identity=self.identity))
+        self.assertEqual(available_banks(app, self.identity), [])
+        self.assertEqual(available_discovery(app, self.identity)[0]["mode"], "post")
+        self.assertFalse(available_discovery(app, self.identity)[0]["operational_bank_profile"])
+
     def test_ambiguous_names_rejected_instead_of_wrong_bank(self):
         with self.assertRaises(ValueError):
             published_bindings({"fixture_site": self.binding(), "another_site": self.binding("another_site")})
@@ -138,3 +177,119 @@ class DiscoveryIngressTests(unittest.TestCase):
         body.update(revision=3, discovery_scopes=[row])
         path.write_bytes(_management_bytes(dict(body=body, signature=key.sign(_management_bytes(body)).hex())))
         self.assertIsNone(manager.refresh())
+
+
+class DiscoveryGenerationCheckpointTests(unittest.TestCase):
+    def test_same_session_transfer_keeps_provenance_not_budget(self):
+        from datetime import UTC, datetime
+
+        from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
+        from shahab_mcp_core.registry import PublicRegistry
+
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            first, second = root / "first", root / "second"
+            first.mkdir()
+            second.mkdir()
+            url = "https://example.test/"
+            profile = SiteProfile(
+                site_id="fixture_site",
+                site_name="Fixture",
+                official_domains=["example.test"],
+                base_url=url,
+                runtime=RuntimeConfig(evidence_dir="evidence", state_dir="state"),
+            )
+            loaded = LoadedSiteProfile(profile, first / "bank.json", first)
+            raw = b"<a href='/real'>real</a>"
+            digest = sha256(raw).hexdigest()
+            stamp = datetime.now(UTC)
+            obs = {
+                "url": url,
+                "requested_url": url,
+                "sha256": digest,
+                "observed_at": stamp.isoformat(),
+                "response_bytes": len(raw),
+                "bank_id": "fixture_site",
+            }
+            registry = PublicRegistry(loaded)
+            row = registry.put(
+                "pages",
+                "page",
+                "https://example.test/real",
+                {
+                    "source_url": url,
+                    "source_sha256": digest,
+                    "observed_at": stamp.isoformat(),
+                    "evidence_status": "observed_link",
+                },
+                "page_id",
+            )
+            raw_dir = first / "evidence" / "raw"
+            raw_dir.mkdir(parents=True)
+            (raw_dir / (digest + ".body")).write_bytes(raw)
+            (raw_dir / (digest + ".json")).write_text(json.dumps({"observations": [obs]}), encoding="utf-8")
+            audit = first / "audit.jsonl"
+            audit.write_text(
+                "\n".join(
+                    json.dumps(e)
+                    for e in [
+                        {
+                            "event": "reserved",
+                            "index": 1,
+                            "destination": sha256(url.encode()).hexdigest(),
+                            "timestamp": stamp.timestamp() - 0.1,
+                        },
+                        {
+                            "event": "settled",
+                            "index": 1,
+                            "outcome": "response",
+                            "count": len(raw),
+                            "timestamp": stamp.timestamp() + 0.1,
+                        },
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            scope = SimpleNamespace()
+            bank = SimpleNamespace(discovery_scope={"root": url}, read_contract=None)
+            runtime = SimpleNamespace(parse=json.loads)
+            session = SessionV2(scope, {}, bank, runtime, root, lambda _: None)
+            old_run = session.identifier.hex
+            session.folder = first
+            session.host = SimpleNamespace(
+                loaded=loaded,
+                p={"bank_id": "fixture_site"},
+                active={},
+                reserved=0,
+                audit=audit,
+                discovery_history={},
+                requests=1,
+            )
+            session._r1_state_pin = session._r1_registry_pin()
+            key = (url, digest, stamp.isoformat())
+            session._r1_witnesses = {key: obs}
+            snapshot = session._capture_discovery_checkpoint()
+            self.assertEqual(snapshot["history"][key]["source_run"], old_run)
+            new_loaded = LoadedSiteProfile(profile, second / "bank.json", second)
+            session.folder = second
+            session.host = SimpleNamespace(
+                loaded=new_loaded,
+                p={"bank_id": "fixture_site"},
+                active={},
+                reserved=0,
+                requests=0,
+                discovery_history={},
+                log=lambda *a, **k: None,
+            )
+            session._r1_state_pin = None
+            session._r1_witnesses = {}
+            session._restore_discovery_checkpoint(snapshot)
+            self.assertEqual(PublicRegistry(new_loaded).get("pages", row["page_id"]), row)
+            self.assertEqual(session.host.discovery_history[key]["source_run"], old_run)
+            self.assertEqual(session._r1_witnesses[key], obs)
+            self.assertEqual(session.host.requests, 0)
+            self.assertEqual(session.host.reserved, 0)
+            self.assertEqual(session.cost, 0)
+            self.assertEqual(session.calls, 0)

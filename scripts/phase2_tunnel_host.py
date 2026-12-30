@@ -931,7 +931,11 @@ def main() -> int:
                 "transport_timeout_seconds",
                 "connect_timeout_seconds",
             }
-            if set(row) != fields or not isinstance(row["approval_ref"], str) or not row["approval_ref"].strip():
+            if (
+                set(row) not in (fields, fields | {"reviewed_api_gets"}, fields | {"reviewed_post"})
+                or not isinstance(row["approval_ref"], str)
+                or not row["approval_ref"].strip()
+            ):
                 raise ValueError("invalid signed discovery authority")
             limits = row["limits"]
             if not c02_limits_valid(limits) or not c02_assessment_valid(row["assessment"]):
@@ -955,6 +959,18 @@ def main() -> int:
             root = SourceClient.canonical_url(row["entry_url"])
             if root != row["entry_url"]:
                 raise ValueError("noncanonical discovery entry")
+            from shahab_mcp_core.discovery import _safe_observation
+
+            reviewed_api_gets = row.get("reviewed_api_gets", [])
+            if (
+                not isinstance(reviewed_api_gets, list)
+                or any(
+                    not isinstance(u, str) or _safe_observation(u, root, set(domains)) != (u, True)
+                    for u in reviewed_api_gets
+                )
+                or len(set(reviewed_api_gets)) != len(reviewed_api_gets)
+            ):
+                raise ValueError("invalid exact reviewed public GET contract")
             private = Path(row["private"])
             if (
                 not private.is_absolute()
@@ -988,8 +1004,41 @@ def main() -> int:
             )
             if cfg.timeout_seconds >= limits["generation_seconds"] or cfg.connect_timeout_seconds > cfg.timeout_seconds:
                 raise ValueError("invalid existing transport deadline relationship")
+            reviewed_post = row.get("reviewed_post")
+            post_rule = None
+            seed = None
+            if reviewed_post is not None:
+                from shahab_mcp_core.read_flow import validate_rule
+
+                if not isinstance(reviewed_post, dict) or set(reviewed_post) != {"seed", "contract"}:
+                    raise ValueError("invalid transient public POST review")
+                seed = reviewed_post["seed"]
+                post_rule = reviewed_post["contract"]
+                if (
+                    not isinstance(seed, str)
+                    or _safe_observation(seed, root, set(domains)) != (seed, True)
+                    or not isinstance(post_rule, dict)
+                    or post_rule.get("effect") != "public_read_only"
+                    or not isinstance(post_rule.get("evidence"), str)
+                    or not post_rule["evidence"].strip()
+                    or post_rule["evidence"] == "synthetic-search-reviewed"
+                    or not post_rule.get("steps")
+                    or post_rule["steps"][-1].get("method") != "POST"
+                ):
+                    raise ValueError("unreviewed or out-of-scope transient public POST")
+                rule_expires = datetime.fromisoformat(post_rule["expires"])
+                if rule_expires.utcoffset() is None or rule_expires != expires:
+                    raise ValueError("transient read lifetime must match signed scope")
+                validate_rule(post_rule, domains, limits["per_response_bytes"])
+                runtime.get.runner.selection(post_rule)
             profile = SiteProfile(
-                site_id=row["site_id"], site_name=row["site_name"], base_url=root, official_domains=domains, runtime=cfg
+                site_id=row["site_id"],
+                site_name=row["site_name"],
+                base_url=root,
+                official_domains=domains,
+                runtime=cfg,
+                source_routes={"public_form": [seed]} if post_rule is not None else {},
+                read_contracts={post_rule["operation"]: post_rule["contract"]} if post_rule is not None else {},
             )
             raw = _management_bytes(profile.model_dump(mode="json"))
             assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
@@ -1006,14 +1055,40 @@ def main() -> int:
                 c02_assessment_sha256=assessment,
                 request_policy=request_policy,
                 publication_digest=digest,
-                discovery_scope={"root": root, "mode": "observed_public_get"},
+                read_contract=_management_bytes(post_rule) if post_rule is not None else None,
+                seed=seed,
+                discovery_scope=(
+                    {"root": root, "mode": "reviewed_public_post", "seed": seed}
+                    if post_rule is not None
+                    else {
+                        "root": root,
+                        "mode": "observed_public_get",
+                        **({"reviewed_api_gets": reviewed_api_gets} if reviewed_api_gets else {}),
+                    }
+                ),
             )
             bank_id = profile.site_id
             domain = bank_id + "-public"
-            routes = frozenset(
-                Route(domain, bank_id, name, root, (), "public-content", "public-read")
-                for name in runtime.DISCOVERY_SPECS
-            )
+            if post_rule is None:
+                routes = frozenset(
+                    Route(domain, bank_id, name, root, (), "public-content", "public-read")
+                    for name in runtime.DISCOVERY_SPECS
+                )
+            else:
+                selection = runtime.get.runner.selection(post_rule)
+                routes = frozenset(
+                    {
+                        Route(
+                            domain,
+                            bank_id,
+                            post_rule["operation"],
+                            post_rule["steps"][-1]["url"],
+                            tuple(sorted(selection.items())),
+                            "public-content",
+                            "public-read",
+                        )
+                    }
+                )
             remaining = min(access.remaining(token), int((expires - now).total_seconds()))
             policy = _c02_policy(
                 bank, routes, actor_id, tenant, remaining, monotonic_ns(), domain, publication_scope=True

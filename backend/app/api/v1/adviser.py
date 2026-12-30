@@ -105,7 +105,11 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             or bool(binding.discovery_aliases) != (binding.bank.discovery_scope is not None)
             or (
                 binding.bank.discovery_scope is not None
-                and (not binding.issue_request or binding.bank.read_contract is not None)
+                and (
+                    not binding.issue_request
+                    or (binding.bank.discovery_scope.get("mode") == "reviewed_public_post")
+                    != (binding.bank.read_contract is not None)
+                )
             )
         ):
             raise ValueError("inconsistent adviser publication binding")
@@ -199,6 +203,7 @@ def available_discovery(app: Any, identity: "LocalAdviserIdentity") -> list[dict
                     site_id=site,
                     aliases=list(binding.discovery_aliases),
                     entry_url=binding.bank.discovery_scope["root"],
+                    mode="post" if binding.bank.read_contract is not None else "get",
                     tools=tools,
                     operational_bank_profile=False,
                 )

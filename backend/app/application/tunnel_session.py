@@ -924,7 +924,11 @@ class AdviserTunnel:
                         "generation_transition": {
                             "from": generation_before,
                             "to": generation_after,
-                            "context": "Rediscover generation-local identifiers if needed.",
+                            "context": (
+                                "Verified discovery identifiers retained; new reads need current authority."
+                                if getattr(getattr(read.session, "bank", None), "discovery_scope", None) is not None
+                                else "Rediscover generation-local identifiers if needed."
+                            ),
                         }
                     }
                     if generation_after != generation_before

@@ -443,7 +443,7 @@ class SessionV2:
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
         discovery_scope = getattr(self.bank, "discovery_scope", None)
-        if discovery_scope is not None:
+        if discovery_scope is not None and self.bank.read_contract is None:
             require(
                 args["method"] == "GET"
                 and args["request_bytes"] == 0
@@ -682,7 +682,8 @@ class SessionV2:
         for route in routes:
             require(
                 route.bank == first.bank == profile["site_id" if bank.discovery_scope is not None else "bank_id"]
-                and route.tool in (get.DISCOVERY if bank.discovery_scope is not None else get.STANDARD)
+                and route.tool
+                in (get.DISCOVERY if bank.discovery_scope is not None and bank.read_contract is None else get.STANDARD)
             )
             require(len(route.arguments) == len(dict(route.arguments)))
             remaining = self._check(route)
@@ -818,9 +819,13 @@ class SessionV2:
             replay=[],
         )
         if bank.discovery_scope is not None:
+            require(not (bank.catalog or bank.catalog_scopes or bank.selected_scopes or bank.redirects))
             require(
-                not (
-                    bank.read_contract or bank.catalog or bank.catalog_scopes or bank.selected_scopes or bank.redirects
+                (bank.read_contract is None and bank.discovery_scope["mode"] == "observed_public_get")
+                or (
+                    bank.read_contract is not None
+                    and bank.discovery_scope["mode"] == "reviewed_public_post"
+                    and bank.seed == bank.discovery_scope["seed"]
                 )
             )
             doc["discovery_scope"] = dict(bank.discovery_scope)
@@ -1011,8 +1016,10 @@ class SessionV2:
             raise Denied("protocol")
         return result
 
-    async def _start(self, folder: Path) -> None:
+    async def _start(self, folder: Path, discovery_checkpoint: dict[str, Any] | None = None) -> None:
         self.host, pins = self._issue(folder)
+        if discovery_checkpoint is not None:
+            self._restore_discovery_checkpoint(discovery_checkpoint)
         launcher = self.runtime.launcher
         mailbox = self.host.channel()
         native = self.host.resource_runtime
@@ -1147,14 +1154,18 @@ class SessionV2:
             # Do not reject an otherwise valid selected call on that basis.
             require(preferred_window is not None)
             return
+        discovery_checkpoint = self._capture_discovery_checkpoint()
+        previous_temp = self._temp
         await self._settle(renewing=True)
+        if discovery_checkpoint is not None:
+            require(not self.failed)
         # A Host's real deadline can precede the scope clock by rounding. Once
         # settled, retire that generation explicitly; the original request's
         # absolute authority and cumulative ledgers remain unchanged.
         self._authority(route)
         self.scope.retire_generation()
-        if self._temp is not None:
-            self._temp.cleanup()
+        if previous_temp is not None and discovery_checkpoint is None:
+            previous_temp.cleanup()
         self.child = self.host = self.job = None
         self.folder = None
         self._temp = tempfile.TemporaryDirectory(dir=self.private, prefix="r02-")
@@ -1163,11 +1174,17 @@ class SessionV2:
             bank_remaining = self._bank_remaining()
             require(bank_remaining > 0)
             async with asyncio.timeout(bank_remaining):
-                await self._start(self.folder)
+                if discovery_checkpoint is None:
+                    await self._start(self.folder)
+                else:
+                    await self._start(self.folder, discovery_checkpoint)
             self._check(route)
         except BaseException:
             self.failed = True
             raise
+        finally:
+            if discovery_checkpoint is not None and previous_temp is not None:
+                previous_temp.cleanup()
 
     async def __aenter__(self) -> "SessionV2":
         require(not self.started and not self.closed and not self.cancelled.is_set())
@@ -1191,7 +1208,12 @@ class SessionV2:
     # A GET generation is issued with a fresh private state/evidence directory
     # and pinned worker. These are transient witness checks, not a second registry.
     def tool_specs(self):
-        return self.runtime.DISCOVERY_SPECS if self.bank.discovery_scope is not None else self.runtime.SPECS
+        if self.bank.discovery_scope is not None:
+            if self.bank.read_contract is not None:
+                operation = self.runtime.parse(self.bank.read_contract)["operation"]
+                return {operation: self.runtime.SPECS[operation]}
+            return self.runtime.DISCOVERY_SPECS
+        return self.runtime.SPECS
 
     def _r1_standard_get(self, route: Route) -> bool:
         standard = getattr(
@@ -1224,6 +1246,107 @@ class SessionV2:
         )
         require(sha256(body.read_bytes()).hexdigest() == digest)
         return body, self.runtime.parse(meta.read_bytes())
+
+    def _capture_discovery_checkpoint(self) -> dict[str, Any] | None:
+        """Capture only already accepted public observation provenance from this logical session.
+
+        A generation is still independently settled. The next worker receives no
+        old request grant, budget, cookie jar, cache, or unfinished operation.
+        """
+        if self.bank.discovery_scope is None or self.bank.read_contract is not None or self._r1_state_pin is None:
+            return None
+        from shahab_mcp_core.registry import PublicRegistry
+        from shahab_mcp_core.source import SourceClient
+
+        require(not self.failed and self.current is None and not self.host.active and not self.host.reserved)
+        require(self._r1_registry_pin() == self._r1_state_pin)
+        registry = PublicRegistry(self.host.loaded)
+        self._r1_check_registry(registry, self._r1_witnesses)
+        state = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+        raw: dict[str, dict[str, Any]] = {}
+        # The existing acceptance path has bound these observations to actual
+        # settled responses; reconstruct the exact earlier reservation window.
+        events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+        reserves = {e["index"]: e for e in events if e["event"] == "reserved"}
+        settled = {e["index"]: e for e in events if e["event"] == "settled" and e["outcome"] == "response"}
+        historical = dict(self.host.discovery_history)
+        for key, obs in self._r1_witnesses.items():
+            parent, digest, stamp_text = key
+            if digest not in raw:
+                body, _ = self._r1_raw(digest)
+                meta = body.with_suffix(".json")
+                raw[digest] = {"body": body, "meta": meta, "meta_sha": sha256(meta.read_bytes()).hexdigest()}
+            if parent != SourceClient.canonical_url(obs["url"]) or key in historical:
+                continue
+            stamp = datetime.fromisoformat(stamp_text)
+            require(stamp.tzinfo is not None)
+            candidates = [
+                i
+                for i, end in settled.items()
+                if i in reserves
+                and reserves[i]["destination"] == sha256(parent.encode()).hexdigest()
+                and reserves[i]["timestamp"] <= stamp.timestamp() <= end["timestamp"]
+                and end["count"] == obs["response_bytes"]
+            ]
+            require(len(candidates) == 1)
+            i = candidates[0]
+            historical[key] = dict(
+                index=i,
+                count=obs["response_bytes"],
+                started=reserves[i]["timestamp"],
+                ended=settled[i]["timestamp"],
+                source_run=self.identifier.hex,
+            )
+        require(
+            all(
+                self._r1_key(row, "source_url", "source_sha256", "observed_at") in historical
+                for row in registry.values("pages")
+            )
+        )
+        return dict(
+            site=self.host.p["bank_id"],
+            state=state,
+            pin=self._r1_state_pin,
+            raw=raw,
+            witnesses=dict(self._r1_witnesses),
+            history=historical,
+            source_run=self.identifier.hex,
+        )
+
+    def _restore_discovery_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Move verified knowledge, never authority, into the sole new worker generation."""
+        from shahab_mcp_core.registry import PublicRegistry
+
+        require(self.bank.discovery_scope is not None and checkpoint["site"] == self.host.p["bank_id"])
+        require(not self.host.requests and not self.host.active and not self.host.reserved)
+        cfg = self.host.loaded.profile.runtime
+        state = self._r1_path(cfg.state_dir, "public-catalog.json")
+        raw_root = self._r1_path(cfg.evidence_dir, "raw")
+        require(not state.exists() and not raw_root.exists())
+        state.parent.mkdir(parents=True, exist_ok=True)
+        raw_root.mkdir(parents=True, exist_ok=True)
+        restored_state = checkpoint["state"].read_bytes()
+        require(sha256(restored_state).hexdigest() == checkpoint["pin"])
+        for digest, paths in checkpoint["raw"].items():
+            require(all(p.resolve() == p and not p.is_symlink() for p in (paths["body"], paths["meta"])))
+            body, meta = paths["body"].read_bytes(), paths["meta"].read_bytes()
+            require(sha256(body).hexdigest() == digest and sha256(meta).hexdigest() == paths["meta_sha"])
+            with (raw_root / (digest + ".body")).open("xb") as stream:
+                stream.write(body)
+            with (raw_root / (digest + ".json")).open("xb") as stream:
+                stream.write(meta)
+        with state.open("xb") as stream:
+            stream.write(restored_state)
+        self._r1_state_pin = checkpoint["pin"]
+        self._r1_witnesses = checkpoint["witnesses"]
+        self.host.discovery_history = checkpoint["history"]
+        self._r1_check_registry(PublicRegistry(self.host.loaded), self._r1_witnesses)
+        self.host.log(
+            "discovery_observations_restored",
+            previous_run=checkpoint["source_run"],
+            observations=len(self._r1_witnesses),
+            network_dispatches=0,
+        )
 
     def _r1_sources(self, before: int) -> dict[tuple[str, str, str], dict[str, Any]]:
         """Bind actual GET observations to this generation's Host reservations.
@@ -1946,7 +2069,13 @@ class SessionV2:
             route = choices[0]
             args = arguments
             policy, _ = self._authority(route)
-            specs = getattr(self.runtime, "DISCOVERY_SPECS" if self.bank.discovery_scope is not None else "SPECS", None)
+            specs = getattr(
+                self.runtime,
+                "DISCOVERY_SPECS"
+                if self.bank.discovery_scope is not None and self.bank.read_contract is None
+                else "SPECS",
+                None,
+            )
             spec = specs.get(route.tool) if isinstance(specs, dict) else None
             if spec is None:
                 require(dict(route.arguments) == args)
