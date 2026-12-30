@@ -440,13 +440,23 @@ class SessionV2:
             raise Denied("inactive")
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
-        if self.bank.discovery_scope is not None:
+        if getattr(self.bank,"discovery_scope",None) is not None:
             require(args["method"] == "GET" and args["request_bytes"] == 0
                     and args["operation"] == self.runtime.get.authority.SEED
                     and self._catalog_arguments is not None
                     and 0 < args["deadline_seconds"] <= remaining / 1e9)
             selected = self._catalog_arguments
             url = args["exact_url"]
+            pending=self.host.pending.get(owner)
+            if (pending and len(pending)==7 and isinstance(pending[6],dict)
+                    and pending[6].get("kind")=="catalog_redirect"
+                    and pending[6].get("discovery_hops",0)>0):
+                require(pending[:4]==(args["operation"],url,"GET",0)
+                        and pending[6]["source_token"] is None
+                        and pending[6]["context"][0:3]==("site_discovery",route.bank,route.tool)
+                        and pending[6]["context"][4]==self.identifier.hex
+                        and pending[6]["context"][3]==selected.get("page_id"))
+                return pending[6]["context"]
             if route.tool == "open_site":
                 require(not selected and url == self.bank.discovery_scope["root"])
                 identifier = None
@@ -696,7 +706,8 @@ class SessionV2:
                 approved_hops.append(dict(hop))
         cfg.update(
             cache_ttl_seconds=0,
-            max_redirects=cfg.get("max_redirects", 0) if approved_hops else 0,
+            max_redirects=(bank.c02_limits["max_redirects"] if bank.discovery_scope is not None and bank.c02_limits is not None
+                           else cfg.get("max_redirects", 0) if approved_hops else 0),
             state_dir="state",
             evidence_dir="evidence",
         )
@@ -1264,10 +1275,10 @@ class SessionV2:
                             == reserves[index]["destination"]
                             == h2
                             and evidence["http_status"] == authorized[prev]["http_status"] == hop["status_code"]
-                            and any(
+                            and (self.bank.discovery_scope is not None or any(
                                 x == {"from": a, "to": b, "status": hop["status_code"]}
                                 for x in self.host.p["redirects"]
-                            )
+                            ))
                         )
                         matched_hops.add(index)
                         counted += settled[prev]["count"]

@@ -909,7 +909,7 @@ def main() -> int:
             if set(row)!=fields or not isinstance(row["approval_ref"],str) or not row["approval_ref"].strip():
                 raise ValueError("invalid signed discovery authority")
             limits=row["limits"]
-            if not c02_limits_valid(limits) or not c02_assessment_valid(row["assessment"]) or limits["max_redirects"]:
+            if not c02_limits_valid(limits) or not c02_assessment_valid(row["assessment"]):
                 raise ValueError("invalid evaluated discovery read policy")
             request_policy=reviewed_request_policy(row["request_policy"],limits)
             domains=row["domains"]
@@ -937,7 +937,7 @@ def main() -> int:
             if row["artifact"]!=artifact or row["code"]!=code or row["backend_app_sha256"]!=_backend_app_digest():
                 raise ValueError("discovery scope deployment identity mismatch")
             runtime.get.runner.verify(**artifact)
-            cfg=RuntimeConfig(cache_ttl_seconds=0,max_response_bytes=limits["per_response_bytes"],max_redirects=0,
+            cfg=RuntimeConfig(cache_ttl_seconds=0,max_response_bytes=limits["per_response_bytes"],max_redirects=limits["max_redirects"],
                               timeout_seconds=row["transport_timeout_seconds"],connect_timeout_seconds=row["connect_timeout_seconds"])
             if cfg.timeout_seconds>=limits["generation_seconds"] or cfg.connect_timeout_seconds>cfg.timeout_seconds:
                 raise ValueError("invalid existing transport deadline relationship")
