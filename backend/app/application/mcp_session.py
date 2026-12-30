@@ -460,18 +460,6 @@ class SessionV2:
                 from shahab_mcp_core.browser_render import cors_dispatch_headers
 
                 require(discovery_scope.get("browser_render") is not None)
-                if cors is not None:
-                    require(
-                        cors_dispatch_headers(
-                            discovery_scope["browser_render"],
-                            url,
-                            args["method"],
-                            cors,
-                            discovery_scope["root"],
-                            set(self.host.p["domains"]),
-                        )
-                        is not None
-                    )
                 browser_id = selected.get("page_id")
                 if browser_id is not None:
                     require(isinstance(browser_id, str) and len(browser_id) == 24)
@@ -489,7 +477,27 @@ class SessionV2:
                     )
                 # Resource target itself is separately validated against the
                 # signed exact browser policy by Host, including first-page identity.
-                return ("site_browser", route.bank, route.tool, browser_id, self.identifier.hex, self.calls)
+                context = ("site_browser", route.bank, route.tool, browser_id, self.identifier.hex, self.calls)
+                if cors is not None:
+                    require(isinstance(cors, dict))
+                    public_source = (
+                        self.host.browser_public_client_source(owner, context, cors)
+                        if "public_client_source" in cors
+                        else None
+                    )
+                    require(
+                        cors_dispatch_headers(
+                            discovery_scope["browser_render"],
+                            url,
+                            args["method"],
+                            cors,
+                            discovery_scope["root"],
+                            set(self.host.p["domains"]),
+                            public_source,
+                        )
+                        is not None
+                    )
+                return context
             require("browser_cors" not in args)
             pending = self.host.pending.get(owner)
             if (

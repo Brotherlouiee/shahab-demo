@@ -315,6 +315,97 @@ class DiscoveryGenerationCheckpointTests(unittest.TestCase):
 
 
 class BrowserProjectionTests(unittest.TestCase):
+    def test_backend_public_client_authority_requires_current_host_provenance(self):
+        from datetime import UTC, datetime, timedelta
+        from unittest.mock import patch
+
+        from shahab_mcp_core.browser_render import validate_browser_policy
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            url = "https://example.test/"
+            api = "https://api.example.test/guide"
+            config = url + "bootstrap.json"
+            domains = ["example.test", "api.example.test"]
+            now = datetime.now(UTC)
+            policy = {
+                "engine": "chromium_cdp_mediated",
+                "executable": str(root / "chrome"),
+                "sha256": "a" * 64,
+                "approved_at": (now - timedelta(seconds=1)).isoformat(),
+                "expires_at": (now + timedelta(minutes=2)).isoformat(),
+                "resources": [
+                    {"url": url, "query": "exact"},
+                    {"url": config, "query": "exact"},
+                    {"url": api, "query": "exact"},
+                ],
+                "cors_rules": [
+                    {
+                        "url": api,
+                        "query": "exact",
+                        "origin": "https://example.test",
+                        "header_names": ["apikey", "x-language"],
+                        "get_headers": {"x-language": "fa"},
+                        "public_client": {"source_url": config, "fields": {"apikey": ["projectId"]}},
+                    }
+                ],
+            }
+            validate_browser_policy(policy, url, set(domains))
+            bank = SimpleNamespace(discovery_scope={"root": url, "browser_render": policy}, read_contract=None)
+            runtime = SimpleNamespace(get=SimpleNamespace(authority=SimpleNamespace(SEED="read_source")))
+            session = SessionV2(SimpleNamespace(), {}, bank, runtime, root, lambda _: None)
+            session.current = Route(
+                "fixture-public", "fixture", "render_page", url, (), "public-content", "public-read"
+            )
+            session._catalog_arguments = {}
+            session.calls = 1
+            raw = b'{"projectId":"fixture-public-app"}'
+            binding = {
+                "method": "GET",
+                "origin": "https://example.test",
+                "headers": {"x-language": "fa"},
+                "public_client_source": {"url": config, "sha256": sha256(raw).hexdigest()},
+            }
+
+            def resolve(owner, context, b):
+                if owner == "worker" and context[-1] == 1 and b == binding:
+                    return raw
+                return None
+
+            session.host = SimpleNamespace(p={"domains": domains}, browser_public_client_source=resolve)
+            args = {
+                "bank_id": "fixture",
+                "operation": "read_source",
+                "exact_url": api,
+                "method": "GET",
+                "request_bytes": 0,
+                "max_response_bytes": 1000,
+                "deadline_seconds": 1,
+                "browser_cors": binding,
+            }
+            with patch.object(session, "_check", return_value=10_000_000_000):
+                ctx = session._authorize(args, "worker")
+                self.assertEqual(ctx[0], "site_browser")
+                self.assertEqual(ctx[-1], 1)
+                with self.assertRaises(Denied):
+                    session._authorize(args, "wrong-worker")
+                with self.assertRaises(Denied):
+                    session._authorize(
+                        {
+                            **args,
+                            "browser_cors": {**binding, "public_client_source": {"url": config, "sha256": "b" * 64}},
+                        },
+                        "worker",
+                    )
+                with self.assertRaises(Denied):
+                    session._authorize({**args, "method": "POST"}, "worker")
+                session.calls = 2
+                with self.assertRaises(Denied):
+                    session._authorize(args, "worker")
+
     def test_options_witness_is_bound_to_method_and_signed_request_not_registry_content(self):
         from datetime import UTC, datetime
 
