@@ -46,6 +46,8 @@ class AdviserRead:
     # Explicit, verified reusable publications can issue a fresh retrieval.
     # This is server-owned; no proposal can carry a policy or budget.
     issue_request: Callable[[str, str], tuple[PublishedBank, ReadPolicyV1]] | None = None
+    # Signed names/official seed are admission aliases only; no bank profile publication.
+    discovery_aliases: tuple[str, ...] = ()
 
 
 def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | None, bank: str) -> AdviserRead | None:
@@ -56,6 +58,19 @@ def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | Non
         binding = installed.get(bank)
         if isinstance(binding, AdviserRead):
             return binding
+        # Alias lookup applies only to independently signed discovery scopes.
+        from unicodedata import normalize
+
+        def name(value):
+            return " ".join(normalize("NFKC", value).replace("�", "?").replace("�", "?").split()).casefold()
+
+        matches = [
+            row
+            for row in installed.values()
+            if row.bank.discovery_scope is not None
+            and any(name(alias) == name(bank) for alias in row.discovery_aliases)
+        ]
+        return matches[0] if len(matches) == 1 else None
     return None
 
 
@@ -69,7 +84,7 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             raise ValueError("invalid adviser publication")
         profile = json.loads(binding.bank.profile)
         if (
-            profile.get("bank_id") != bank
+            profile.get("site_id" if binding.bank.discovery_scope is not None else "bank_id") != bank
             or not binding.accepted
             or sha256(binding.bank.profile).hexdigest() != binding.bank.profile_digest
             or any(r.bank != bank for r in binding.accepted)
@@ -87,11 +102,35 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             or (binding.bank.publication_digest is not None) != (binding.bank.request_policy is not None)
             or (binding.issue_request is not None and binding.publication_claim is not None)
             or binding.bank.publication_identity is not None
+            or bool(binding.discovery_aliases) != (binding.bank.discovery_scope is not None)
+            or (
+                binding.bank.discovery_scope is not None
+                and (
+                    not binding.issue_request
+                    or profile.get("configured_gets", [])
+                    != binding.bank.discovery_scope.get("reviewed_configured_gets", [])
+                    or (binding.bank.read_contract is not None and bool(profile.get("configured_gets")))
+                    or (binding.bank.discovery_scope.get("mode") == "reviewed_public_post")
+                    != (binding.bank.read_contract is not None)
+                )
+            )
         ):
             raise ValueError("inconsistent adviser publication binding")
         runtime = binding.runtime
         artifact = dict(binding.bank.artifact)
         result[bank] = binding
+    # A name/URL can never silently select the wrong source.
+    from unicodedata import normalize
+
+    def alias_key(value):
+        return " ".join(normalize("NFKC", value).replace("�", "?").replace("�", "?").split()).casefold()
+
+    require_unique: set[str] = set()
+    for key, row in result.items():
+        local = {alias_key(alias) for alias in (key, *row.discovery_aliases)}
+        if local & require_unique:
+            raise ValueError("ambiguous discovery alias")
+        require_unique |= local
     return result
 
 
@@ -108,6 +147,8 @@ def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str
     now = monotonic_ns()
     rows = []
     for bank, binding in sorted(installed.items()):
+        if binding.bank.discovery_scope is not None:
+            continue
         policy = binding.policy
         if (
             (
@@ -131,6 +172,43 @@ def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str
                     profile_digest=binding.bank.profile_digest,
                     mode="get" if binding.bank.read_contract is None else "post",
                     tools=tools,
+                )
+            )
+    return rows
+
+
+def available_discovery(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str, object]]:
+    """Authorized discovery targets are not members of available_banks."""
+    if (
+        getattr(app.state, "adviser_mcp_identity", None) is not identity
+        or identity.access.actor(identity.token) != identity.actor.account_id
+    ):
+        return []
+    installed = app.state.adviser_read
+    if not isinstance(installed, Mapping):
+        return []
+    now = monotonic_ns()
+    rows = []
+    for site, binding in sorted(installed.items()):
+        policy = binding.policy
+        if (
+            binding.bank.discovery_scope is None
+            or policy.actor != identity.actor.account_id
+            or not (policy.execution_allowed and policy.plan_entitled and policy.source_permitted)
+            or now >= min(policy.consent_until, policy.authority_until)
+            or policy.mcp_binding != binding.bank.binding()
+        ):
+            continue
+        tools = sorted({r.tool for r in set(binding.accepted) & policy.routes & policy.live_need & policy.published})
+        if tools:
+            rows.append(
+                dict(
+                    site_id=site,
+                    aliases=list(binding.discovery_aliases),
+                    entry_url=binding.bank.discovery_scope["root"],
+                    mode="post" if binding.bank.read_contract is not None else "get",
+                    tools=tools,
+                    operational_bank_profile=False,
                 )
             )
     return rows
@@ -181,6 +259,7 @@ def prepare_public_read(
     # check, including reserve. Never switch deployments during a retrieval.
     scoped_policy = binding.policy
     session_bank = binding.bank
+    canonical_bank = next(iter(binding.accepted)).bank
 
     def current(account_id: UUID) -> ReadPolicyV1 | None:
         live = select_adviser_read(app.state.adviser_read, proposal.bank)
@@ -204,7 +283,7 @@ def prepare_public_read(
         if (
             binding.issue_request is None
             or binding.publication_claim is not None
-            or tunnel.bank_busy(proposal.bank)
+            or tunnel.bank_busy(canonical_bank)
             or access.actor(token) != actor.account_id
             or not policy.execution_allowed
             or not policy.plan_entitled
@@ -273,7 +352,7 @@ def prepare_public_read(
             raise forbidden
         scoped_policy = policy = issued
     eligible = policy.routes & policy.live_need & policy.published
-    accepted = {r: price for r, price in binding.accepted.items() if r in eligible and r.bank == proposal.bank}
+    accepted = {r: price for r, price in binding.accepted.items() if r in eligible and r.bank == canonical_bank}
     if not accepted:
         raise forbidden
     if proposal.delivery_limit is not None or proposal.continuation is not None:

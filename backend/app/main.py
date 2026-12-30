@@ -26,6 +26,7 @@ from .api.v1.adviser import (
     AdviserRead,
     LocalAdviserIdentity,
     available_banks,
+    available_discovery,
     published_bindings,
     submit_local_question,
 )
@@ -86,6 +87,7 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
             if isinstance(identity, LocalAdviserIdentity) and app.state.settings.environment is AppEnvironment.LOCAL:
                 if bindings is not None:
                     tunnel.bank_inventory = lambda: available_banks(app, identity)
+                    tunnel.discovery_inventory = lambda: available_discovery(app, identity)
 
                 async def submit_question(
                     question: str, bank: str, delivery_limit: int | None = None, continuation: str | None = None
@@ -208,7 +210,7 @@ def create_app(
             proxy_root = request.scope.get("root_path", "").rstrip("/")
             return get_swagger_ui_html(
                 openapi_url=f"{proxy_root}{active_settings.api_v1_prefix}/openapi.json",
-                title=f"{active_settings.app_name} — API testing",
+                title=f"{active_settings.app_name} ? API testing",
                 swagger_js_url="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js",
                 swagger_css_url="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css",
                 swagger_ui_parameters={

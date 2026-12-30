@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,8 @@ class PublishedBank:
     # Stable publication identity for existing authenticated durable checkpoint
     # linkage. Execution always compares the fresh request's binding below.
     publication_identity: str | None = None
+    # Independently signed, request-only site discovery scope. Not a published BankProfile.
+    discovery_scope: Mapping[str, Any] | None = None
 
     def continuation_binding(self) -> str:
         return self.publication_identity or self.binding()
@@ -75,6 +78,8 @@ class PublishedBank:
             catalog=self.catalog,
             seed=self.seed,
         )
+        if self.discovery_scope is not None:
+            data["discovery_scope"] = dict(self.discovery_scope)
         if self.catalog_scopes:
             data["catalog_scopes"] = self.catalog_scopes
         if self.selected_scopes:
@@ -282,9 +287,10 @@ class SessionV2:
             route.tool == "sitemap" and not args.get("refresh")
         ):
             return None
-        from shahab_mcp_core.profile import BankProfile
+        from shahab_mcp_core.profile import BankProfile, SiteProfile
 
-        return float(BankProfile.model_validate(self.runtime.parse(self.bank.profile)).runtime.timeout_seconds)
+        profile_type = SiteProfile if self.bank.discovery_scope is not None else BankProfile
+        return float(profile_type.model_validate(self.runtime.parse(self.bank.profile)).runtime.timeout_seconds)
 
     def _preferred_route_dispatch_window(
         self, route: Route, args: dict[str, Any], minimum: float | None
@@ -429,12 +435,107 @@ class SessionV2:
         self._selected_context = context
         return context
 
-    def _authorize(self, args: dict[str, Any], owner: str | None = None) -> tuple[str, ...] | dict[str, Any] | None:
+    def _authorize(self, args: dict[str, Any], owner: str | None = None) -> tuple[Any, ...] | dict[str, Any] | None:
         route = self.current
         if route is None:
             raise Denied("inactive")
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
+        discovery_scope = getattr(self.bank, "discovery_scope", None)
+        if discovery_scope is not None and self.bank.read_contract is None:
+            cors = args.get("browser_cors")
+            require(
+                (
+                    args["method"] == "GET"
+                    or (route.tool == "render_page" and args["method"] == "OPTIONS" and cors is not None)
+                )
+                and args["request_bytes"] == 0
+                and args["operation"] == self.runtime.get.authority.SEED
+                and self._catalog_arguments is not None
+                and 0 < args["deadline_seconds"] <= remaining / 1e9
+            )
+            selected = cast(dict[str, Any], self._catalog_arguments)
+            url = args["exact_url"]
+            if route.tool == "render_page":
+                from shahab_mcp_core.browser_render import cors_dispatch_headers
+
+                require(discovery_scope.get("browser_render") is not None)
+                browser_id = selected.get("page_id")
+                if browser_id is not None:
+                    require(isinstance(browser_id, str) and len(browser_id) == 24)
+                    path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+                    raw = path.read_bytes()
+                    require(sha256(raw).hexdigest() == self._r1_state_pin)
+                    catalog = json.loads(raw)
+                    row = catalog["pages"].get(browser_id)
+                    require(
+                        catalog["bank_id"] == route.bank
+                        and isinstance(row, dict)
+                        and row["bank_id"] == route.bank
+                        and row["page_id"] == browser_id
+                        and self._r1_key(row, "source_url", "source_sha256", "observed_at") in self._r1_witnesses
+                    )
+                # Resource target itself is separately validated against the
+                # signed exact browser policy by Host, including first-page identity.
+                context = ("site_browser", route.bank, route.tool, browser_id, self.identifier.hex, self.calls)
+                if cors is not None:
+                    require(isinstance(cors, dict))
+                    public_source = (
+                        self.host.browser_public_client_source(owner, context, cors)
+                        if "public_client_source" in cors
+                        else None
+                    )
+                    require(
+                        cors_dispatch_headers(
+                            discovery_scope["browser_render"],
+                            url,
+                            args["method"],
+                            cors,
+                            discovery_scope["root"],
+                            set(self.host.p["domains"]),
+                            public_source,
+                        )
+                        is not None
+                    )
+                return context
+            require("browser_cors" not in args)
+            pending = self.host.pending.get(owner)
+            if (
+                pending
+                and len(pending) == 7
+                and isinstance(pending[6], dict)
+                and pending[6].get("kind") == "catalog_redirect"
+                and pending[6].get("discovery_hops", 0) > 0
+            ):
+                require(
+                    pending[:4] == (args["operation"], url, "GET", 0)
+                    and pending[6]["source_token"] is None
+                    and pending[6]["context"][0:3] == ("site_discovery", route.bank, route.tool)
+                    and pending[6]["context"][4] == self.identifier.hex
+                    and pending[6]["context"][3] == selected.get("page_id")
+                )
+                return pending[6]["context"]
+            if route.tool == "open_site":
+                require(not selected and url == discovery_scope["root"])
+                identifier: str | None = None
+            else:
+                require(route.tool == "read_page")
+                identifier = cast(str, selected.get("page_id"))
+                require(isinstance(identifier, str) and len(identifier) == 24)
+                path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+                raw = path.read_bytes()
+                require(sha256(raw).hexdigest() == self._r1_state_pin)
+                catalog = json.loads(raw)
+                row = catalog["pages"].get(identifier)
+                require(
+                    catalog["bank_id"] == route.bank
+                    and isinstance(row, dict)
+                    and row["bank_id"] == route.bank
+                    and row["page_id"] == identifier
+                    and row["url"] == url
+                    and self._r1_key(row, "source_url", "source_sha256", "observed_at") in self._r1_witnesses
+                )
+            return ("site_discovery", route.bank, route.tool, identifier, self.identifier.hex)
         if self.bank.selected_scopes and args["operation"] == self.runtime.get.authority.SELECTED:
             return self._authorize_selected("reserve", args)
         if self.bank.read_contract is None:
@@ -569,7 +670,9 @@ class SessionV2:
         # identity/policy readers are never called on the worker mailbox thread.
         loop = asyncio.get_running_loop()
 
-        async def verify(method: str, args: dict[str, Any], owner: str) -> tuple[str, ...] | dict[str, Any] | None:
+        async def verify(
+            method: str, args: dict[str, Any], owner: str
+        ) -> tuple[str | None, ...] | dict[str, Any] | None:
             if method == "read":
                 return self._authorize_selected(method, args)
             return self._authorize(args, owner)
@@ -623,7 +726,15 @@ class SessionV2:
         first = routes[0]
         policy, remaining = self.scope.check(first, starting=True)
         for route in routes:
-            require(route.bank == first.bank == profile["bank_id"] and route.tool in get.STANDARD)
+            require(
+                route.bank == first.bank == profile["site_id" if bank.discovery_scope is not None else "bank_id"]
+                and route.tool
+                in (
+                    (get.BROWSER_DISCOVERY if bank.discovery_scope.get("browser_render") else get.DISCOVERY)
+                    if bank.discovery_scope is not None and bank.read_contract is None
+                    else get.STANDARD
+                )
+            )
             require(len(route.arguments) == len(dict(route.arguments)))
             remaining = self._check(route)
         for limit in (bank.requests, bank.decoded_bytes, bank.seconds, bank.calls):
@@ -666,7 +777,13 @@ class SessionV2:
                 approved_hops.append(dict(hop))
         cfg.update(
             cache_ttl_seconds=0,
-            max_redirects=cfg.get("max_redirects", 0) if approved_hops else 0,
+            max_redirects=(
+                bank.c02_limits["max_redirects"]
+                if bank.discovery_scope is not None and bank.c02_limits is not None
+                else cfg.get("max_redirects", 0)
+                if approved_hops
+                else 0
+            ),
             state_dir="state",
             evidence_dir="evidence",
         )
@@ -751,6 +868,17 @@ class SessionV2:
             cache=[],
             replay=[],
         )
+        if bank.discovery_scope is not None:
+            require(not (bank.catalog or bank.catalog_scopes or bank.selected_scopes or bank.redirects))
+            require(
+                (bank.read_contract is None and bank.discovery_scope["mode"] == "observed_public_get")
+                or (
+                    bank.read_contract is not None
+                    and bank.discovery_scope["mode"] == "reviewed_public_post"
+                    and bank.seed == bank.discovery_scope["seed"]
+                )
+            )
+            doc["discovery_scope"] = dict(bank.discovery_scope)
         if bank.catalog_scopes:
             require(bank.read_contract is None)
             reviewed = []
@@ -809,7 +937,9 @@ class SessionV2:
                     stream.write(bank.signing)
             loaded, _, _ = get.runner.inputs(folder, doc, bank.artifact["wheel"])
         else:
-            loaded = get.load_profile(folder / "bank.json")
+            loaded = (get.load_site_profile if bank.discovery_scope is not None else get.load_profile)(
+                folder / "bank.json"
+            )
             authority.validate(doc, plan, loaded.profile, folder / "plan.json", folder / "bank.json")
             with (folder / "get-session.json").open("xb") as stream:
                 stream.write(encoded(dict(tools=sorted({r.tool for r in routes}), max_calls=bank.calls)))
@@ -936,8 +1066,10 @@ class SessionV2:
             raise Denied("protocol")
         return result
 
-    async def _start(self, folder: Path) -> None:
+    async def _start(self, folder: Path, discovery_checkpoint: dict[str, Any] | None = None) -> None:
         self.host, pins = self._issue(folder)
+        if discovery_checkpoint is not None:
+            self._restore_discovery_checkpoint(discovery_checkpoint)
         launcher = self.runtime.launcher
         mailbox = self.host.channel()
         native = self.host.resource_runtime
@@ -1026,9 +1158,13 @@ class SessionV2:
         require(hello.get("protocolVersion") == "2025-11-25" and "tools" in hello["capabilities"])
         await self._rpc("notifications/initialized", {}, notify=True)
         inventory = await self._rpc("tools/list", {})
-        self.prefix = self.host.loaded.profile.tool_prefix + "_"
+        self.prefix = (
+            self.host.loaded.profile.site_id
+            if self.bank.discovery_scope is not None
+            else self.host.loaded.profile.tool_prefix
+        ) + "_"
         names = [row["name"] for row in inventory["tools"]]
-        require(len(names) == len(set(names)) and set(names) == {self.prefix + n for n in self.runtime.SPECS})
+        require(len(names) == len(set(names)) and set(names) == {self.prefix + n for n in self.tool_specs()})
         require(not self.host.requests and not self.host.failure)
 
     def remaining(self) -> float:
@@ -1068,14 +1204,18 @@ class SessionV2:
             # Do not reject an otherwise valid selected call on that basis.
             require(preferred_window is not None)
             return
+        discovery_checkpoint = self._capture_discovery_checkpoint()
+        previous_temp = self._temp
         await self._settle(renewing=True)
+        if discovery_checkpoint is not None:
+            require(not self.failed)
         # A Host's real deadline can precede the scope clock by rounding. Once
         # settled, retire that generation explicitly; the original request's
         # absolute authority and cumulative ledgers remain unchanged.
         self._authority(route)
         self.scope.retire_generation()
-        if self._temp is not None:
-            self._temp.cleanup()
+        if previous_temp is not None and discovery_checkpoint is None:
+            previous_temp.cleanup()
         self.child = self.host = self.job = None
         self.folder = None
         self._temp = tempfile.TemporaryDirectory(dir=self.private, prefix="r02-")
@@ -1084,11 +1224,17 @@ class SessionV2:
             bank_remaining = self._bank_remaining()
             require(bank_remaining > 0)
             async with asyncio.timeout(bank_remaining):
-                await self._start(self.folder)
+                if discovery_checkpoint is None:
+                    await self._start(self.folder)
+                else:
+                    await self._start(self.folder, discovery_checkpoint)
             self._check(route)
         except BaseException:
             self.failed = True
             raise
+        finally:
+            if discovery_checkpoint is not None and previous_temp is not None:
+                previous_temp.cleanup()
 
     async def __aenter__(self) -> "SessionV2":
         require(not self.started and not self.closed and not self.cancelled.is_set())
@@ -1111,8 +1257,24 @@ class SessionV2:
 
     # A GET generation is issued with a fresh private state/evidence directory
     # and pinned worker. These are transient witness checks, not a second registry.
+    def tool_specs(self):
+        if self.bank.discovery_scope is not None:
+            if self.bank.read_contract is not None:
+                operation = self.runtime.parse(self.bank.read_contract)["operation"]
+                return {operation: self.runtime.SPECS[operation]}
+            if self.bank.discovery_scope.get("browser_render") is not None:
+                return self.runtime.BROWSER_DISCOVERY_SPECS
+            return self.runtime.DISCOVERY_SPECS
+        return self.runtime.SPECS
+
     def _r1_standard_get(self, route: Route) -> bool:
-        standard = getattr(getattr(self.runtime, "get", None), "STANDARD", ())
+        standard = getattr(
+            getattr(self.runtime, "get", None),
+            ("BROWSER_DISCOVERY" if self.bank.discovery_scope.get("browser_render") else "DISCOVERY")
+            if self.bank.discovery_scope is not None
+            else "STANDARD",
+            (),
+        )
         return self.bank.read_contract is None and route.tool in standard
 
     def _r1_path(self, relative: str, name: str) -> Path:
@@ -1140,6 +1302,124 @@ class SessionV2:
         )
         require(sha256(body.read_bytes()).hexdigest() == digest)
         return body, self.runtime.parse(meta.read_bytes())
+
+    def _capture_discovery_checkpoint(self) -> dict[str, Any] | None:
+        """Capture only already accepted public observation provenance from this logical session.
+
+        A generation is still independently settled. The next worker receives no
+        old request grant, budget, cookie jar, cache, or unfinished operation.
+        """
+        if self.bank.discovery_scope is None or self.bank.read_contract is not None or self._r1_state_pin is None:
+            return None
+        from shahab_mcp_core.registry import PublicRegistry
+        from shahab_mcp_core.source import SourceClient
+
+        require(not self.failed and self.current is None and not self.host.active and not self.host.reserved)
+        require(self._r1_registry_pin() == self._r1_state_pin)
+        registry = PublicRegistry(self.host.loaded)
+        self._r1_check_registry(registry, self._r1_witnesses)
+        state = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+        raw: dict[str, dict[str, Any]] = {}
+        # The existing acceptance path has bound these observations to actual
+        # settled responses; reconstruct the exact earlier reservation window.
+        events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+        reserves = {e["index"]: e for e in events if e["event"] == "reserved"}
+        settled = {e["index"]: e for e in events if e["event"] == "settled" and e["outcome"] == "response"}
+        historical = dict(self.host.discovery_history)
+        for key, obs in self._r1_witnesses.items():
+            parent, digest, stamp_text = key
+            if digest not in raw:
+                body, _ = self._r1_raw(digest)
+                meta = body.with_suffix(".json")
+                raw[digest] = {"body": body, "meta": meta, "meta_sha": sha256(meta.read_bytes()).hexdigest()}
+            if parent != SourceClient.canonical_url(obs["url"]) or key in historical:
+                continue
+            stamp = datetime.fromisoformat(stamp_text)
+            require(stamp.tzinfo is not None)
+            candidates = [
+                i
+                for i, end in settled.items()
+                if i in reserves
+                and reserves[i]["destination"] == sha256(parent.encode()).hexdigest()
+                and reserves[i]["timestamp"] <= stamp.timestamp() <= end["timestamp"]
+                and end["count"] == obs["response_bytes"]
+            ]
+            require(len(candidates) == 1)
+            i = candidates[0]
+            historical[key] = dict(
+                index=i,
+                count=obs["response_bytes"],
+                started=reserves[i]["timestamp"],
+                ended=settled[i]["timestamp"],
+                source_run=self.identifier.hex,
+            )
+        require(
+            all(
+                self._r1_key(row, "source_url", "source_sha256", "observed_at") in historical
+                for row in registry.values("pages")
+            )
+        )
+        rendered = {}
+        for digest in getattr(self.host, "browser_projections", set()):
+            path = self._r1_path(self.host.loaded.profile.runtime.evidence_dir, "rendered/" + digest + ".json")
+            require(sha256(path.read_bytes()).hexdigest() == digest)
+            rendered[digest] = path
+        return dict(
+            site=self.host.p["bank_id"],
+            state=state,
+            rendered=rendered,
+            pin=self._r1_state_pin,
+            raw=raw,
+            witnesses=dict(self._r1_witnesses),
+            history=historical,
+            source_run=self.identifier.hex,
+        )
+
+    def _restore_discovery_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Move verified knowledge, never authority, into the sole new worker generation."""
+        from shahab_mcp_core.registry import PublicRegistry
+
+        require(self.bank.discovery_scope is not None and checkpoint["site"] == self.host.p["bank_id"])
+        require(not self.host.requests and not self.host.active and not self.host.reserved)
+        cfg = self.host.loaded.profile.runtime
+        state = self._r1_path(cfg.state_dir, "public-catalog.json")
+        raw_root = self._r1_path(cfg.evidence_dir, "raw")
+        require(not state.exists() and not raw_root.exists())
+        state.parent.mkdir(parents=True, exist_ok=True)
+        raw_root.mkdir(parents=True, exist_ok=True)
+        restored_state = checkpoint["state"].read_bytes()
+        require(sha256(restored_state).hexdigest() == checkpoint["pin"])
+        for digest, paths in checkpoint["raw"].items():
+            require(all(p.resolve() == p and not p.is_symlink() for p in (paths["body"], paths["meta"])))
+            body, meta = paths["body"].read_bytes(), paths["meta"].read_bytes()
+            require(sha256(body).hexdigest() == digest and sha256(meta).hexdigest() == paths["meta_sha"])
+            with (raw_root / (digest + ".body")).open("xb") as stream:
+                stream.write(body)
+            with (raw_root / (digest + ".json")).open("xb") as stream:
+                stream.write(meta)
+        with state.open("xb") as stream:
+            stream.write(restored_state)
+        self._r1_state_pin = checkpoint["pin"]
+        self._r1_witnesses = checkpoint["witnesses"]
+        self.host.discovery_history = checkpoint["history"]
+        rendered = checkpoint.get("rendered", {})
+        if rendered:
+            rendered_root = self._r1_path(cfg.evidence_dir, "rendered")
+            rendered_root.mkdir(parents=True, exist_ok=True)
+            for digest, path in rendered.items():
+                require(path.resolve() == path and not path.is_symlink())
+                data = path.read_bytes()
+                require(sha256(data).hexdigest() == digest)
+                with (rendered_root / (digest + ".json")).open("xb") as stream:
+                    stream.write(data)
+        self.host.browser_projections = set(rendered)
+        self._r1_check_registry(PublicRegistry(self.host.loaded), self._r1_witnesses)
+        self.host.log(
+            "discovery_observations_restored",
+            previous_run=checkpoint["source_run"],
+            observations=len(self._r1_witnesses),
+            network_dispatches=0,
+        )
 
     def _r1_sources(self, before: int) -> dict[tuple[str, str, str], dict[str, Any]]:
         """Bind actual GET observations to this generation's Host reservations.
@@ -1184,6 +1464,7 @@ class SessionV2:
                     for i in responses
                     if reserves[i]["timestamp"] <= stamp <= settled[i]["timestamp"]
                     and reserves[i]["destination"] == sha256(final.encode()).hexdigest()
+                    and reserves[i]["method"] == obs.get("method")
                 ]
                 if not candidates:
                     continue
@@ -1192,10 +1473,15 @@ class SessionV2:
                     obs["freshness"] == "live"
                     and obs["cache_origin"] == "network"
                     and obs["tls_verification"] == "verified"
-                    and obs["method"] == "GET"
+                    and obs["method"] in ("GET", "OPTIONS")
                     and 200 <= obs["status_code"] < 300
                 )
                 i = candidates[0]
+                if obs["method"] == "OPTIONS":
+                    require(self.bank.discovery_scope is not None and "browser_cors_sha256" in reserves[i])
+                    require(not obs["redirect_chain"] and obs["network_attempts"] == 1)
+                if "browser_cors_sha256" in reserves[i]:
+                    require(reserves[i]["browser_cors_sha256"] == obs["request_sha256"])
                 chain = obs["redirect_chain"]
                 if chain:
                     require(isinstance(chain, list) and chain[0]["from_url"] == url and chain[-1]["to_url"] == final)
@@ -1228,9 +1514,12 @@ class SessionV2:
                             == reserves[index]["destination"]
                             == h2
                             and evidence["http_status"] == authorized[prev]["http_status"] == hop["status_code"]
-                            and any(
-                                x == {"from": a, "to": b, "status": hop["status_code"]}
-                                for x in self.host.p["redirects"]
+                            and (
+                                self.bank.discovery_scope is not None
+                                or any(
+                                    x == {"from": a, "to": b, "status": hop["status_code"]}
+                                    for x in self.host.p["redirects"]
+                                )
                             )
                         )
                         matched_hops.add(index)
@@ -1262,6 +1551,39 @@ class SessionV2:
         from shahab_mcp_core.source import SourceClient
 
         profile = registry.profile.profile
+        if self.bank.discovery_scope is not None:
+            require(all(not registry.values(bucket) for bucket in registry.BUCKETS if bucket != "pages"))
+            require(not registry.relations(include_non_current=True))
+            for row in registry.values("pages"):
+                require(
+                    row["bank_id"] == profile.site_id
+                    and self._r1_key(row, "source_url", "source_sha256", "observed_at") in witnesses
+                    and witnesses[self._r1_key(row, "source_url", "source_sha256", "observed_at")].get("method")
+                    == "GET"
+                )
+                self._r1_raw(row["source_sha256"])
+                if row.get("evidence_status") == "rendered_link":
+                    digest = row.get("rendered_projection_sha256")
+                    require(digest in self.host.browser_projections)
+                    path = self._r1_path(self.host.loaded.profile.runtime.evidence_dir, "rendered/" + digest + ".json")
+                    raw = path.read_bytes()
+                    require(sha256(raw).hexdigest() == digest)
+                    projection = json.loads(raw)
+                    require(
+                        row["source_sha256"] in projection["source_sha256"]
+                        and any(link.get("url") == row["url"] for link in projection["links"])
+                    )
+                if row.get("content_source_sha256"):
+                    require(
+                        self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+                        in witnesses
+                        and witnesses[
+                            self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+                        ].get("method")
+                        == "GET"
+                    )
+                    self._r1_raw(row["content_source_sha256"])
+            return
         configured = {k: {SourceClient.canonical_url(u) for u in vals} for k, vals in profile.category_routes.items()}
         for k, vals in profile.source_routes.items():
             configured.setdefault(k, set()).update(SourceClient.canonical_url(u) for u in vals)
@@ -1359,7 +1681,27 @@ class SessionV2:
                     require(existing.get(key) == value)
                 return existing
 
+        from shahab_mcp_core.profile import LoadedSiteProfile
+
         view = ReadView()
+        if isinstance(registry.profile, LoadedSiteProfile):
+            from shahab_mcp_core.authorization import ReadAuthorizationProvider
+            from shahab_mcp_core.discovery import SiteDiscoveryAdapter
+
+            require(
+                tool in ("list_pages", "search")
+                or (tool == "read_page" and not registry.get("pages", args.get("page_id")))
+            )
+            discovery_adapter = SiteDiscoveryAdapter(
+                registry.profile,
+                client=cast(SourceClient, object()),
+                registry=cast(PublicRegistry, view),
+                authorization_provider=cast(ReadAuthorizationProvider, object()),
+            )
+            expected = discovery_adapter.call(tool, args).model_dump(mode="json")
+            for key in ("status", "data", "freshness", "sources", "coverage", "warnings", "error"):
+                require(content.get(key) == expected[key])
+            return
         # These deliberately read-only test-of-evidence adapters use a non-networking
         # sentinel and a registry view implementing the used methods only.
         adapter = GenericBankAdapter(
@@ -1508,12 +1850,140 @@ class SessionV2:
         require(matched == {i for i, e in settles.items() if e["outcome"] == "transport_error"})
         return failures
 
+    def _verify_browser_projection(self, args: dict[str, Any], content: dict, before: int) -> None:
+        from shahab_mcp_core.browser_render import cors_rule, policy_allows
+        from shahab_mcp_core.source import SourceClient
+
+        scope = self.bank.discovery_scope
+        require(scope is not None and scope.get("browser_render") is not None)
+        scope = cast(Mapping[str, Any], scope)
+        data = content["data"]
+        coverage = content["coverage"]
+        require(isinstance(data, dict) and coverage.get("method") == "controlled_browser_render")
+        require(coverage.get("automatic_traversal") is False and coverage.get("browser_direct_network") is False)
+        from urllib.parse import unquote
+
+        from shahab_mcp_core.browser_dependencies import PROHIBITED
+        from shahab_mcp_core.discovery import _safe_observation, _sensitive
+
+        for entry in coverage.get("denied_public_resources", []):
+            require(set(entry) == {"url", "resource_type", "reason", "count"})
+            public_url = entry["url"]
+            require(isinstance(public_url, str))
+            parts = set(unquote(urlsplit(public_url).path).lower().split("/"))
+            require(
+                not parts & (PROHIBITED - {"api", "graphql", "rpc"}) and not any(_sensitive(part) for part in parts)
+            )
+            require(
+                isinstance(public_url, str)
+                and not urlsplit(public_url).query
+                and not urlsplit(public_url).fragment
+                and _safe_observation(public_url, scope["root"], set(self.host.p["domains"])) == (public_url, True)
+            )
+            require(
+                entry["reason"]
+                in {
+                    "method_not_get",
+                    "credential_header",
+                    "document_navigation",
+                    "failed_no_replay",
+                    "not_authorized_resource",
+                    "browser_request_cancelled",
+                    "cors_preflight_not_authorized",
+                    "cors_get_not_authorized",
+                }
+                and entry["resource_type"]
+                in {
+                    "Document",
+                    "Stylesheet",
+                    "Image",
+                    "Media",
+                    "Font",
+                    "Script",
+                    "TextTrack",
+                    "XHR",
+                    "Fetch",
+                    "Prefetch",
+                    "EventSource",
+                    "WebSocket",
+                    "Manifest",
+                    "SignedExchange",
+                    "Ping",
+                    "CSPViolationReport",
+                    "Preflight",
+                    "Other",
+                }
+                and type(entry["count"]) is int
+                and entry["count"] > 0
+            )
+        require(type(coverage.get("diagnostics_truncated", False)) is bool)
+        digest = data.get("projection_sha256")
+        require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
+        projection_path = self._r1_path(self.host.loaded.profile.runtime.evidence_dir, "rendered/" + digest + ".json")
+        raw = projection_path.read_bytes()
+        require(sha256(raw).hexdigest() == digest)
+        projection = json.loads(raw)
+        require(set(projection) == {"url", "text", "links", "source_sha256"})
+        require(
+            projection["url"] == data["url"]
+            and projection["source_sha256"] == [s["sha256"] for s in content["sources"]]
+        )
+        require(isinstance(projection["text"], str) and isinstance(data["text"], str))
+        limit = args.get("max_chars")
+        require(data["text"] == (projection["text"][:limit] if limit is not None else projection["text"]))
+        links = data["links"]
+        require([{k: v for k, v in item.items() if k != "page_id"} for item in links] == projection["links"])
+        # Every successful transport source is checked by _r1_sources below.
+        # For failed requests allow only exact matching settled zero-byte
+        # attempts; policy-denied (zero network attempts) is not a source.
+        events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+        reserves = {e["index"]: e for e in events if e["event"] == "reserved" and e["index"] > before}
+        failed = {
+            e["index"]: e
+            for e in events
+            if e["event"] == "settled" and e["index"] > before and e["outcome"] not in ("response", "redirect", "retry")
+        }
+        matched = set()
+        for f in coverage.get("failures", []):
+            fields = {"url", "code", "status_code", "network_attempts", "response_body_bytes"}
+            require(set(f) in (fields, fields | {"method"}) and f.get("method", "GET") in ("GET", "OPTIONS"))
+            uri = SourceClient.canonical_url(f["url"])
+            if f.get("method", "GET") == "OPTIONS":
+                require(cors_rule(scope["browser_render"], uri, scope["root"], self.host.p["domains"]) is not None)
+            require(
+                policy_allows(scope["browser_render"], uri, scope["root"], self.host.p["domains"])
+                or (self.calls, uri) in getattr(self.host, "browser_static_approved", set())
+            )
+            attempts = f["network_attempts"]
+            require(type(attempts) is int and attempts in (0, 1) and f["response_body_bytes"] == 0)
+            if attempts:
+                candidates = [
+                    i
+                    for i in failed
+                    if i not in matched
+                    and failed[i]["count"] == 0
+                    and reserves[i]["destination"] == sha256(uri.encode()).hexdigest()
+                    and reserves[i]["method"] == f.get("method", "GET")
+                    and (f.get("method", "GET") != "OPTIONS" or "browser_cors_sha256" in reserves[i])
+                ]
+                require(len(candidates) == 1)
+                matched.add(candidates[0])
+        require(matched == set(failed))
+        self.host.browser_projections.add(digest)
+
     def _r1_validate_result(self, route: Route, args: dict[str, Any], content: dict, before: int) -> bool:
         from shahab_mcp_core.models import MCPResponse
         from shahab_mcp_core.registry import PublicRegistry
 
         # Pydantic validates the existing Core contract, not a new schema.
         MCPResponse.model_validate(content, strict=True)
+        if (
+            route.tool == "render_page"
+            and content["status"] in ("not_supported", "not_found")
+            and not content["sources"]
+        ):
+            require(self.host.requests == before and self._r1_registry_pin() == self._r1_state_pin)
+            return False
         if (
             content["status"] == "error"
             and isinstance(content["error"], dict)
@@ -1528,6 +1998,23 @@ class SessionV2:
                 and not content["sources"]
                 and self.host.requests == before
                 and self._r1_registry_pin() == self._r1_state_pin
+            )
+            return False
+        if self.bank.discovery_scope is not None and content["status"] in ("blocked", "error"):
+            require(
+                content["freshness"] == "offline"
+                and content["data"] is None
+                and not content["sources"]
+                and isinstance(content["error"], dict)
+                and not self._r1_sources(before)
+                and self._r1_registry_pin() == self._r1_state_pin
+            )
+            events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+            settled = [e for e in events if e["event"] == "settled" and e["index"] > before]
+            require(
+                all(e["outcome"] != "response" for e in settled)
+                and len(settled) == self.host.requests - before
+                and int(content["error"].get("network_attempts", "-1")) == len(settled)
             )
             return False
         failures = self._r1_timeout_failures(route, content, before)
@@ -1562,6 +2049,8 @@ class SessionV2:
                 final_key = self._r1_key(obs, "url", "sha256", "observed_at")
                 require(final_key not in witnesses or witnesses[final_key] == obs)
                 witnesses[final_key] = obs
+        if route.tool == "render_page" and content["status"] in ("ok", "partial"):
+            self._verify_browser_projection(args, content, before)
         registry = PublicRegistry(self.host.loaded)
         self._r1_check_registry(registry, witnesses)
         if content["freshness"] == "live":
@@ -1806,7 +2295,13 @@ class SessionV2:
             route = choices[0]
             args = arguments
             policy, _ = self._authority(route)
-            specs = getattr(self.runtime, "SPECS", None)
+            specs = getattr(
+                self.runtime,
+                ("BROWSER_DISCOVERY_SPECS" if self.bank.discovery_scope.get("browser_render") else "DISCOVERY_SPECS")
+                if self.bank.discovery_scope is not None and self.bank.read_contract is None
+                else "SPECS",
+                None,
+            )
             spec = specs.get(route.tool) if isinstance(specs, dict) else None
             if spec is None:
                 require(dict(route.arguments) == args)
@@ -1837,7 +2332,7 @@ class SessionV2:
             self._generation_calls += 1
             self.cost += self.prices[route]
             self.current = route
-            if self.bank.catalog_scopes or self.bank.selected_scopes:
+            if self.bank.catalog_scopes or self.bank.selected_scopes or self.bank.discovery_scope is not None:
                 self._catalog_arguments = self.runtime.parse(encoded(args))
             self._check(route)
             standard_get = self._r1_standard_get(route)

@@ -42,6 +42,27 @@ def _backend_app_digest() -> str:
     return sha256(json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _reviewed_read_code_pins(runner, contract):
+    """One exact lock/native component inventory for both public read modes."""
+    paths = []
+    if "resources" in contract:
+        paths.extend(
+            [
+                runner.HERE.parent / "requirements-post-optional-v2.lock",
+                runner.HERE.parent / "requirements-post-formats.lock",
+            ]
+        )
+        legacy = runner.legacy_lock(contract)
+        if legacy:
+            paths.append(legacy)
+    if "resource_policy_v1" in contract:
+        paths.extend(
+            runner.HERE.parent / name
+            for name in ("resource_runtime.py", "resource_gate.py", "resource_verify.py", "resource_reconcile.py")
+        )
+    return {path.name: sha256(path.read_bytes()).hexdigest() for path in paths}
+
+
 def _published_bank(
     runtime,
     profile_raw: bytes,
@@ -107,22 +128,8 @@ def _published_bank(
             raise ValueError("invalid private signer binding")
         # Reuse the runner's exact existing lock and native helper identities;
         # a reviewed POST publication binds the entire affected composition.
+        code.update(_reviewed_read_code_pins(runner, contract))
         paths = []
-        if "resources" in contract:
-            paths.extend(
-                [
-                    runner.HERE.parent / "requirements-post-optional-v2.lock",
-                    runner.HERE.parent / "requirements-post-formats.lock",
-                ]
-            )
-            legacy = runner.legacy_lock(contract)
-            if legacy:
-                paths.append(legacy)
-        if "resource_policy_v1" in contract:
-            paths.extend(
-                runner.HERE.parent / name
-                for name in ("resource_runtime.py", "resource_gate.py", "resource_verify.py", "resource_reconcile.py")
-            )
         if durable is not None:
             if (
                 not isinstance(durable, dict)
@@ -396,7 +403,7 @@ class OwnerPublicationManager:
     file, profile nor C02 document can choose its own approval key.
     """
 
-    def __init__(self, path, owner_key, prepare):
+    def __init__(self, path, owner_key, prepare, prepare_discovery=None):
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
         if (
@@ -411,6 +418,7 @@ class OwnerPublicationManager:
         self.path = path
         self.key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(owner_key))
         self.prepare = prepare
+        self.prepare_discovery = prepare_discovery
         self.revision = 0
         self.entries = {}
         self.retired = set()
@@ -454,7 +462,15 @@ class OwnerPublicationManager:
             raise ValueError("owner signature rejected") from error
         if (
             not isinstance(body, dict)
-            or set(body) != {"version", "purpose", "revision", "banks"}
+            or set(body)
+            not in (
+                {"version", "purpose", "revision", "banks"},
+                {"version", "purpose", "revision", "banks", "discovery_scopes"},
+            )
+            or (
+                "discovery_scopes" in body
+                and (self.prepare_discovery is None or not isinstance(body["discovery_scopes"], list))
+            )
             or type(body["version"]) is not int
             or body["version"] != 1
             or body["purpose"] != "shahab-local-owner-publications"
@@ -533,6 +549,25 @@ class OwnerPublicationManager:
                     )
                 if bank_id in bindings:
                     raise ValueError("duplicate bank identity")
+                entries[digest] = (row, bank_id, binding)
+                bindings[bank_id] = binding
+            # Discovery authority is signed in the same envelope but is not a
+            # published bank profile. Its identity is the entire signed scope.
+            for row in body.get("discovery_scopes", []):
+                if not isinstance(row, dict):
+                    raise ValueError("invalid discovery scope")
+                digest = sha256(_management_bytes(row)).hexdigest()
+                if digest in entries or digest in self.retired:
+                    raise ValueError("duplicate or retired discovery scope")
+                existing = self.entries.get(digest)
+                if existing is not None:
+                    if existing[0] != row:
+                        raise ValueError("discovery scope identity changed")
+                    _, bank_id, binding = existing
+                else:
+                    bank_id, binding = self.prepare_discovery(row, digest)
+                if bank_id in bindings:
+                    raise ValueError("duplicate bank or discovery identity")
                 entries[digest] = (row, bank_id, binding)
                 bindings[bank_id] = binding
             # Validate the entire candidate before publishing any portion.
@@ -874,10 +909,266 @@ def main() -> int:
                 issue_request,
             )
 
+        def prepare_discovery(row, digest):
+            """Construct a request-only neutral SiteProfile from signed source identity.
+            No profile file or publication is registered for this bank.
+            """
+            from shahab_mcp_core.profile import RuntimeConfig, SiteProfile
+            from shahab_mcp_core.source import SourceClient
+
+            from backend.app.accounts.public_read import c02_assessment_valid, c02_limits_valid, reviewed_request_policy
+            from backend.app.application.mcp_session import PublishedBank
+
+            fields = {
+                "site_id",
+                "site_name",
+                "aliases",
+                "entry_url",
+                "domains",
+                "private",
+                "approved_at",
+                "expires_at",
+                "approval_ref",
+                "assessment",
+                "limits",
+                "request_policy",
+                "artifact",
+                "code",
+                "backend_app_sha256",
+                "transport_timeout_seconds",
+                "connect_timeout_seconds",
+            }
+            if (
+                set(row)
+                not in (
+                    fields,
+                    fields | {"reviewed_api_gets"},
+                    fields | {"reviewed_post"},
+                    fields | {"reviewed_configured_gets"},
+                    fields | {"reviewed_api_gets", "reviewed_configured_gets"},
+                    fields | {"browser_render"},
+                    fields | {"browser_render", "reviewed_api_gets"},
+                    fields | {"browser_render", "reviewed_configured_gets"},
+                    fields | {"browser_render", "reviewed_api_gets", "reviewed_configured_gets"},
+                )
+                or not isinstance(row["approval_ref"], str)
+                or not row["approval_ref"].strip()
+            ):
+                raise ValueError("invalid signed discovery authority")
+            limits = row["limits"]
+            if not c02_limits_valid(limits) or not c02_assessment_valid(row["assessment"]):
+                raise ValueError("invalid evaluated discovery read policy")
+            request_policy = reviewed_request_policy(row["request_policy"], limits)
+            domains = row["domains"]
+            aliases = row["aliases"]
+            if (
+                not isinstance(domains, list)
+                or not domains
+                or any(
+                    not isinstance(d, str) or d.endswith((".test", ".invalid", ".localhost", ".example"))
+                    for d in domains
+                )
+                or not isinstance(aliases, list)
+                or not aliases
+                or any(not isinstance(a, str) or not a.strip() for a in aliases)
+                or not _profile_https(row["entry_url"], domains)
+            ):
+                raise ValueError("invalid official site identity")
+            root = SourceClient.canonical_url(row["entry_url"])
+            if root != row["entry_url"]:
+                raise ValueError("noncanonical discovery entry")
+            from shahab_mcp_core.discovery import _safe_observation
+
+            reviewed_api_gets = row.get("reviewed_api_gets", [])
+            if (
+                not isinstance(reviewed_api_gets, list)
+                or any(
+                    not isinstance(u, str) or _safe_observation(u, root, set(domains)) != (u, True)
+                    for u in reviewed_api_gets
+                )
+                or len(set(reviewed_api_gets)) != len(reviewed_api_gets)
+            ):
+                raise ValueError("invalid exact reviewed public GET contract")
+            from shahab_mcp_core.discovery_config import validate_configured_gets
+
+            configured_gets = validate_configured_gets(row.get("reviewed_configured_gets", []), root, set(domains))
+            private = Path(row["private"])
+            if (
+                not private.is_absolute()
+                or not private.is_dir()
+                or private.is_symlink()
+                or private.resolve(strict=True) != private
+            ):
+                raise ValueError("invalid private discovery session directory")
+            now = datetime.now(UTC)
+            approved = datetime.fromisoformat(row["approved_at"])
+            expires = datetime.fromisoformat(row["expires_at"])
+            if approved.utcoffset() is None or expires.utcoffset() is None or approved > now or expires <= now:
+                raise ValueError("invalid discovery authority lifetime")
+            from shahab_mcp_core.browser_render import validate_browser_policy
+
+            browser = validate_browser_policy(row.get("browser_render"), root, set(domains))
+            if browser is not None and (
+                datetime.fromisoformat(browser["approved_at"]) != approved
+                or datetime.fromisoformat(browser["expires_at"]) != expires
+                or row.get("reviewed_post") is not None
+            ):
+                raise ValueError("browser_scope_lifetime_or_effect_mismatch")
+            candidate = runtime.get.runner.candidate
+            artifact = {
+                "version": candidate.VERSION,
+                "wheel": sha256(candidate.WHEEL.read_bytes()).hexdigest(),
+                "manifest": sha256(candidate.MANIFEST.read_bytes()).hexdigest(),
+                "lock": sha256(candidate.LOCK.read_bytes()).hexdigest(),
+            }
+            code = runtime.code_pins()
+            if row["artifact"] != artifact or row["backend_app_sha256"] != _backend_app_digest():
+                raise ValueError("discovery scope deployment identity mismatch")
+            runtime.get.runner.verify(**artifact)
+            cfg = RuntimeConfig(
+                cache_ttl_seconds=0,
+                max_response_bytes=limits["per_response_bytes"],
+                max_redirects=limits["max_redirects"],
+                timeout_seconds=row["transport_timeout_seconds"],
+                connect_timeout_seconds=row["connect_timeout_seconds"],
+            )
+            if cfg.timeout_seconds >= limits["generation_seconds"] or cfg.connect_timeout_seconds > cfg.timeout_seconds:
+                raise ValueError("invalid existing transport deadline relationship")
+            reviewed_post = row.get("reviewed_post")
+            post_rule = None
+            seed = None
+            if reviewed_post is not None:
+                from shahab_mcp_core.read_flow import validate_rule
+
+                if not isinstance(reviewed_post, dict) or set(reviewed_post) != {"seed", "contract"}:
+                    raise ValueError("invalid transient public POST review")
+                seed = reviewed_post["seed"]
+                post_rule = reviewed_post["contract"]
+                if (
+                    not isinstance(seed, str)
+                    or _safe_observation(seed, root, set(domains)) != (seed, True)
+                    or not isinstance(post_rule, dict)
+                    or post_rule.get("effect") != "public_read_only"
+                    or not isinstance(post_rule.get("evidence"), str)
+                    or not post_rule["evidence"].strip()
+                    or post_rule["evidence"] == "synthetic-search-reviewed"
+                    or not post_rule.get("steps")
+                    or post_rule["steps"][-1].get("method") != "POST"
+                ):
+                    raise ValueError("unreviewed or out-of-scope transient public POST")
+                rule_expires = datetime.fromisoformat(post_rule["expires"])
+                if rule_expires.utcoffset() is None or rule_expires != expires:
+                    raise ValueError("transient read lifetime must match signed scope")
+                validate_rule(post_rule, domains, limits["per_response_bytes"])
+                runtime.get.runner.selection(post_rule)
+                code.update(_reviewed_read_code_pins(runtime.get.runner, post_rule))
+            if row["code"] != code:
+                raise ValueError("discovery scope code identity mismatch")
+            profile = SiteProfile(
+                site_id=row["site_id"],
+                site_name=row["site_name"],
+                base_url=root,
+                official_domains=domains,
+                runtime=cfg,
+                source_routes={"public_form": [seed]} if post_rule is not None else {},
+                read_contracts={post_rule["operation"]: post_rule["contract"]} if post_rule is not None else {},
+                configured_gets=configured_gets,
+                browser_render=browser,
+            )
+            raw = _management_bytes(profile.model_dump(mode="json"))
+            assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
+            bank = PublishedBank(
+                profile=raw,
+                profile_digest=sha256(raw).hexdigest(),
+                artifact=artifact,
+                code=code,
+                requests=limits["requests"],
+                decoded_bytes=limits["decoded_bytes"],
+                seconds=limits["seconds"],
+                calls=limits["calls"],
+                c02_limits=dict(limits),
+                c02_assessment_sha256=assessment,
+                request_policy=request_policy,
+                publication_digest=digest,
+                read_contract=_management_bytes(post_rule) if post_rule is not None else None,
+                seed=seed,
+                discovery_scope=(
+                    {"root": root, "mode": "reviewed_public_post", "seed": seed}
+                    if post_rule is not None
+                    else {
+                        "root": root,
+                        "mode": "observed_public_get",
+                        **({"reviewed_api_gets": reviewed_api_gets} if reviewed_api_gets else {}),
+                        **({"reviewed_configured_gets": configured_gets} if configured_gets else {}),
+                        **({"browser_render": browser} if browser is not None else {}),
+                    }
+                ),
+            )
+            bank_id = profile.site_id
+            domain = bank_id + "-public"
+            if post_rule is None:
+                routes = frozenset(
+                    Route(domain, bank_id, name, root, (), "public-content", "public-read")
+                    for name in (runtime.BROWSER_DISCOVERY_SPECS if browser is not None else runtime.DISCOVERY_SPECS)
+                )
+            else:
+                selection = runtime.get.runner.selection(post_rule)
+                routes = frozenset(
+                    {
+                        Route(
+                            domain,
+                            bank_id,
+                            post_rule["operation"],
+                            post_rule["steps"][-1]["url"],
+                            tuple(sorted(selection.items())),
+                            "public-content",
+                            "public-read",
+                        )
+                    }
+                )
+            remaining = min(access.remaining(token), int((expires - now).total_seconds()))
+            policy = _c02_policy(
+                bank, routes, actor_id, tenant, remaining, monotonic_ns(), domain, publication_scope=True
+            )
+
+            def issue_request(question, correlation):
+                current = monotonic_ns()
+                left = (min(policy.authority_until, policy.consent_until) - current) // 1_000_000_000
+                return _issue_c02_request(
+                    bank,
+                    routes,
+                    actor_id,
+                    tenant,
+                    min(left, access.remaining(token)),
+                    current,
+                    domain,
+                    question,
+                    correlation,
+                )
+
+            trace = TraceTarget(
+                ROOT / "outputs" / ("adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"),
+                bank_id,
+                runtime.launcher,
+                Path(__file__).resolve(),
+            )
+            return bank_id, AdviserRead(
+                policy,
+                {r: 1 for r in routes},
+                bank,
+                runtime,
+                private,
+                audit,
+                trace,
+                None,
+                issue_request,
+                tuple(dict.fromkeys([profile.site_name, root, *aliases])),
+            )
+
         try:
             if args.adviser_registry is not None:
                 manager = OwnerPublicationManager(
-                    args.adviser_registry, args.adviser_registry_owner_key, prepare_binding
+                    args.adviser_registry, args.adviser_registry_owner_key, prepare_binding, prepare_discovery
                 )
                 checked = manager.refresh(initial=True)
                 adviser_refresh = manager.refresh
