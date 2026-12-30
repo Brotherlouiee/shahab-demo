@@ -42,6 +42,27 @@ def _backend_app_digest() -> str:
     return sha256(json.dumps(rows, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _reviewed_read_code_pins(runner, contract):
+    """One exact lock/native component inventory for both public read modes."""
+    paths = []
+    if "resources" in contract:
+        paths.extend(
+            [
+                runner.HERE.parent / "requirements-post-optional-v2.lock",
+                runner.HERE.parent / "requirements-post-formats.lock",
+            ]
+        )
+        legacy = runner.legacy_lock(contract)
+        if legacy:
+            paths.append(legacy)
+    if "resource_policy_v1" in contract:
+        paths.extend(
+            runner.HERE.parent / name
+            for name in ("resource_runtime.py", "resource_gate.py", "resource_verify.py", "resource_reconcile.py")
+        )
+    return {path.name: sha256(path.read_bytes()).hexdigest() for path in paths}
+
+
 def _published_bank(
     runtime,
     profile_raw: bytes,
@@ -107,22 +128,8 @@ def _published_bank(
             raise ValueError("invalid private signer binding")
         # Reuse the runner's exact existing lock and native helper identities;
         # a reviewed POST publication binds the entire affected composition.
+        code.update(_reviewed_read_code_pins(runner, contract))
         paths = []
-        if "resources" in contract:
-            paths.extend(
-                [
-                    runner.HERE.parent / "requirements-post-optional-v2.lock",
-                    runner.HERE.parent / "requirements-post-formats.lock",
-                ]
-            )
-            legacy = runner.legacy_lock(contract)
-            if legacy:
-                paths.append(legacy)
-        if "resource_policy_v1" in contract:
-            paths.extend(
-                runner.HERE.parent / name
-                for name in ("resource_runtime.py", "resource_gate.py", "resource_verify.py", "resource_reconcile.py")
-            )
         if durable is not None:
             if (
                 not isinstance(durable, dict)
@@ -992,7 +999,7 @@ def main() -> int:
                 "lock": sha256(candidate.LOCK.read_bytes()).hexdigest(),
             }
             code = runtime.code_pins()
-            if row["artifact"] != artifact or row["code"] != code or row["backend_app_sha256"] != _backend_app_digest():
+            if row["artifact"] != artifact or row["backend_app_sha256"] != _backend_app_digest():
                 raise ValueError("discovery scope deployment identity mismatch")
             runtime.get.runner.verify(**artifact)
             cfg = RuntimeConfig(
@@ -1031,6 +1038,9 @@ def main() -> int:
                     raise ValueError("transient read lifetime must match signed scope")
                 validate_rule(post_rule, domains, limits["per_response_bytes"])
                 runtime.get.runner.selection(post_rule)
+                code.update(_reviewed_read_code_pins(runtime.get.runner, post_rule))
+            if row["code"] != code:
+                raise ValueError("discovery scope code identity mismatch")
             profile = SiteProfile(
                 site_id=row["site_id"],
                 site_name=row["site_name"],

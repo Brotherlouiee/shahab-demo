@@ -100,6 +100,24 @@ class DiscoveryIngressTests(unittest.TestCase):
         app.state.adviser_read = {"fixture_site": expired}
         self.assertEqual(available_discovery(app, self.identity), [])
 
+    def test_public_read_modes_share_exact_native_and_lock_pins(self):
+        from scripts.phase2_tunnel_host import _reviewed_read_code_pins
+
+        names = (
+            "requirements-post-optional-v2.lock",
+            "requirements-post-formats.lock",
+            "resource_runtime.py",
+            "resource_gate.py",
+            "resource_verify.py",
+            "resource_reconcile.py",
+        )
+        for name in names:
+            (self.root / name).write_bytes(name.encode())
+        runner = SimpleNamespace(HERE=self.root / "run_post_candidate.py", legacy_lock=lambda rule: None)
+        self.assertEqual(_reviewed_read_code_pins(runner, {}), {})
+        pins = _reviewed_read_code_pins(runner, {"resources": {}, "resource_policy_v1": {}})
+        self.assertEqual(pins, {name: sha256(name.encode()).hexdigest() for name in names})
+
     def test_exact_post_discovery_scope_is_not_operational_bank(self):
         row = self.binding()
         bank = replace(
