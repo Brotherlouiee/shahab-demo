@@ -1462,18 +1462,19 @@ class SessionV2:
                     require(existing.get(key) == value)
                 return existing
 
+        from shahab_mcp_core.profile import LoadedSiteProfile
+
         view = ReadView()
-        if self.bank.discovery_scope is not None:
+        if isinstance(registry.profile, LoadedSiteProfile):
             from shahab_mcp_core.authorization import ReadAuthorizationProvider
             from shahab_mcp_core.discovery import SiteDiscoveryAdapter
-            from shahab_mcp_core.profile import LoadedSiteProfile
 
             require(
                 tool in ("list_pages", "search")
                 or (tool == "read_page" and not registry.get("pages", args.get("page_id")))
             )
             discovery_adapter = SiteDiscoveryAdapter(
-                cast(LoadedSiteProfile, registry.profile),
+                registry.profile,
                 client=cast(SourceClient, object()),
                 registry=cast(PublicRegistry, view),
                 authorization_provider=cast(ReadAuthorizationProvider, object()),
