@@ -1822,6 +1822,59 @@ class SessionV2:
         coverage = content["coverage"]
         require(isinstance(data, dict) and coverage.get("method") == "controlled_browser_render")
         require(coverage.get("automatic_traversal") is False and coverage.get("browser_direct_network") is False)
+        from urllib.parse import unquote
+
+        from shahab_mcp_core.browser_dependencies import PROHIBITED
+        from shahab_mcp_core.discovery import _safe_observation, _sensitive
+
+        for entry in coverage.get("denied_public_resources", []):
+            require(set(entry) == {"url", "resource_type", "reason", "count"})
+            public_url = entry["url"]
+            require(isinstance(public_url, str))
+            parts = set(unquote(urlsplit(public_url).path).lower().split("/"))
+            require(
+                not parts & (PROHIBITED - {"api", "graphql", "rpc"}) and not any(_sensitive(part) for part in parts)
+            )
+            require(
+                isinstance(public_url, str)
+                and not urlsplit(public_url).query
+                and not urlsplit(public_url).fragment
+                and _safe_observation(public_url, scope["root"], set(self.host.p["domains"])) == (public_url, True)
+            )
+            require(
+                entry["reason"]
+                in {
+                    "method_not_get",
+                    "credential_header",
+                    "document_navigation",
+                    "failed_no_replay",
+                    "not_authorized_resource",
+                }
+                and entry["resource_type"]
+                in {
+                    "Document",
+                    "Stylesheet",
+                    "Image",
+                    "Media",
+                    "Font",
+                    "Script",
+                    "TextTrack",
+                    "XHR",
+                    "Fetch",
+                    "Prefetch",
+                    "EventSource",
+                    "WebSocket",
+                    "Manifest",
+                    "SignedExchange",
+                    "Ping",
+                    "CSPViolationReport",
+                    "Preflight",
+                    "Other",
+                }
+                and type(entry["count"]) is int
+                and entry["count"] > 0
+            )
+        require(type(coverage.get("diagnostics_truncated", False)) is bool)
         digest = data.get("projection_sha256")
         require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
         projection_path = self._r1_path(self.host.loaded.profile.runtime.evidence_dir, "rendered/" + digest + ".json")
@@ -1852,7 +1905,10 @@ class SessionV2:
         for f in coverage.get("failures", []):
             require(set(f) == {"url", "code", "status_code", "network_attempts", "response_body_bytes"})
             uri = SourceClient.canonical_url(f["url"])
-            require(policy_allows(scope["browser_render"], uri, scope["root"], self.host.p["domains"]))
+            require(
+                policy_allows(scope["browser_render"], uri, scope["root"], self.host.p["domains"])
+                or (self.calls, uri) in getattr(self.host, "browser_static_approved", set())
+            )
             attempts = f["network_attempts"]
             require(type(attempts) is int and attempts in (0, 1) and f["response_body_bytes"] == 0)
             if attempts:

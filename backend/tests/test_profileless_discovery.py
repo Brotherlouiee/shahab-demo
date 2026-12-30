@@ -389,3 +389,15 @@ class BrowserProjectionTests(unittest.TestCase):
             content["coverage"]["failures"][0]["url"] = url + "unapproved"
             with self.assertRaises(Denied):
                 session._verify_browser_projection({"max_chars": 8}, content, 0)
+
+            content["coverage"]["failures"][0]["url"] = api
+            content["coverage"]["denied_public_resources"] = [
+                {"url": url + "api/public", "resource_type": "Fetch", "reason": "credential_header", "count": 1}
+            ]
+            session._verify_browser_projection({"max_chars": 8}, content, 0)
+            content["coverage"]["denied_public_resources"][0]["url"] = url + "private/secret"
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
+            content["coverage"]["denied_public_resources"][0]["url"] = url + "api/public?token=hidden"
+            with self.assertRaises(Denied):
+                session._verify_browser_projection({"max_chars": 8}, content, 0)
