@@ -60,11 +60,17 @@ def select_adviser_read(installed: AdviserRead | Mapping[str, AdviserRead] | Non
             return binding
         # Alias lookup applies only to independently signed discovery scopes.
         from unicodedata import normalize
+
         def name(value):
-            return " ".join(normalize("NFKC", value).replace("ي","ی").replace("ك","ک").split()).casefold()
-        matches=[row for row in installed.values() if row.bank.discovery_scope is not None
-                 and any(name(alias)==name(bank) for alias in row.discovery_aliases)]
-        return matches[0] if len(matches)==1 else None
+            return " ".join(normalize("NFKC", value).replace("�", "?").replace("�", "?").split()).casefold()
+
+        matches = [
+            row
+            for row in installed.values()
+            if row.bank.discovery_scope is not None
+            and any(name(alias) == name(bank) for alias in row.discovery_aliases)
+        ]
+        return matches[0] if len(matches) == 1 else None
     return None
 
 
@@ -97,7 +103,10 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             or (binding.issue_request is not None and binding.publication_claim is not None)
             or binding.bank.publication_identity is not None
             or bool(binding.discovery_aliases) != (binding.bank.discovery_scope is not None)
-            or (binding.bank.discovery_scope is not None and (not binding.issue_request or binding.bank.read_contract is not None))
+            or (
+                binding.bank.discovery_scope is not None
+                and (not binding.issue_request or binding.bank.read_contract is not None)
+            )
         ):
             raise ValueError("inconsistent adviser publication binding")
         runtime = binding.runtime
@@ -105,11 +114,13 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
         result[bank] = binding
     # A name/URL can never silently select the wrong source.
     from unicodedata import normalize
+
     def alias_key(value):
-        return " ".join(normalize("NFKC",value).replace("ي","ی").replace("ك","ک").split()).casefold()
+        return " ".join(normalize("NFKC", value).replace("�", "?").replace("�", "?").split()).casefold()
+
     require_unique = set()
-    for key,row in result.items():
-        local={alias_key(alias) for alias in (key,*row.discovery_aliases)}
+    for key, row in result.items():
+        local = {alias_key(alias) for alias in (key, *row.discovery_aliases)}
         if local & require_unique:
             raise ValueError("ambiguous discovery alias")
         require_unique |= local
@@ -159,28 +170,39 @@ def available_banks(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str
     return rows
 
 
-def available_discovery(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str,object]]:
+def available_discovery(app: Any, identity: "LocalAdviserIdentity") -> list[dict[str, object]]:
     """Authorized discovery targets are not members of available_banks."""
-    if (getattr(app.state,"adviser_mcp_identity",None) is not identity
-            or identity.access.actor(identity.token)!=identity.actor.account_id):
+    if (
+        getattr(app.state, "adviser_mcp_identity", None) is not identity
+        or identity.access.actor(identity.token) != identity.actor.account_id
+    ):
         return []
-    installed=app.state.adviser_read
-    if not isinstance(installed,Mapping):
+    installed = app.state.adviser_read
+    if not isinstance(installed, Mapping):
         return []
-    now=monotonic_ns()
-    rows=[]
-    for site,binding in sorted(installed.items()):
-        policy=binding.policy
-        if (binding.bank.discovery_scope is None or policy.actor!=identity.actor.account_id
-                or not (policy.execution_allowed and policy.plan_entitled and policy.source_permitted)
-                or now>=min(policy.consent_until,policy.authority_until)
-                or policy.mcp_binding!=binding.bank.binding()):
+    now = monotonic_ns()
+    rows = []
+    for site, binding in sorted(installed.items()):
+        policy = binding.policy
+        if (
+            binding.bank.discovery_scope is None
+            or policy.actor != identity.actor.account_id
+            or not (policy.execution_allowed and policy.plan_entitled and policy.source_permitted)
+            or now >= min(policy.consent_until, policy.authority_until)
+            or policy.mcp_binding != binding.bank.binding()
+        ):
             continue
-        tools=sorted({r.tool for r in set(binding.accepted)&policy.routes&policy.live_need&policy.published})
+        tools = sorted({r.tool for r in set(binding.accepted) & policy.routes & policy.live_need & policy.published})
         if tools:
-            rows.append(dict(site_id=site,aliases=list(binding.discovery_aliases),
-                             entry_url=binding.bank.discovery_scope["root"],tools=tools,
-                             operational_bank_profile=False))
+            rows.append(
+                dict(
+                    site_id=site,
+                    aliases=list(binding.discovery_aliases),
+                    entry_url=binding.bank.discovery_scope["root"],
+                    tools=tools,
+                    operational_bank_profile=False,
+                )
+            )
     return rows
 
 

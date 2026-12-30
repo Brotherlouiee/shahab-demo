@@ -440,22 +440,31 @@ class SessionV2:
             raise Denied("inactive")
         remaining = self._check(route)
         require(args["bank_id"] == route.bank)
-        if getattr(self.bank,"discovery_scope",None) is not None:
-            require(args["method"] == "GET" and args["request_bytes"] == 0
-                    and args["operation"] == self.runtime.get.authority.SEED
-                    and self._catalog_arguments is not None
-                    and 0 < args["deadline_seconds"] <= remaining / 1e9)
+        if getattr(self.bank, "discovery_scope", None) is not None:
+            require(
+                args["method"] == "GET"
+                and args["request_bytes"] == 0
+                and args["operation"] == self.runtime.get.authority.SEED
+                and self._catalog_arguments is not None
+                and 0 < args["deadline_seconds"] <= remaining / 1e9
+            )
             selected = self._catalog_arguments
             url = args["exact_url"]
-            pending=self.host.pending.get(owner)
-            if (pending and len(pending)==7 and isinstance(pending[6],dict)
-                    and pending[6].get("kind")=="catalog_redirect"
-                    and pending[6].get("discovery_hops",0)>0):
-                require(pending[:4]==(args["operation"],url,"GET",0)
-                        and pending[6]["source_token"] is None
-                        and pending[6]["context"][0:3]==("site_discovery",route.bank,route.tool)
-                        and pending[6]["context"][4]==self.identifier.hex
-                        and pending[6]["context"][3]==selected.get("page_id"))
+            pending = self.host.pending.get(owner)
+            if (
+                pending
+                and len(pending) == 7
+                and isinstance(pending[6], dict)
+                and pending[6].get("kind") == "catalog_redirect"
+                and pending[6].get("discovery_hops", 0) > 0
+            ):
+                require(
+                    pending[:4] == (args["operation"], url, "GET", 0)
+                    and pending[6]["source_token"] is None
+                    and pending[6]["context"][0:3] == ("site_discovery", route.bank, route.tool)
+                    and pending[6]["context"][4] == self.identifier.hex
+                    and pending[6]["context"][3] == selected.get("page_id")
+                )
                 return pending[6]["context"]
             if route.tool == "open_site":
                 require(not selected and url == self.bank.discovery_scope["root"])
@@ -463,17 +472,21 @@ class SessionV2:
             else:
                 require(route.tool == "read_page")
                 identifier = selected.get("page_id")
-                require(isinstance(identifier,str) and len(identifier)==24)
-                path = self._r1_path(self.host.loaded.profile.runtime.state_dir,"public-catalog.json")
+                require(isinstance(identifier, str) and len(identifier) == 24)
+                path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
                 raw = path.read_bytes()
-                require(sha256(raw).hexdigest()==self._r1_state_pin)
+                require(sha256(raw).hexdigest() == self._r1_state_pin)
                 catalog = json.loads(raw)
                 row = catalog["pages"].get(identifier)
-                require(catalog["bank_id"]==route.bank and isinstance(row,dict)
-                        and row["bank_id"]==route.bank and row["page_id"]==identifier
-                        and row["url"]==url
-                        and self._r1_key(row,"source_url","source_sha256","observed_at") in self._r1_witnesses)
-            return ("site_discovery",route.bank,route.tool,identifier,self.identifier.hex)
+                require(
+                    catalog["bank_id"] == route.bank
+                    and isinstance(row, dict)
+                    and row["bank_id"] == route.bank
+                    and row["page_id"] == identifier
+                    and row["url"] == url
+                    and self._r1_key(row, "source_url", "source_sha256", "observed_at") in self._r1_witnesses
+                )
+            return ("site_discovery", route.bank, route.tool, identifier, self.identifier.hex)
         if self.bank.selected_scopes and args["operation"] == self.runtime.get.authority.SELECTED:
             return self._authorize_selected("reserve", args)
         if self.bank.read_contract is None:
@@ -662,8 +675,10 @@ class SessionV2:
         first = routes[0]
         policy, remaining = self.scope.check(first, starting=True)
         for route in routes:
-            require(route.bank == first.bank == profile["site_id" if bank.discovery_scope is not None else "bank_id"]
-                    and route.tool in (get.DISCOVERY if bank.discovery_scope is not None else get.STANDARD))
+            require(
+                route.bank == first.bank == profile["site_id" if bank.discovery_scope is not None else "bank_id"]
+                and route.tool in (get.DISCOVERY if bank.discovery_scope is not None else get.STANDARD)
+            )
             require(len(route.arguments) == len(dict(route.arguments)))
             remaining = self._check(route)
         for limit in (bank.requests, bank.decoded_bytes, bank.seconds, bank.calls):
@@ -706,8 +721,13 @@ class SessionV2:
                 approved_hops.append(dict(hop))
         cfg.update(
             cache_ttl_seconds=0,
-            max_redirects=(bank.c02_limits["max_redirects"] if bank.discovery_scope is not None and bank.c02_limits is not None
-                           else cfg.get("max_redirects", 0) if approved_hops else 0),
+            max_redirects=(
+                bank.c02_limits["max_redirects"]
+                if bank.discovery_scope is not None and bank.c02_limits is not None
+                else cfg.get("max_redirects", 0)
+                if approved_hops
+                else 0
+            ),
             state_dir="state",
             evidence_dir="evidence",
         )
@@ -793,7 +813,11 @@ class SessionV2:
             replay=[],
         )
         if bank.discovery_scope is not None:
-            require(not (bank.read_contract or bank.catalog or bank.catalog_scopes or bank.selected_scopes or bank.redirects))
+            require(
+                not (
+                    bank.read_contract or bank.catalog or bank.catalog_scopes or bank.selected_scopes or bank.redirects
+                )
+            )
             doc["discovery_scope"] = dict(bank.discovery_scope)
         if bank.catalog_scopes:
             require(bank.read_contract is None)
@@ -853,7 +877,9 @@ class SessionV2:
                     stream.write(bank.signing)
             loaded, _, _ = get.runner.inputs(folder, doc, bank.artifact["wheel"])
         else:
-            loaded = (get.load_site_profile if bank.discovery_scope is not None else get.load_profile)(folder / "bank.json")
+            loaded = (get.load_site_profile if bank.discovery_scope is not None else get.load_profile)(
+                folder / "bank.json"
+            )
             authority.validate(doc, plan, loaded.profile, folder / "plan.json", folder / "bank.json")
             with (folder / "get-session.json").open("xb") as stream:
                 stream.write(encoded(dict(tools=sorted({r.tool for r in routes}), max_calls=bank.calls)))
@@ -1070,7 +1096,11 @@ class SessionV2:
         require(hello.get("protocolVersion") == "2025-11-25" and "tools" in hello["capabilities"])
         await self._rpc("notifications/initialized", {}, notify=True)
         inventory = await self._rpc("tools/list", {})
-        self.prefix = (self.host.loaded.profile.site_id if self.bank.discovery_scope is not None else self.host.loaded.profile.tool_prefix) + "_"
+        self.prefix = (
+            self.host.loaded.profile.site_id
+            if self.bank.discovery_scope is not None
+            else self.host.loaded.profile.tool_prefix
+        ) + "_"
         names = [row["name"] for row in inventory["tools"]]
         require(len(names) == len(set(names)) and set(names) == {self.prefix + n for n in self.tool_specs()})
         require(not self.host.requests and not self.host.failure)
@@ -1159,7 +1189,9 @@ class SessionV2:
         return self.runtime.DISCOVERY_SPECS if self.bank.discovery_scope is not None else self.runtime.SPECS
 
     def _r1_standard_get(self, route: Route) -> bool:
-        standard = getattr(getattr(self.runtime, "get", None), "DISCOVERY" if self.bank.discovery_scope is not None else "STANDARD", ())
+        standard = getattr(
+            getattr(self.runtime, "get", None), "DISCOVERY" if self.bank.discovery_scope is not None else "STANDARD", ()
+        )
         return self.bank.read_contract is None and route.tool in standard
 
     def _r1_path(self, relative: str, name: str) -> Path:
@@ -1275,10 +1307,13 @@ class SessionV2:
                             == reserves[index]["destination"]
                             == h2
                             and evidence["http_status"] == authorized[prev]["http_status"] == hop["status_code"]
-                            and (self.bank.discovery_scope is not None or any(
-                                x == {"from": a, "to": b, "status": hop["status_code"]}
-                                for x in self.host.p["redirects"]
-                            ))
+                            and (
+                                self.bank.discovery_scope is not None
+                                or any(
+                                    x == {"from": a, "to": b, "status": hop["status_code"]}
+                                    for x in self.host.p["redirects"]
+                                )
+                            )
                         )
                         matched_hops.add(index)
                         counted += settled[prev]["count"]
@@ -1313,11 +1348,16 @@ class SessionV2:
             require(all(not registry.values(bucket) for bucket in registry.BUCKETS if bucket != "pages"))
             require(not registry.relations(include_non_current=True))
             for row in registry.values("pages"):
-                require(row["bank_id"] == profile.site_id
-                        and self._r1_key(row,"source_url","source_sha256","observed_at") in witnesses)
+                require(
+                    row["bank_id"] == profile.site_id
+                    and self._r1_key(row, "source_url", "source_sha256", "observed_at") in witnesses
+                )
                 self._r1_raw(row["source_sha256"])
                 if row.get("content_source_sha256"):
-                    require(self._r1_key(row,"content_source_url","content_source_sha256","content_observed_at") in witnesses)
+                    require(
+                        self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+                        in witnesses
+                    )
                     self._r1_raw(row["content_source_sha256"])
             return
         configured = {k: {SourceClient.canonical_url(u) for u in vals} for k, vals in profile.category_routes.items()}
@@ -1420,11 +1460,20 @@ class SessionV2:
         view = ReadView()
         if self.bank.discovery_scope is not None:
             from shahab_mcp_core.discovery import SiteDiscoveryAdapter
-            require(tool in ("list_pages","search") or (tool=="read_page" and not registry.get("pages",args.get("page_id"))))
-            adapter = SiteDiscoveryAdapter(registry.profile,client=cast(SourceClient,object()),registry=cast(PublicRegistry,view),authorization_provider=object())
-            expected=adapter.call(tool,args).model_dump(mode="json")
-            for key in ("status","data","freshness","sources","coverage","warnings","error"):
-                require(content.get(key)==expected[key])
+
+            require(
+                tool in ("list_pages", "search")
+                or (tool == "read_page" and not registry.get("pages", args.get("page_id")))
+            )
+            adapter = SiteDiscoveryAdapter(
+                registry.profile,
+                client=cast(SourceClient, object()),
+                registry=cast(PublicRegistry, view),
+                authorization_provider=object(),
+            )
+            expected = adapter.call(tool, args).model_dump(mode="json")
+            for key in ("status", "data", "freshness", "sources", "coverage", "warnings", "error"):
+                require(content.get(key) == expected[key])
             return
         # These deliberately read-only test-of-evidence adapters use a non-networking
         # sentinel and a registry view implementing the used methods only.
@@ -1596,15 +1645,22 @@ class SessionV2:
                 and self._r1_registry_pin() == self._r1_state_pin
             )
             return False
-        if self.bank.discovery_scope is not None and content["status"] in ("blocked","error"):
-            require(content["freshness"]=="offline" and content["data"] is None and not content["sources"]
-                    and isinstance(content["error"],dict) and not self._r1_sources(before)
-                    and self._r1_registry_pin()==self._r1_state_pin)
-            events=[json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
-            settled=[e for e in events if e["event"]=="settled" and e["index"]>before]
-            require(all(e["outcome"]!="response" for e in settled)
-                    and len(settled)==self.host.requests-before
-                    and int(content["error"].get("network_attempts","-1"))==len(settled))
+        if self.bank.discovery_scope is not None and content["status"] in ("blocked", "error"):
+            require(
+                content["freshness"] == "offline"
+                and content["data"] is None
+                and not content["sources"]
+                and isinstance(content["error"], dict)
+                and not self._r1_sources(before)
+                and self._r1_registry_pin() == self._r1_state_pin
+            )
+            events = [json.loads(line) for line in self.host.audit.read_text(encoding="utf-8").splitlines()]
+            settled = [e for e in events if e["event"] == "settled" and e["index"] > before]
+            require(
+                all(e["outcome"] != "response" for e in settled)
+                and len(settled) == self.host.requests - before
+                and int(content["error"].get("network_attempts", "-1")) == len(settled)
+            )
             return False
         failures = self._r1_timeout_failures(route, content, before)
         if failures and content["status"] in ("blocked", "error"):

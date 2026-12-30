@@ -455,8 +455,15 @@ class OwnerPublicationManager:
             raise ValueError("owner signature rejected") from error
         if (
             not isinstance(body, dict)
-            or set(body) not in ({"version", "purpose", "revision", "banks"}, {"version","purpose","revision","banks","discovery_scopes"})
-            or ("discovery_scopes" in body and (self.prepare_discovery is None or not isinstance(body["discovery_scopes"],list)))
+            or set(body)
+            not in (
+                {"version", "purpose", "revision", "banks"},
+                {"version", "purpose", "revision", "banks", "discovery_scopes"},
+            )
+            or (
+                "discovery_scopes" in body
+                and (self.prepare_discovery is None or not isinstance(body["discovery_scopes"], list))
+            )
             or type(body["version"]) is not int
             or body["version"] != 1
             or body["purpose"] != "shahab-local-owner-publications"
@@ -540,22 +547,22 @@ class OwnerPublicationManager:
             # Discovery authority is signed in the same envelope but is not a
             # published bank profile. Its identity is the entire signed scope.
             for row in body.get("discovery_scopes", []):
-                if not isinstance(row,dict):
+                if not isinstance(row, dict):
                     raise ValueError("invalid discovery scope")
-                digest=sha256(_management_bytes(row)).hexdigest()
+                digest = sha256(_management_bytes(row)).hexdigest()
                 if digest in entries or digest in self.retired:
                     raise ValueError("duplicate or retired discovery scope")
-                existing=self.entries.get(digest)
+                existing = self.entries.get(digest)
                 if existing is not None:
                     if existing[0] != row:
                         raise ValueError("discovery scope identity changed")
-                    _,bank_id,binding=existing
+                    _, bank_id, binding = existing
                 else:
-                    bank_id,binding=self.prepare_discovery(row,digest)
+                    bank_id, binding = self.prepare_discovery(row, digest)
                 if bank_id in bindings:
                     raise ValueError("duplicate bank or discovery identity")
-                entries[digest]=(row,bank_id,binding)
-                bindings[bank_id]=binding
+                entries[digest] = (row, bank_id, binding)
+                bindings[bank_id] = binding
             # Validate the entire candidate before publishing any portion.
             checked = published_bindings(bindings)
             retired = self.retired | (self.active_digests - entries.keys())
@@ -899,72 +906,152 @@ def main() -> int:
             """Construct a request-only neutral SiteProfile from signed source identity.
             No profile file or publication is registered for this bank.
             """
+            from shahab_mcp_core.profile import RuntimeConfig, SiteProfile
+            from shahab_mcp_core.source import SourceClient
+
             from backend.app.accounts.public_read import c02_assessment_valid, c02_limits_valid, reviewed_request_policy
             from backend.app.application.mcp_session import PublishedBank
-            from shahab_mcp_core.profile import SiteProfile, RuntimeConfig
-            from shahab_mcp_core.source import SourceClient
-            fields={"site_id","site_name","aliases","entry_url","domains","private","approved_at","expires_at",
-                    "approval_ref","assessment","limits","request_policy","artifact","code","backend_app_sha256",
-                    "transport_timeout_seconds","connect_timeout_seconds"}
-            if set(row)!=fields or not isinstance(row["approval_ref"],str) or not row["approval_ref"].strip():
+
+            fields = {
+                "site_id",
+                "site_name",
+                "aliases",
+                "entry_url",
+                "domains",
+                "private",
+                "approved_at",
+                "expires_at",
+                "approval_ref",
+                "assessment",
+                "limits",
+                "request_policy",
+                "artifact",
+                "code",
+                "backend_app_sha256",
+                "transport_timeout_seconds",
+                "connect_timeout_seconds",
+            }
+            if set(row) != fields or not isinstance(row["approval_ref"], str) or not row["approval_ref"].strip():
                 raise ValueError("invalid signed discovery authority")
-            limits=row["limits"]
+            limits = row["limits"]
             if not c02_limits_valid(limits) or not c02_assessment_valid(row["assessment"]):
                 raise ValueError("invalid evaluated discovery read policy")
-            request_policy=reviewed_request_policy(row["request_policy"],limits)
-            domains=row["domains"]
-            aliases=row["aliases"]
-            if (not isinstance(domains,list) or not domains
-                    or any(not isinstance(d,str) or d.endswith((".test",".invalid",".localhost",".example")) for d in domains)
-                    or not isinstance(aliases,list) or not aliases or any(not isinstance(a,str) or not a.strip() for a in aliases)
-                    or not _profile_https(row["entry_url"],domains)):
+            request_policy = reviewed_request_policy(row["request_policy"], limits)
+            domains = row["domains"]
+            aliases = row["aliases"]
+            if (
+                not isinstance(domains, list)
+                or not domains
+                or any(
+                    not isinstance(d, str) or d.endswith((".test", ".invalid", ".localhost", ".example"))
+                    for d in domains
+                )
+                or not isinstance(aliases, list)
+                or not aliases
+                or any(not isinstance(a, str) or not a.strip() for a in aliases)
+                or not _profile_https(row["entry_url"], domains)
+            ):
                 raise ValueError("invalid official site identity")
-            root=SourceClient.canonical_url(row["entry_url"])
-            if root!=row["entry_url"]:
+            root = SourceClient.canonical_url(row["entry_url"])
+            if root != row["entry_url"]:
                 raise ValueError("noncanonical discovery entry")
-            private=Path(row["private"])
-            if not private.is_absolute() or not private.is_dir() or private.is_symlink() or private.resolve(strict=True)!=private:
+            private = Path(row["private"])
+            if (
+                not private.is_absolute()
+                or not private.is_dir()
+                or private.is_symlink()
+                or private.resolve(strict=True) != private
+            ):
                 raise ValueError("invalid private discovery session directory")
-            now=datetime.now(UTC)
-            approved=datetime.fromisoformat(row["approved_at"])
-            expires=datetime.fromisoformat(row["expires_at"])
-            if approved.utcoffset() is None or expires.utcoffset() is None or approved>now or expires<=now:
+            now = datetime.now(UTC)
+            approved = datetime.fromisoformat(row["approved_at"])
+            expires = datetime.fromisoformat(row["expires_at"])
+            if approved.utcoffset() is None or expires.utcoffset() is None or approved > now or expires <= now:
                 raise ValueError("invalid discovery authority lifetime")
-            candidate=runtime.get.runner.candidate
-            artifact={"version":candidate.VERSION,"wheel":sha256(candidate.WHEEL.read_bytes()).hexdigest(),
-                      "manifest":sha256(candidate.MANIFEST.read_bytes()).hexdigest(),"lock":sha256(candidate.LOCK.read_bytes()).hexdigest()}
-            code=runtime.code_pins()
-            if row["artifact"]!=artifact or row["code"]!=code or row["backend_app_sha256"]!=_backend_app_digest():
+            candidate = runtime.get.runner.candidate
+            artifact = {
+                "version": candidate.VERSION,
+                "wheel": sha256(candidate.WHEEL.read_bytes()).hexdigest(),
+                "manifest": sha256(candidate.MANIFEST.read_bytes()).hexdigest(),
+                "lock": sha256(candidate.LOCK.read_bytes()).hexdigest(),
+            }
+            code = runtime.code_pins()
+            if row["artifact"] != artifact or row["code"] != code or row["backend_app_sha256"] != _backend_app_digest():
                 raise ValueError("discovery scope deployment identity mismatch")
             runtime.get.runner.verify(**artifact)
-            cfg=RuntimeConfig(cache_ttl_seconds=0,max_response_bytes=limits["per_response_bytes"],max_redirects=limits["max_redirects"],
-                              timeout_seconds=row["transport_timeout_seconds"],connect_timeout_seconds=row["connect_timeout_seconds"])
-            if cfg.timeout_seconds>=limits["generation_seconds"] or cfg.connect_timeout_seconds>cfg.timeout_seconds:
+            cfg = RuntimeConfig(
+                cache_ttl_seconds=0,
+                max_response_bytes=limits["per_response_bytes"],
+                max_redirects=limits["max_redirects"],
+                timeout_seconds=row["transport_timeout_seconds"],
+                connect_timeout_seconds=row["connect_timeout_seconds"],
+            )
+            if cfg.timeout_seconds >= limits["generation_seconds"] or cfg.connect_timeout_seconds > cfg.timeout_seconds:
                 raise ValueError("invalid existing transport deadline relationship")
-            profile=SiteProfile(site_id=row["site_id"],site_name=row["site_name"],base_url=root,
-                                official_domains=domains,runtime=cfg)
-            raw=_management_bytes(profile.model_dump(mode="json"))
-            assessment=sha256(_management_bytes(row["assessment"])).hexdigest()
-            bank=PublishedBank(profile=raw,profile_digest=sha256(raw).hexdigest(),
-                  artifact=artifact,code=code,requests=limits["requests"],decoded_bytes=limits["decoded_bytes"],
-                  seconds=limits["seconds"],calls=limits["calls"],c02_limits=dict(limits),
-                  c02_assessment_sha256=assessment,request_policy=request_policy,publication_digest=digest,
-                  discovery_scope={"root":root,"mode":"observed_public_get"})
-            bank_id=profile.site_id
-            domain=bank_id+"-public"
-            routes=frozenset(Route(domain,bank_id,name,root,(),"public-content","public-read")
-                             for name in runtime.DISCOVERY_SPECS)
-            remaining=min(access.remaining(token),int((expires-now).total_seconds()))
-            policy=_c02_policy(bank,routes,actor_id,tenant,remaining,monotonic_ns(),domain,publication_scope=True)
-            def issue_request(question,correlation):
-                current=monotonic_ns()
-                left=(min(policy.authority_until,policy.consent_until)-current)//1_000_000_000
-                return _issue_c02_request(bank,routes,actor_id,tenant,min(left,access.remaining(token)),
-                                          current,domain,question,correlation)
-            trace=TraceTarget(ROOT/"outputs"/("adviser-agent-tool-trace-"+sha256(bank_id.encode()).hexdigest()+".jsonl"),
-                              bank_id,runtime.launcher,Path(__file__).resolve())
-            return bank_id,AdviserRead(policy,{r:1 for r in routes},bank,runtime,private,audit,trace,
-                                      None,issue_request,tuple(dict.fromkeys([profile.site_name,root,*aliases])))
+            profile = SiteProfile(
+                site_id=row["site_id"], site_name=row["site_name"], base_url=root, official_domains=domains, runtime=cfg
+            )
+            raw = _management_bytes(profile.model_dump(mode="json"))
+            assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
+            bank = PublishedBank(
+                profile=raw,
+                profile_digest=sha256(raw).hexdigest(),
+                artifact=artifact,
+                code=code,
+                requests=limits["requests"],
+                decoded_bytes=limits["decoded_bytes"],
+                seconds=limits["seconds"],
+                calls=limits["calls"],
+                c02_limits=dict(limits),
+                c02_assessment_sha256=assessment,
+                request_policy=request_policy,
+                publication_digest=digest,
+                discovery_scope={"root": root, "mode": "observed_public_get"},
+            )
+            bank_id = profile.site_id
+            domain = bank_id + "-public"
+            routes = frozenset(
+                Route(domain, bank_id, name, root, (), "public-content", "public-read")
+                for name in runtime.DISCOVERY_SPECS
+            )
+            remaining = min(access.remaining(token), int((expires - now).total_seconds()))
+            policy = _c02_policy(
+                bank, routes, actor_id, tenant, remaining, monotonic_ns(), domain, publication_scope=True
+            )
+
+            def issue_request(question, correlation):
+                current = monotonic_ns()
+                left = (min(policy.authority_until, policy.consent_until) - current) // 1_000_000_000
+                return _issue_c02_request(
+                    bank,
+                    routes,
+                    actor_id,
+                    tenant,
+                    min(left, access.remaining(token)),
+                    current,
+                    domain,
+                    question,
+                    correlation,
+                )
+
+            trace = TraceTarget(
+                ROOT / "outputs" / ("adviser-agent-tool-trace-" + sha256(bank_id.encode()).hexdigest() + ".jsonl"),
+                bank_id,
+                runtime.launcher,
+                Path(__file__).resolve(),
+            )
+            return bank_id, AdviserRead(
+                policy,
+                {r: 1 for r in routes},
+                bank,
+                runtime,
+                private,
+                audit,
+                trace,
+                None,
+                issue_request,
+                tuple(dict.fromkeys([profile.site_name, root, *aliases])),
+            )
 
         try:
             if args.adviser_registry is not None:
