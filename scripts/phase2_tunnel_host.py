@@ -939,9 +939,14 @@ def main() -> int:
                 "connect_timeout_seconds",
             }
             if (
-                set(row) not in (fields, fields | {"reviewed_api_gets"}, fields | {"reviewed_post"},
-                                 fields | {"reviewed_configured_gets"},
-                                 fields | {"reviewed_api_gets", "reviewed_configured_gets"})
+                set(row)
+                not in (
+                    fields,
+                    fields | {"reviewed_api_gets"},
+                    fields | {"reviewed_post"},
+                    fields | {"reviewed_configured_gets"},
+                    fields | {"reviewed_api_gets", "reviewed_configured_gets"},
+                )
                 or not isinstance(row["approval_ref"], str)
                 or not row["approval_ref"].strip()
             ):
@@ -981,6 +986,7 @@ def main() -> int:
             ):
                 raise ValueError("invalid exact reviewed public GET contract")
             from shahab_mcp_core.discovery_config import validate_configured_gets
+
             configured_gets = validate_configured_gets(row.get("reviewed_configured_gets", []), root, set(domains))
             private = Path(row["private"])
             if (

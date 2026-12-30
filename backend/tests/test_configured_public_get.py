@@ -1,4 +1,5 @@
 """Offline exact configured GET publication binding (no network requests)."""
+
 import json
 import unittest
 from dataclasses import replace
@@ -21,16 +22,14 @@ class ConfiguredPublicGetBindingTests(unittest.TestCase):
             "base_url": "https://api.example.test/service",
             "operation_path": "/api/home",
             "query_mode": "observed_unix_ms",
-            "script_proofs": [{"url": "https://example.test/main.js",
-                               "sha256": "a" * 64, "literals": ["/api/home"]}],
+            "script_proofs": [{"url": "https://example.test/main.js", "sha256": "a" * 64, "literals": ["/api/home"]}],
         }
         profile = json.loads(old.bank.profile)
         profile.update(configured_gets=[recipe], official_domains=["example.test", "api.example.test"])
         raw = json.dumps(profile).encode()
 
         def binding(scope):
-            bank = replace(old.bank, profile=raw, profile_digest=sha256(raw).hexdigest(),
-                           discovery_scope=scope)
+            bank = replace(old.bank, profile=raw, profile_digest=sha256(raw).hexdigest(), discovery_scope=scope)
             return replace(old, bank=bank, policy=replace(old.policy, mcp_binding=bank.binding()))
 
         scoped = dict(old.bank.discovery_scope, reviewed_configured_gets=[recipe])
@@ -43,5 +42,10 @@ class ConfiguredPublicGetBindingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             published_bindings({"fixture_site": binding(old.bank.discovery_scope)})
         with self.assertRaises(ValueError):
-            published_bindings({"fixture_site": binding(dict(
-                scoped, reviewed_configured_gets=[dict(recipe, operation_path="/api/other")]))})
+            published_bindings(
+                {
+                    "fixture_site": binding(
+                        dict(scoped, reviewed_configured_gets=[dict(recipe, operation_path="/api/other")])
+                    )
+                }
+            )
