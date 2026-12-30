@@ -462,6 +462,7 @@ class AdviserTunnel:
         trace_targets: Mapping[str, TraceTarget | None] | None = None,
     ) -> None:
         self.bank_inventory: Callable[[], list[dict[str, object]]] | None = None
+        self.discovery_inventory: Callable[[], list[dict[str, object]]] | None = None
         self.trace_targets = dict(trace_targets or {})
         self.trace_writers: dict[str, _DiagnosticTrace] = {}
         # One registry and owner task per admitted bank/session. No shared active bank.
@@ -488,7 +489,7 @@ class AdviserTunnel:
                     structured_output=True,
                     description=(
                         "Submit a natural question to the Backend. "
-                        "Use each approved bank/session independently and close the selected sessions before answering."
+                        "Use each approved bank/session independently; an authorized discovery target may be supplied by name or entry URL without an operational bank profile. Close the selected sessions before answering."
                     ),
                     annotations=ToolAnnotations.model_validate(
                         {
@@ -828,6 +829,10 @@ class AdviserTunnel:
         )
         if self.bank_inventory is not None:
             inventory["available_banks"] = self.bank_inventory()
+        if self.discovery_inventory is not None:
+            scopes=self.discovery_inventory()
+            if scopes:
+                inventory["available_discovery_scopes"]=scopes
         if self.delivery_operations:
             inventory["delivery_operations"] = [
                 op.metadata() for op in self.delivery_operations.values() if op.task is not None

@@ -26,6 +26,7 @@ from .api.v1.adviser import (
     AdviserRead,
     LocalAdviserIdentity,
     available_banks,
+    available_discovery,
     published_bindings,
     submit_local_question,
 )
@@ -86,6 +87,7 @@ async def database_lifespan(app: FastAPI) -> AsyncIterator[None]:
             if isinstance(identity, LocalAdviserIdentity) and app.state.settings.environment is AppEnvironment.LOCAL:
                 if bindings is not None:
                     tunnel.bank_inventory = lambda: available_banks(app, identity)
+                    tunnel.discovery_inventory = lambda: available_discovery(app, identity)
 
                 async def submit_question(
                     question: str, bank: str, delivery_limit: int | None = None, continuation: str | None = None
