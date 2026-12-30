@@ -13,8 +13,8 @@
     "format:check": "python -m ruff format --check backend scripts",
     "format:python": "python -m ruff format backend scripts",
     "lint:python": "python -m ruff check backend scripts",
-    "typecheck:python": "python -m mypy backend/app",
-    "test:backend": "python -m unittest discover -s backend/tests -p \"test_*.py\"",
+    "typecheck:python": "python scripts/ci/run_backend_quality.py typecheck",
+    "test:backend": "python scripts/ci/run_backend_quality.py test",
     "test:postgres-migrations": "python -m unittest backend.tests.test_postgresql_migrations",
     "test:questionnaire-route-map": "node --test tests/unit/questionnaire-route-map.test.mjs",
     "test:e2e": "playwright test",
@@ -43,7 +43,7 @@
     "@vitejs/plugin-react": "latest",
     "react": "latest",
     "react-dom": "latest",
-    "vite": "8.3.3"
+    "vite": "8.4.5"
   },
   "devDependencies": {
     "@playwright/test": "1.63.0"

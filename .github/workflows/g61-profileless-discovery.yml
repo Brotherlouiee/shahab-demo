@@ -1,0 +1,32 @@
+name: G61 profileless discovery — exact Core DEV40
+on:
+  pull_request:
+    paths:
+      - 'backend/app/application/mcp_session.py'
+      - 'backend/app/application/source_access.py'
+      - 'backend/app/application/tunnel_session.py'
+      - 'backend/app/api/v1/adviser.py'
+      - 'backend/app/main.py'
+      - 'backend/tests/test_profileless_discovery.py'
+      - 'backend/tests/test_configured_public_get.py'
+      - 'scripts/phase2_tunnel_host.py'
+      - 'scripts/ci/setup_phase2_core.sh'
+      - '.github/workflows/g61-profileless-discovery.yml'
+permissions:
+  contents: read
+jobs:
+  exact-core-backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install exact unified Core source and Wheel, no parallel active Core
+        run: bash scripts/ci/setup_phase2_core.sh
+      - name: Existing Backend ingress, session and discovery authority regressions (offline)
+        run: |
+          "$SHAHAB_CI_PYTHON" -I -B -c "import sys,unittest,os; from pathlib import Path; sys.path[:0]=[str(Path.cwd()),str(Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]; s=unittest.defaultTestLoader.loadTestsFromNames(['backend.tests.test_profileless_discovery','backend.tests.test_configured_public_get','backend.tests.test_adviser_question_ingress','backend.tests.test_mcp_session','backend.tests.test_g48_bank_selection','backend.tests.test_g51_category_alias_verification']); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not r.wasSuccessful())"

@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from backend.app.accounts.access import AccessFailure, MockOtpProvider, digest
 from backend.app.accounts.profile_repository import ensure_profile
+from backend.app.accounts.public_read import Denied, ReadScope, Route
 from backend.app.accounts.sqlalchemy_access import SqlAlchemyAccountAccess
 from backend.app.core.config import Settings
 from backend.app.infrastructure.db.models import AccountAccessSession, AccountOtpChallenge
@@ -31,6 +32,35 @@ class AccountAccessPostgreSqlTests(unittest.TestCase):
     alembic = fixture.AccountIdentityPostgreSqlTests.alembic
     legacy_fixture = fixture.AccountIdentityPostgreSqlTests.legacy_fixture
     retained = fixture.AccountIdentityPostgreSqlTests.retained
+
+    def test_login_does_not_grant_adviser_access(self):
+        self.alembic("upgrade", "head")
+        route = Route("banking", "fixture", "index", "https://example.invalid/", (), "products", "read")
+        with TestClient(create_app(Settings(database_url=str(fixture.DATABASE_URL)))) as client:
+            start = client.post("/api/v1/account-access/request", json={"phone": "09000000001"})
+            self.assertEqual(start.status_code, 200)
+            payload = {"challengeId": start.json()["challengeId"], "code": "123456"}
+            response = client.post("/api/v1/account-access/verify", json=payload)
+            self.assertEqual(response.status_code, 200)
+            token = response.json()["accessToken"]
+            headers = {"Authorization": "Bearer " + token}
+            with Session(self.engine) as db:
+                access = SqlAlchemyAccountAccess(MockOtpProvider(), db)
+                self.assertEqual(str(access.actor(token)), response.json()["accountId"])
+                scope = ReadScope(access, token)
+                scope.claim()
+                with self.assertRaisesRegex(Denied, "^unauthorized$"):
+                    scope.check(route, starting=True)
+                self.assertIsNone(scope.session)
+                scope.close()
+            self.assertEqual(client.post("/api/v1/account-access/logout", headers=headers).status_code, 204)
+            with Session(self.engine) as db:
+                scope = ReadScope(SqlAlchemyAccountAccess(MockOtpProvider(), db), token)
+                scope.claim()
+                with self.assertRaises(AccessFailure):
+                    scope.check(route, starting=True)
+                self.assertEqual(scope.generation, 0)
+                scope.close()
 
     def test_additive_upgrade_and_downgrade_preserve_all_business_facts(self):
         self.legacy_fixture()
