@@ -1,4 +1,4 @@
-name: G61 profileless discovery — exact Core DEV32
+name: G61 profileless discovery — exact Core DEV33
 on:
   pull_request:
     paths:
@@ -8,6 +8,7 @@ on:
       - 'backend/app/api/v1/adviser.py'
       - 'backend/app/main.py'
       - 'backend/tests/test_profileless_discovery.py'
+      - 'backend/tests/test_configured_public_get.py'
       - 'scripts/phase2_tunnel_host.py'
       - 'scripts/ci/setup_phase2_core.sh'
       - '.github/workflows/g61-profileless-discovery.yml'
@@ -28,4 +29,4 @@ jobs:
         run: bash scripts/ci/setup_phase2_core.sh
       - name: Existing Backend ingress, session and discovery authority regressions (offline)
         run: |
-          "$SHAHAB_CI_PYTHON" -I -B -c "import sys,unittest,os; from pathlib import Path; sys.path[:0]=[str(Path.cwd()),str(Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]; s=unittest.defaultTestLoader.loadTestsFromNames(['backend.tests.test_profileless_discovery','backend.tests.test_adviser_question_ingress','backend.tests.test_mcp_session','backend.tests.test_g48_bank_selection','backend.tests.test_g51_category_alias_verification']); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not r.wasSuccessful())"
+          "$SHAHAB_CI_PYTHON" -I -B -c "import sys,unittest,os; from pathlib import Path; sys.path[:0]=[str(Path.cwd()),str(Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]; s=unittest.defaultTestLoader.loadTestsFromNames(['backend.tests.test_profileless_discovery','backend.tests.test_configured_public_get','backend.tests.test_adviser_question_ingress','backend.tests.test_mcp_session','backend.tests.test_g48_bank_selection','backend.tests.test_g51_category_alias_verification']); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not r.wasSuccessful())"

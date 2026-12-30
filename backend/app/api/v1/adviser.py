@@ -107,6 +107,8 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
                 binding.bank.discovery_scope is not None
                 and (
                     not binding.issue_request
+                    or profile.get("configured_gets", []) != binding.bank.discovery_scope.get("reviewed_configured_gets", [])
+                    or (binding.bank.read_contract is not None and bool(profile.get("configured_gets")))
                     or (binding.bank.discovery_scope.get("mode") == "reviewed_public_post")
                     != (binding.bank.read_contract is not None)
                 )

@@ -939,7 +939,9 @@ def main() -> int:
                 "connect_timeout_seconds",
             }
             if (
-                set(row) not in (fields, fields | {"reviewed_api_gets"}, fields | {"reviewed_post"})
+                set(row) not in (fields, fields | {"reviewed_api_gets"}, fields | {"reviewed_post"},
+                                 fields | {"reviewed_configured_gets"},
+                                 fields | {"reviewed_api_gets", "reviewed_configured_gets"})
                 or not isinstance(row["approval_ref"], str)
                 or not row["approval_ref"].strip()
             ):
@@ -978,6 +980,8 @@ def main() -> int:
                 or len(set(reviewed_api_gets)) != len(reviewed_api_gets)
             ):
                 raise ValueError("invalid exact reviewed public GET contract")
+            from shahab_mcp_core.discovery_config import validate_configured_gets
+            configured_gets = validate_configured_gets(row.get("reviewed_configured_gets", []), root, set(domains))
             private = Path(row["private"])
             if (
                 not private.is_absolute()
@@ -1049,6 +1053,7 @@ def main() -> int:
                 runtime=cfg,
                 source_routes={"public_form": [seed]} if post_rule is not None else {},
                 read_contracts={post_rule["operation"]: post_rule["contract"]} if post_rule is not None else {},
+                configured_gets=configured_gets,
             )
             raw = _management_bytes(profile.model_dump(mode="json"))
             assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
@@ -1074,6 +1079,7 @@ def main() -> int:
                         "root": root,
                         "mode": "observed_public_get",
                         **({"reviewed_api_gets": reviewed_api_gets} if reviewed_api_gets else {}),
+                        **({"reviewed_configured_gets": configured_gets} if configured_gets else {}),
                     }
                 ),
             )
