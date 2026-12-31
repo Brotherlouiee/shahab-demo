@@ -929,8 +929,8 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
             self.assertFalse(Host.discovery_allowed(host, target, 1024, 10, owner="worker", context=ctx))
 
     def test_ocr_host_rechecks_local_output_and_rejects_legal_acceptance(self):
-        from contextlib import nullcontext
         import os
+        from contextlib import nullcontext
         from dataclasses import asdict
         from datetime import UTC, datetime
         from io import BytesIO
@@ -938,9 +938,14 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
 
         from pypdf import PdfWriter
         from shahab_mcp_core.models import response
+        from shahab_mcp_core.onnx_document_ocr import DETECTOR_SHA, KETAB_SHA, PARISA_SHA
         from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
-        from shahab_mcp_core.public_document_ocr import OCRLimits, OCRObservation, configured_ocr, extract_public_pdf_ocr
-        from shahab_mcp_core.onnx_document_ocr import KETAB_SHA, DETECTOR_SHA, PARISA_SHA
+        from shahab_mcp_core.public_document_ocr import (
+            OCRLimits,
+            OCRObservation,
+            configured_ocr,
+            extract_public_pdf_ocr,
+        )
         from shahab_mcp_core.registry import PublicRegistry
 
         from backend.app.accounts.public_read import Denied
@@ -948,7 +953,9 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
 
         class FixtureEngine:
             def recognize(self, png, **kwargs):
-                return OCRObservation(b"Article 58\n", "ketab_onnx", "a" * 64, KETAB_SHA, "fas", b"Article 58", PARISA_SHA, DETECTOR_SHA)
+                return OCRObservation(
+                    b"Article 58\n", "ketab_onnx", "a" * 64, KETAB_SHA, "fas", b"Article 58", PARISA_SHA, DETECTOR_SHA
+                )
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -1046,8 +1053,10 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
                     "independent_adjudication_required": True,
                 },
             ).model_dump(mode="json")
-            ctx = nullcontext() if real else patch(
-                "shahab_mcp_core.public_document_ocr.configured_ocr", return_value=(FixtureEngine(), limits)
+            ctx = (
+                nullcontext()
+                if real
+                else patch("shahab_mcp_core.public_document_ocr.configured_ocr", return_value=(FixtureEngine(), limits))
             )
             with ctx:
                 self.assertTrue(sess._verify_public_ocr_result(args, content, 3))
