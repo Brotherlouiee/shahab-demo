@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -40,8 +41,7 @@ def main() -> None:
         raise RuntimeError("unexpected pinned image identity")
     with tempfile.TemporaryDirectory(prefix="shahab-oci-proof-") as temp:
         socket_dir = Path(temp) / "private-uds"
-        socket_dir.mkdir(mode=0o755)
-        os.chmod(temp, 0o755)
+        socket_dir.mkdir(mode=0o700)
         now = time.time()
         p = WorkerContainerPolicy(
             "ci-ordinary-worker",
@@ -62,7 +62,12 @@ def main() -> None:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             socket_path = socket_dir / "gateway.sock"
             server.bind(str(socket_path))
-            os.chmod(socket_path, 0o666)  # fixture socket only, temporary isolated directory
+            os.chmod(socket_path, 0o600)
+            # Docker bind source is a CI-owned ephemeral directory. Give the
+            # exact nonroot worker UID access; never world-writable.
+            subprocess.run(
+                ["sudo", "--", "chown", f"{p.uid}:{p.gid}", str(socket_path), str(socket_dir)], check=True, timeout=10
+            )
             server.listen(1)
             server.settimeout(30)
             result: list[bool] = []
@@ -71,6 +76,8 @@ def main() -> None:
                 try:
                     with server.accept()[0] as conn:
                         conn.settimeout(10)
+                        peer_uid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                        assert peer_uid == p.uid
                         data = conn.recv(64)
                         result.append(data == b"ordinary-worker-ci")
                         conn.sendall(b"verified")
@@ -157,6 +164,13 @@ print('real network-none worker: direct TCP denied; UDS allowed; nonroot/readonl
                 # The exact CI-owned ephemeral container is the only target.
                 subprocess.run(["docker", "stop", "--time", "2", cid], check=False, timeout=15, capture_output=True)
                 thread.join(timeout=1)
+                # Restore ownership of exactly our fixture directory/socket to
+                # the CI runner before TemporaryDirectory cleanup.
+                subprocess.run(
+                    ["sudo", "--", "chown", f"{os.getuid()}:{os.getgid()}", str(socket_dir), str(socket_path)],
+                    check=True,
+                    timeout=10,
+                )
 
 
 if __name__ == "__main__":

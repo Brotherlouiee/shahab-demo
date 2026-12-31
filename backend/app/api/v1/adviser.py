@@ -121,6 +121,7 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
                     or profile.get("public_search_contracts", {})
                     != binding.bank.discovery_scope.get("public_search_contracts", {})
                     or profile.get("public_ocr") != binding.bank.discovery_scope.get("public_ocr")
+                    or profile.get("ordinary_browser") != binding.bank.discovery_scope.get("ordinary_browser")
                     or profile.get("public_referrer_pairs", [])
                     != binding.bank.discovery_scope.get("public_referrer_pairs", [])
                     or (binding.bank.read_contract is not None and bool(profile.get("configured_gets")))

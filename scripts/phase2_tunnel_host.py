@@ -946,6 +946,7 @@ def main() -> int:
                     "reviewed_display_selectors",
                     "public_search_contracts",
                     "public_ocr",
+                    "ordinary_browser",
                     "public_referrer_pairs",
                 }
                 not in (
@@ -968,12 +969,14 @@ def main() -> int:
                 or not isinstance(row.get("public_search_contracts", {}), dict)
                 or not isinstance(row.get("public_referrer_pairs", []), list)
                 or (row.get("public_ocr") is not None and not isinstance(row.get("public_ocr"), dict))
+                or (row.get("ordinary_browser") is not None and not isinstance(row.get("ordinary_browser"), dict))
                 or (
                     (
                         row.get("tls_trust_store", "certifi") != "certifi"
                         or row.get("reviewed_display_selectors")
                         or row.get("public_search_contracts")
                         or row.get("public_ocr") is not None
+                        or row.get("ordinary_browser") is not None
                         or row.get("public_referrer_pairs")
                     )
                     and row.get("reviewed_post") is not None
@@ -1041,6 +1044,20 @@ def main() -> int:
                 or row.get("reviewed_post") is not None
             ):
                 raise ValueError("browser_scope_lifetime_or_effect_mismatch")
+            from shahab_mcp_core.ordinary_browser_policy import validate_ordinary_browser_policy
+
+            ordinary_browser = validate_ordinary_browser_policy(row.get("ordinary_browser"), root, set(domains))
+            if ordinary_browser is not None:
+                if (
+                    datetime.fromisoformat(ordinary_browser["approved_at"]) != approved
+                    or datetime.fromisoformat(ordinary_browser["expires_at"]) != expires
+                    or row.get("reviewed_post") is not None
+                ):
+                    raise ValueError("ordinary_browser_scope_lifetime_or_effect_mismatch")
+                # Publication remains fail-closed until the actual production
+                # Host controller/gateway and all-target receipt proof are wired.
+                # Mere profile validity is not browser provider availability.
+                raise ValueError("ordinary_browser_provider_unavailable")
             candidate = runtime.get.runner.candidate
             artifact = {
                 "version": candidate.VERSION,
@@ -1101,6 +1118,7 @@ def main() -> int:
                 read_contracts={post_rule["operation"]: post_rule["contract"]} if post_rule is not None else {},
                 configured_gets=configured_gets,
                 browser_render=browser,
+                ordinary_browser=ordinary_browser,
                 bank_profile_candidate=row.get("bank_profile_candidate", False),
                 tls_trust_store=row.get("tls_trust_store", "certifi"),
                 reviewed_display_selectors=row.get("reviewed_display_selectors", []),
@@ -1134,6 +1152,7 @@ def main() -> int:
                         **({"reviewed_api_gets": reviewed_api_gets} if reviewed_api_gets else {}),
                         **({"reviewed_configured_gets": configured_gets} if configured_gets else {}),
                         **({"browser_render": browser} if browser is not None else {}),
+                        **({"ordinary_browser": ordinary_browser} if ordinary_browser is not None else {}),
                         **({"bank_profile_candidate": True} if profile.bank_profile_candidate else {}),
                         **(
                             {"public_search_contracts": profile.public_search_contracts}
