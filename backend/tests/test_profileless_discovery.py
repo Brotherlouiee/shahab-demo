@@ -1109,3 +1109,34 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
                 for ref in (None, "https://example.test/law", "https://evil.test/"):
                     with self.assertRaises(Denied):
                         session._authorize({**request, "public_referrer": ref}, "worker")
+
+    def test_interstitial_host_rejects_false_public_content(self):
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        body = (
+            b"<title>Transferring to the website...</title><main>Please wait</main>"
+            b"<script>/* document.cookie and location */</script>"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "body.html"
+            path.write_bytes(body)
+            raw = {
+                "one": {"url": "https://example.test/", "sha256": sha256(body).hexdigest(), "content_type": "text/html"}
+            }
+            profile = SimpleNamespace(reviewed_display_selectors=[], official_domains=["example.test"])
+            session = SimpleNamespace(
+                bank=SimpleNamespace(discovery_scope={}),
+                host=SimpleNamespace(loaded=SimpleNamespace(profile=profile)),
+                _r1_raw=lambda _: (path, {"response_charset": "utf-8"}),
+            )
+            verify = SessionV2._verify_public_document_projection
+            valid = {"public_access_intermediary": True, "text": "", "links": [], "forms": []}
+            verify(session, {}, valid, raw)
+            for fake in (
+                {**valid, "public_access_intermediary": False},
+                {**valid, "text": "Law"},
+                {**valid, "page_id": "invented"},
+            ):
+                with self.assertRaises(Denied):
+                    verify(session, {}, fake, raw)

@@ -525,9 +525,9 @@ class SessionV2:
                 from shahab_mcp_core.profile import _draft_json
                 from shahab_mcp_core.public_search_contract import PublicSearchContract, project_public_search_url
 
-                identifier = selected.get("page_id")
+                search_page_id = selected.get("page_id")
                 search_id = selected.get("search_id")
-                require(isinstance(identifier, str) and len(identifier) == 24 and isinstance(search_id, str))
+                require(isinstance(search_page_id, str) and len(search_page_id) == 24 and isinstance(search_id, str))
                 signed = discovery_scope.get("public_search_contracts", {})
                 require(signed == self.host.loaded.profile.public_search_contracts and search_id in signed)
                 contract = PublicSearchContract.from_dict(signed[search_id])
@@ -535,11 +535,11 @@ class SessionV2:
                 raw = path.read_bytes()
                 require(sha256(raw).hexdigest() == self._r1_state_pin)
                 catalog = json.loads(raw)
-                row = catalog["pages"].get(identifier)
+                row = catalog["pages"].get(search_page_id)
                 require(
                     catalog["bank_id"] == route.bank
                     and isinstance(row, dict)
-                    and row.get("page_id") == identifier
+                    and row.get("page_id") == search_page_id
                     and row.get("bank_id") == route.bank
                     and row.get("evidence_status") == "fetched"
                     and row.get("content_source_url") == contract.source_url
@@ -549,7 +549,8 @@ class SessionV2:
                 digest = row["content_source_sha256"]
                 body, _ = self._r1_raw(digest)
                 arguments_json = selected.get("arguments_json")
-                require(isinstance(arguments_json, str))
+                if not isinstance(arguments_json, str):
+                    raise Denied("mcp_session_denied")
                 arguments = _draft_json(arguments_json)
                 require(
                     project_public_search_url(
@@ -561,7 +562,7 @@ class SessionV2:
                     "site_search",
                     route.bank,
                     route.tool,
-                    identifier,
+                    search_page_id,
                     self.identifier.hex,
                     search_id,
                     arguments_json,
@@ -1962,6 +1963,23 @@ class SessionV2:
         data = content["data"]
         coverage = content["coverage"]
         require(isinstance(data, dict) and coverage.get("method") == "controlled_browser_render")
+        from shahab_mcp_core.public_interstitial import INTERSTITIAL_WARNING, is_public_access_interstitial
+
+        for source in content["sources"]:
+            if source.get("content_type", "").split(";", 1)[0].strip().lower() in (
+                "text/html",
+                "application/xhtml+xml",
+            ):
+                body, meta = self._r1_raw(source["sha256"])
+                if is_public_access_interstitial(body.read_bytes(), meta.get("response_charset")):
+                    require(
+                        content["status"] == "partial"
+                        and INTERSTITIAL_WARNING in content["warnings"]
+                        and data.get("rendered") is False
+                        and data.get("text") == ""
+                        and data.get("links") == []
+                    )
+
         require(coverage.get("automatic_traversal") is False and coverage.get("browser_direct_network") is False)
         from urllib.parse import unquote
 
@@ -2085,6 +2103,20 @@ class SessionV2:
         obs = next(iter(current.values()))
         if obs["content_type"].split(";", 1)[0].strip().lower() in ("text/html", "application/xhtml+xml"):
             body, meta = self._r1_raw(obs["sha256"])
+            from shahab_mcp_core.public_interstitial import is_public_access_interstitial
+
+            intermediary = is_public_access_interstitial(body.read_bytes(), meta.get("response_charset"))
+            require(data.get("public_access_intermediary", False) is intermediary)
+            if intermediary:
+                require(
+                    data.get("text") == ""
+                    and data.get("links") == []
+                    and data.get("forms") == []
+                    and "page_id" not in data
+                    and not data.get("embedded_documents")
+                    and not data.get("public_searches")
+                )
+                return
             projection = parse_html(
                 body.read_bytes(),
                 url=obs["url"],
@@ -2123,7 +2155,8 @@ class SessionV2:
         scope = self.bank.discovery_scope
         require(scope is not None)
         signed = scope.get("public_ocr") if scope is not None else None
-        require(signed is not None and signed == self.host.loaded.profile.public_ocr)
+        if not isinstance(signed, dict) or signed != self.host.loaded.profile.public_ocr:
+            raise Denied("mcp_session_denied")
         if content["status"] == "not_supported":
             require(content["freshness"] == "offline" and content["data"] is None and content["error"] is None)
             return False
@@ -2135,7 +2168,12 @@ class SessionV2:
             == {"network_dispatches": 0, "legal_acceptance": False, "independent_adjudication_required": True}
         )
         row = PublicRegistry(self.host.loaded).get("pages", args["page_id"])
-        require(row and row.get("evidence_status") == "fetched" and row.get("actual_content_type") == "application/pdf")
+        if (
+            row is None
+            or row.get("evidence_status") != "fetched"
+            or row.get("actual_content_type") != "application/pdf"
+        ):
+            raise Denied("mcp_session_denied")
         require(
             self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
             in self._r1_witnesses
@@ -2279,6 +2317,12 @@ class SessionV2:
             if isinstance(data, dict):
                 if self.bank.discovery_scope is not None and route.tool in ("open_site", "read_page", "search_public"):
                     self._verify_public_document_projection(args, data, current)
+                    if data.get("public_access_intermediary"):
+                        require(
+                            content["status"] == "partial"
+                            and content["coverage"].get("public_content_available") is False
+                            and "public_access_intermediary_requires_ordinary_browser" in content["warnings"]
+                        )
                 for collection in ("items", "services", "systems"):
                     for row in data.get(collection, []):
                         if isinstance(row, dict) and "bank_id" in row:
