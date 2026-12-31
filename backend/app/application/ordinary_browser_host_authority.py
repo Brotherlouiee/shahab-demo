@@ -131,10 +131,8 @@ class ExistingHostConnectAuthority:
             if ceiling <= 0 or timeout <= 0:
                 host.cancel_ordinary_browser_request(owner=self._owner, context_id=self._context, request_id=request_id)
                 raise GatewayDenied()
-            # A deadline exactly equal to remaining() can elapse between checks.
-            # Use the current monotonic Host deadline via its own reservation path.
-            # If it no longer fits, fail closed rather than create a fresh grant.
-            remaining = timeout * 0.999
+            # The existing Host clips the trusted ordinary event to its current
+            # signed remaining deadline. No extra or fractional timeout.
             token = host.handle(
                 self._owner,
                 "reserve",
@@ -145,7 +143,7 @@ class ExistingHostConnectAuthority:
                     method=method,
                     request_bytes=0,
                     max_response_bytes=ceiling,
-                    deadline_seconds=remaining,
+                    deadline_seconds=timeout,
                 ),
                 catalog_context=("site_ordinary_browser", host.p["bank_id"], self._context, request_id),
             )
