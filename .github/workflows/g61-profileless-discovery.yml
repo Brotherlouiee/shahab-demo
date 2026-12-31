@@ -1,4 +1,4 @@
-name: G61 profileless discovery أ¢â‚¬â€‌ exact Core DEV52
+name: G61 profileless discovery أ¢â‚¬â€‌ exact Core DEV53
 on:
   pull_request:
     paths:
@@ -43,3 +43,13 @@ jobs:
           cp "$core/containers/ordinary-browser/Dockerfile" "$ctx/Dockerfile"
           docker build --platform linux/amd64 --build-arg CORE_VERSION="$version" --build-arg CORE_WHEEL_SHA256="$sha" -t shahab-combined-control-ci:exact "$ctx"
           "$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_ordinary_browser_controlled_runtime.py
+      - name: Diagnostic public Qavanin DNS only (no HTTP source dispatch)
+        run: |
+          python - <<'PY'
+          import socket,ipaddress
+          try:
+              addresses=sorted({row[4][0] for row in socket.getaddrinfo("qavanin.ir",443,type=socket.SOCK_STREAM)})
+              print("Qavanin reviewed public DNS diagnostic:",[(a,ipaddress.ip_address(a).is_global) for a in addresses])
+          except OSError as exc:
+              print("Qavanin DNS diagnostic unavailable:",type(exc).__name__)
+          PY

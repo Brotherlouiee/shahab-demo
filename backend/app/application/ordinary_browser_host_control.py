@@ -6,6 +6,7 @@ cookies, browser storage, arbitrary commands, public RPC or provider activation.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -70,6 +71,9 @@ class HostBrowserControl:
         self._closed = False
         self._ready = False
         self._active: dict[str, Any] = {}
+        self._request_meta: dict[str, dict] = {}
+        self._settled_documents: dict[str, dict] = {}
+        self._projections: dict[str, dict] = {}
         self._seen: set[str] = set()
         self._leased: set[str] = set()
 
@@ -140,6 +144,11 @@ class HostBrowserControl:
             if type(row) is not _HttpGrant:
                 raise GatewayDenied()
             self._active[rid] = row
+            self._request_meta[rid] = {
+                "url_sha256": hashlib.sha256(a["url"].encode("utf8")).hexdigest(),
+                "resource_type": a["resource_type"],
+                "ceiling": row.ceiling,
+            }
             return {"ok": True, "ceiling": row.ceiling}
         if op == "connect" and set(a) == {"host"}:
             auth = self._authority
@@ -195,6 +204,40 @@ class HostBrowserControl:
                 raise GatewayDenied()
             self._authority.settle_http(row, response_bytes=a["response_bytes"], outcome=a["outcome"])
             self._active.pop(a["request_id"])
+            meta = self._request_meta.pop(a["request_id"])
+            if (
+                a["outcome"] == "response"
+                and 200 <= a["status"] < 300
+                and a["tls_secure"]
+                and not a["cached"]
+                and meta["resource_type"] == "Document"
+            ):
+                self._settled_documents[a["request_id"]] = dict(
+                    meta, status=a["status"], response_bytes=a["response_bytes"]
+                )
+            return {"ok": True}
+        if op == "projection" and set(a) == {"request_id", "projection_sha256", "projection_bytes", "visible_links"}:
+            rid = a["request_id"]
+            record = self._settled_documents.get(rid)
+            root = self._authority._host.p["discovery_scope"]["ordinary_browser"]["initial_url"]
+            if (
+                record is None
+                or rid in self._projections
+                or record["url_sha256"] != hashlib.sha256(root.encode("utf8")).hexdigest()
+                or not isinstance(a["projection_sha256"], str)
+                or not _SHA.fullmatch(a["projection_sha256"])
+                or type(a["projection_bytes"]) is not int
+                or not 0 < a["projection_bytes"] <= record["ceiling"]
+                or type(a["visible_links"]) is not int
+                or a["visible_links"] <= 0
+            ):
+                raise GatewayDenied("ordinary_browser_projection_unverified")
+            self._projections[rid] = dict(
+                record,
+                projection_sha256=a["projection_sha256"],
+                projection_bytes=a["projection_bytes"],
+                visible_links=a["visible_links"],
+            )
             return {"ok": True}
         raise GatewayDenied()
 
