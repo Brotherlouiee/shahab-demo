@@ -929,6 +929,8 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
             self.assertFalse(Host.discovery_allowed(host, target, 1024, 10, owner="worker", context=ctx))
 
     def test_ocr_host_rechecks_local_output_and_rejects_legal_acceptance(self):
+        from contextlib import nullcontext
+        import os
         from dataclasses import asdict
         from datetime import UTC, datetime
         from io import BytesIO
@@ -937,7 +939,8 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
         from pypdf import PdfWriter
         from shahab_mcp_core.models import response
         from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
-        from shahab_mcp_core.public_document_ocr import OCRLimits, OCRObservation, extract_public_pdf_ocr
+        from shahab_mcp_core.public_document_ocr import OCRLimits, OCRObservation, configured_ocr, extract_public_pdf_ocr
+        from shahab_mcp_core.onnx_document_ocr import KETAB_SHA, DETECTOR_SHA, PARISA_SHA
         from shahab_mcp_core.registry import PublicRegistry
 
         from backend.app.accounts.public_read import Denied
@@ -945,7 +948,7 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
 
         class FixtureEngine:
             def recognize(self, png, **kwargs):
-                return OCRObservation(b"Article 58\n", "fixture", "a" * 64, "b" * 64, "fas")
+                return OCRObservation(b"Article 58\n", "ketab_onnx", "a" * 64, KETAB_SHA, "fas", b"Article 58", PARISA_SHA, DETECTOR_SHA)
 
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -954,16 +957,32 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
             writer.add_blank_page(120, 72)
             buff = BytesIO()
             writer.write(buff)
+            real = bool(os.environ.get("SHAHAB_OCR_MODEL_DIR") and os.environ.get("SHAHAB_CI_CORE_ROOT"))
+            models = Path(os.environ["SHAHAB_OCR_MODEL_DIR"]).resolve() if real else root
+            if real:
+                from PIL import Image
+
+                image_path = Path(os.environ["SHAHAB_CI_CORE_ROOT"]) / "tests/fixtures/persian-numeric-ocr.png"
+                buff = BytesIO()
+                with Image.open(image_path) as image:
+                    image.convert("RGB").save(buff, format="PDF", resolution=400)
             body = buff.getvalue()
             digest = sha256(body).hexdigest()
             stamp = datetime.now(UTC).isoformat()
-            limits = OCRLimits(144, 1, 20000, 40000, 40000, 4096, 10)
+            limits = (
+                OCRLimits(400, 1, 1000000, 20000000, 20000000, 10000, 60)
+                if real
+                else OCRLimits(144, 1, 20000, 40000, 40000, 4096, 10)
+            )
             signed = {
                 "engine": {
-                    "executable": str(root / "tesseract"),
-                    "executable_sha256": "a" * 64,
-                    "tessdata_directory": str(root / "models"),
-                    "model_sha256": "b" * 64,
+                    "kind": "ketab_onnx",
+                    "model_path": str(models / "ketab-v10.onnx"),
+                    "model_sha256": KETAB_SHA,
+                    "detector_path": str(models / "pp-ocrv5-mobile-det.onnx"),
+                    "detector_sha256": DETECTOR_SHA,
+                    "review_model_path": str(models / "parisa-fa-0.2.onnx"),
+                    "review_model_sha256": PARISA_SHA,
                 },
                 "limits": asdict(limits),
             }
@@ -999,14 +1018,23 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
             (raw / (digest + ".json")).write_text("{}", encoding="utf-8")
             bank = SimpleNamespace(discovery_scope={"public_ocr": signed}, read_contract=None)
             sess = SessionV2(SimpleNamespace(), {}, bank, SimpleNamespace(parse=json.loads), root, lambda _: None)
-            sess.host = SimpleNamespace(loaded=loaded, requests=3, remaining=lambda: 10)
+            sess.host = SimpleNamespace(loaded=loaded, requests=3, remaining=lambda: 60)
             sess.folder = root
             sess._r1_state_pin = sha256((root / "state" / "public-catalog.json").read_bytes()).hexdigest()
             sess._r1_witnesses = {(url, digest, stamp): {"method": "GET"}}
             args = {"page_id": row["page_id"], "pages_json": "[1]"}
+            engine, bound = configured_ocr(signed, timeout_ceiling=60) if real else (FixtureEngine(), limits)
             expected = extract_public_pdf_ocr(
-                body, expected_source_sha256=digest, page_numbers=[1], engine=FixtureEngine(), limits=limits
+                body, expected_source_sha256=digest, page_numbers=[1], engine=engine, limits=bound
             )
+            self.assertEqual(expected["engine"]["detector_sha256"], DETECTOR_SHA)
+            if real:
+                import re
+                import unicodedata
+
+                text = expected["pages"][0]["text_verbatim"]
+                normalized = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
+                self.assertEqual(re.findall(r"[0-9]+(?:/[0-9]+)*", normalized), ["123", "1402/3/30", "5622500"])
             content = response(
                 "partial",
                 expected,
@@ -1018,7 +1046,10 @@ class LegalCapabilityAuthorityTests(unittest.TestCase):
                     "independent_adjudication_required": True,
                 },
             ).model_dump(mode="json")
-            with patch("shahab_mcp_core.public_document_ocr.configured_ocr", return_value=(FixtureEngine(), limits)):
+            ctx = nullcontext() if real else patch(
+                "shahab_mcp_core.public_document_ocr.configured_ocr", return_value=(FixtureEngine(), limits)
+            )
+            with ctx:
                 self.assertTrue(sess._verify_public_ocr_result(args, content, 3))
                 content["data"]["legal_acceptance"] = True
                 with self.assertRaises(Denied):

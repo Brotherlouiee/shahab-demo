@@ -1,4 +1,4 @@
-name: G61 profileless discovery — exact Core DEV46
+name: G61 profileless discovery — exact Core DEV47
 on:
   pull_request:
     paths:
@@ -17,7 +17,7 @@ permissions:
 jobs:
   exact-core-backend:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
