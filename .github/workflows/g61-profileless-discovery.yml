@@ -1,4 +1,4 @@
-name: G61 profileless discovery أ¢â‚¬â€‌ exact Core DEV51
+name: G61 profileless discovery أ¢â‚¬â€‌ exact Core DEV52
 on:
   pull_request:
     paths:
@@ -11,6 +11,7 @@ on:
       - 'backend/tests/test_configured_public_get.py'
       - 'scripts/phase2_tunnel_host.py'
       - 'scripts/ci/setup_phase2_core.sh'
+      - 'scripts/ci/verify_ordinary_browser_controlled_runtime.py'
       - '.github/workflows/g61-profileless-discovery.yml'
 permissions:
   contents: read
@@ -30,3 +31,15 @@ jobs:
       - name: Existing Backend ingress, session and discovery authority regressions (offline)
         run: |
           "$SHAHAB_CI_PYTHON" -I -B -c "import sys,unittest,os; from pathlib import Path; sys.path[:0]=[str(Path.cwd()),str(Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]; s=unittest.defaultTestLoader.loadTestsFromNames(['backend.tests.test_ordinary_browser_host_control','backend.tests.test_ordinary_browser_container_policy','backend.tests.test_ordinary_browser_gateway','backend.tests.test_profileless_discovery','backend.tests.test_configured_public_get','backend.tests.test_adviser_question_ingress','backend.tests.test_mcp_session','backend.tests.test_g48_bank_selection','backend.tests.test_g51_category_alias_verification']); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not r.wasSuccessful())"
+      - name: Actual combined isolated Chromium Worker and existing Host control fixture
+        run: |
+          core="$SHAHAB_CI_CORE_ROOT"
+          version=$("$SHAHAB_CI_PYTHON" -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('$core/pyproject.toml').read_text())['project']['version'])")
+          sha=$("$SHAHAB_CI_PYTHON" -c "import json,pathlib; print(json.loads(pathlib.Path('$core/reports/POST-READ-UNIFIED/wheel-$version-manifest.json').read_text())['wheel']['sha256'])")
+          ctx=$(mktemp -d)
+          mkdir -p "$ctx/dist"
+          cp "$core/requirements-$version.lock" "$core/requirements-browser-render.lock" "$ctx/"
+          cp "$core/dist/shahab_mcp_core-$version-py3-none-any.whl" "$ctx/dist/"
+          cp "$core/containers/ordinary-browser/Dockerfile" "$ctx/Dockerfile"
+          docker build --platform linux/amd64 --build-arg CORE_VERSION="$version" --build-arg CORE_WHEEL_SHA256="$sha" -t shahab-combined-control-ci:exact "$ctx"
+          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_ordinary_browser_controlled_runtime.py
