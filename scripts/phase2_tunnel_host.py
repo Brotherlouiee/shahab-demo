@@ -939,7 +939,7 @@ def main() -> int:
                 "connect_timeout_seconds",
             }
             if (
-                set(row) - {"bank_profile_candidate"}
+                set(row) - {"bank_profile_candidate", "tls_trust_store", "reviewed_display_selectors"}
                 not in (
                     fields,
                     fields | {"reviewed_api_gets"},
@@ -954,6 +954,12 @@ def main() -> int:
                 or (
                     "bank_profile_candidate" in row
                     and (row["bank_profile_candidate"] is not True or row.get("reviewed_post") is not None)
+                )
+                or row.get("tls_trust_store", "certifi") not in ("certifi", "platform")
+                or not isinstance(row.get("reviewed_display_selectors", []), list)
+                or (
+                    (row.get("tls_trust_store", "certifi") != "certifi" or row.get("reviewed_display_selectors"))
+                    and row.get("reviewed_post") is not None
                 )
                 or not isinstance(row["approval_ref"], str)
                 or not row["approval_ref"].strip()
@@ -1079,6 +1085,8 @@ def main() -> int:
                 configured_gets=configured_gets,
                 browser_render=browser,
                 bank_profile_candidate=row.get("bank_profile_candidate", False),
+                tls_trust_store=row.get("tls_trust_store", "certifi"),
+                reviewed_display_selectors=row.get("reviewed_display_selectors", []),
             )
             raw = _management_bytes(profile.model_dump(mode="json"))
             assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
@@ -1107,6 +1115,14 @@ def main() -> int:
                         **({"reviewed_configured_gets": configured_gets} if configured_gets else {}),
                         **({"browser_render": browser} if browser is not None else {}),
                         **({"bank_profile_candidate": True} if profile.bank_profile_candidate else {}),
+                        **(
+                            {"tls_trust_store": profile.tls_trust_store} if profile.tls_trust_store != "certifi" else {}
+                        ),
+                        **(
+                            {"reviewed_display_selectors": profile.reviewed_display_selectors}
+                            if profile.reviewed_display_selectors
+                            else {}
+                        ),
                     }
                 ),
             )

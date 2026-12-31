@@ -702,3 +702,45 @@ class ProfileDraftArtifactTests(unittest.TestCase):
             content["data"]["artifact"]["profile_sha256"] = "0" * 64
             with self.assertRaises(Denied):
                 SessionV2._r1_local_expected(None, registry, "draft_bank_profile", args, content)
+
+    def test_public_embedded_document_verification_rejects_changed_or_missing_projection(self):
+        from shahab_mcp_core.parsers import parse_html
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        source = (
+            b'<main><div id="legal"><a-unsafe-html hidden>&lt;div&gt;'
+            b"&lt;p&gt;First provision.&lt;/p&gt;&lt;p&gt;Second provision.&lt;/p&gt;"
+            b"&lt;/div&gt;</a-unsafe-html></div></main>"
+        )
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        raw = Path(temporary.name) / "law.html"
+        raw.write_bytes(source)
+        url = "https://example.test/law"
+        selectors = ["#legal a-unsafe-html"]
+        profile = SimpleNamespace(official_domains=["example.test"], reviewed_display_selectors=selectors)
+        session = SimpleNamespace(
+            bank=SimpleNamespace(discovery_scope={"reviewed_display_selectors": selectors.copy()}),
+            host=SimpleNamespace(loaded=SimpleNamespace(profile=profile)),
+            _r1_raw=lambda digest: (raw, {"response_charset": "utf-8"}),
+        )
+        observed = {"one": {"url": url, "sha256": sha256(source).hexdigest(), "content_type": "text/html"}}
+        docs = parse_html(
+            source,
+            url=url,
+            allowed_domains={"example.test"},
+            max_text=None,
+            source_encoding="utf-8",
+            reviewed_display_selectors=tuple(selectors),
+        )["embedded_documents"]
+        self.assertTrue(docs)
+        verify = SessionV2._verify_public_document_projection
+        verify(session, {}, {"embedded_documents": docs}, observed)
+        for data in ({}, {"embedded_documents": [{**docs[0], "text": "wrong"}]}):
+            with self.assertRaises(Denied):
+                verify(session, {}, data, observed)
+        session.bank.discovery_scope["reviewed_display_selectors"] = []
+        with self.assertRaises(Denied):
+            verify(session, {}, {"embedded_documents": docs}, observed)

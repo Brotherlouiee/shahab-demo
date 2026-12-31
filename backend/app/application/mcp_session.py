@@ -1985,6 +1985,30 @@ class SessionV2:
         require(matched == set(failed))
         self.host.browser_projections.add(digest)
 
+    def _verify_public_document_projection(self, args: dict, data: dict, current: dict) -> None:
+        scope = self.bank.discovery_scope
+        if scope is None:
+            raise Denied("mcp_session_denied")
+        reviewed = tuple(scope.get("reviewed_display_selectors", []))
+        require(reviewed == tuple(getattr(self.host.loaded.profile, "reviewed_display_selectors", [])))
+        from shahab_mcp_core.parsers import parse_html
+
+        require(len(current) == 1)
+        obs = next(iter(current.values()))
+        if obs["content_type"].split(";", 1)[0].strip().lower() in ("text/html", "application/xhtml+xml"):
+            body, meta = self._r1_raw(obs["sha256"])
+            projection = parse_html(
+                body.read_bytes(),
+                url=obs["url"],
+                allowed_domains=set(self.host.loaded.profile.official_domains),
+                max_text=args.get("max_chars"),
+                source_encoding=meta.get("response_charset"),
+                reviewed_display_selectors=reviewed,
+            )
+            require(data.get("embedded_documents", []) == projection.get("embedded_documents", []))
+        else:
+            require(not data.get("embedded_documents"))
+
     def _r1_validate_result(self, route: Route, args: dict[str, Any], content: dict, before: int) -> bool:
         from shahab_mcp_core.models import MCPResponse
         from shahab_mcp_core.registry import PublicRegistry
@@ -2105,6 +2129,8 @@ class SessionV2:
             require(used == set(current))
             data = content["data"]
             if isinstance(data, dict):
+                if self.bank.discovery_scope is not None and route.tool in ("open_site", "read_page"):
+                    self._verify_public_document_projection(args, data, current)
                 for collection in ("items", "services", "systems"):
                     for row in data.get(collection, []):
                         if isinstance(row, dict) and "bank_id" in row:
