@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from backend.app.application.ordinary_browser_container_policy import (  # noqa: E402
+    WORKER_TMPFS_MOUNT,
     WorkerContainerPolicy,
     verify_worker_container_inspect,
 )
@@ -114,7 +115,7 @@ def main() -> None:
                 "--shm-size",
                 str(p.shm_bytes),
                 "--tmpfs",
-                f"/tmp:rw,noexec,nosuid,nodev,size={p.tmpfs_bytes}",
+                f"{WORKER_TMPFS_MOUNT}:rw,noexec,nosuid,nodev,size={p.tmpfs_bytes}",
                 "--mount",
                 f"type=bind,src={socket_dir},dst=/run/shahab-ordinary-browser,readonly",
                 "--label",

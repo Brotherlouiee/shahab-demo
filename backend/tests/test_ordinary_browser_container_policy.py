@@ -136,6 +136,21 @@ class WorkerIsolationTests(unittest.TestCase):
             with self.assertRaises(WorkerIsolationError):
                 verify_worker_container_inspect(data, policy(), now=110)
 
+    def test_exact_signed_seccomp_file_and_actual_inspect(self):
+        import hashlib
+        raw=b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        p=replace(policy(),seccomp_sha256=hashlib.sha256(raw).hexdigest())
+        data=fixture(); data["HostConfig"]["SecurityOpt"]=["no-new-privileges","seccomp="+raw.decode()]
+        proof=verify_worker_container_inspect(data,p,now=110,seccomp_profile_bytes=raw)
+        self.assertTrue(proof.matches(p,now=120))
+        self.assertFalse(proof.matches(replace(p,seccomp_sha256=None),now=120))
+        for mutation in (None,b'{}'):
+            with self.assertRaises(WorkerIsolationError):
+                verify_worker_container_inspect(data,p,now=110,seccomp_profile_bytes=mutation)
+        data["HostConfig"]["SecurityOpt"]=["no-new-privileges","seccomp=unconfined"]
+        with self.assertRaises(WorkerIsolationError):
+            verify_worker_container_inspect(data,p,now=110,seccomp_profile_bytes=raw)
+
     def test_no_inspect_no_proof_and_cross_context_rejected(self):
         for data in ({}, {"Id": "c" * 64}, None):
             with self.assertRaises(WorkerIsolationError):

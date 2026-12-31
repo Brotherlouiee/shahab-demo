@@ -24,6 +24,7 @@ class FixtureAuthority:
     def __init__(self):
         self.reserved = []
         self.settled = []
+        self.connected = []
         self.deny = False
 
     def reserve_connect(self, request):
@@ -33,9 +34,48 @@ class FixtureAuthority:
         self.reserved.append((request, reservation))
         return reservation
 
+    def record_connected(self, reservation, *, actual_ip):
+        self.connected.append((reservation,actual_ip))
+
     def settle_connect(self, reservation, **result):
         self.settled.append((reservation, result))
 
+
+
+class ExistingHostAuthorityAdapterTests(unittest.TestCase):
+    def test_no_standalone_authority_and_exact_binding(self):
+        import hashlib
+        from unittest.mock import Mock
+        from backend.tests.test_ordinary_browser_container_policy import policy, fixture
+        from backend.app.application.ordinary_browser_container_policy import verify_worker_container_inspect
+        from backend.app.application.ordinary_browser_host_authority import ExistingHostConnectAuthority
+        p=policy(); raw=b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        sec=hashlib.sha256(raw).hexdigest()
+        scope=dict(origin="https://public.example.com",public_ip="8.8.8.8",expires_at="1970-01-01T00:03:20+00:00",
+                   worker=dict(image_id=p.image_id,uid=p.uid,gid=p.gid,seccomp_sha256=sec,memory_bytes=p.memory_bytes,
+                               pids_limit=p.pids_limit,cpu_nanos=p.cpu_nanos,tmpfs_bytes=p.tmpfs_bytes,shm_bytes=p.shm_bytes))
+        digest=hashlib.sha256(json.dumps(scope,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        p=replace(p,authority_sha256=digest,seccomp_sha256=sec)
+        data=fixture();data["Config"]["Labels"]["shahab.authority_sha256"]=digest
+        data["HostConfig"]["SecurityOpt"]=["no-new-privileges","seccomp="+raw.decode()]
+        proof=verify_worker_container_inspect(data,p,now=110,seccomp_profile_bytes=raw)
+        host=Mock();host.bind_ordinary_browser.return_value=False
+        with self.assertRaises(GatewayDenied):
+            ExistingHostConnectAuthority(host=host,owner="fixture",scope=scope,policy=p,proof=proof,clock=lambda:120)
+        host.bind_ordinary_browser.return_value=True
+        adapter=ExistingHostConnectAuthority(host=host,owner="fixture",scope=scope,policy=p,proof=proof,clock=lambda:120)
+        request=ConnectAdmission(p.session_id,digest,"event","public.example.com","8.8.8.8",130,200)
+        host.reserve_ordinary_wire.return_value=None
+        with self.assertRaises(GatewayDenied):adapter.reserve_connect(request)
+        host.reserve_ordinary_wire.return_value="actual-host-token"
+        row=adapter.reserve_connect(request)
+        host.record_ordinary_wire_peer.return_value=True
+        with self.assertRaises(GatewayDenied):adapter.record_connected(row,actual_ip="1.1.1.1")
+        adapter.record_connected(row,actual_ip="8.8.8.8")
+        host.settle_ordinary_wire.return_value=True
+        adapter.settle_connect(row,sent_wire_bytes=60,received_wire_bytes=80,outcome="complete")
+        host.settle_ordinary_wire.assert_called_once_with(owner="fixture",context_id=p.session_id,token="actual-host-token",sent=60,received=80,outcome="complete")
+        with self.assertRaises(GatewayDenied):adapter.settle_connect(row,sent_wire_bytes=0,received_wire_bytes=0,outcome="complete")
 
 class GatewayPolicyTests(unittest.TestCase):
     def setUp(self):
@@ -87,6 +127,7 @@ class GatewayPolicyTests(unittest.TestCase):
             self._acquire(lease)
         with self.assertRaises(GatewayDenied):
             self.session.issue_lease(self.admission)
+        self.session.record_connected(row, "8.8.8.8")
         self.session.settle(row, sent=60, received=100, outcome="complete")
         self.session.settle(row, sent=60, received=100, outcome="complete")
         self.assertEqual(len(self.authority.settled), 1)
@@ -143,6 +184,13 @@ class GatewayPolicyTests(unittest.TestCase):
     def test_expiry_close_and_wire_budget(self):
         lease = self.session.issue_lease(self.admission)
         row = self._acquire(lease)
+        with self.assertRaises(GatewayDenied):
+            self.session.settle(row, sent=1, received=0, outcome="complete")
+        with self.assertRaises(GatewayDenied):
+            self.session.record_connected(row, "1.1.1.1")
+        self.session.record_connected(row, "8.8.8.8")
+        with self.assertRaises(GatewayDenied):
+            self.session.record_connected(row, "8.8.8.8")
         with self.assertRaises(GatewayDenied):
             self.session.settle(row, sent=2900, received=101, outcome="complete")
         self.now = 1005.0

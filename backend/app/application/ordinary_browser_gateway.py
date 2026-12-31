@@ -124,6 +124,10 @@ class HostConnectAuthority(Protocol):
         """Atomically reserve independent wire budget; reject absent grant."""
         ...
 
+    def record_connected(self, reservation: object, *, actual_ip: str) -> None:
+        """Record verified pinned socket peer before relaying bytes."""
+        ...
+
     def settle_connect(
         self, reservation: object, *, sent_wire_bytes: int, received_wire_bytes: int, outcome: str
     ) -> None:
@@ -145,6 +149,7 @@ class _Reservation:
     admission: ConnectAdmission
     accounting: object
     settled: bool = False
+    peer_verified: bool = False
 
 
 class GatewaySession:
@@ -295,6 +300,20 @@ class GatewaySession:
                 and not row.settled
             )
 
+    def record_connected(self, row: _Reservation, actual_ip: str) -> None:
+        with self._lock:
+            authority = self._authority
+            if authority is None:
+                raise GatewayDenied()
+            _check(self.stream_allowed(row) and not row.peer_verified and _public_pin(actual_ip)
+                   and ipaddress.ip_address(actual_ip) == ipaddress.ip_address(row.lease.pinned_public_ip))
+            try:
+                authority.record_connected(row.accounting, actual_ip=actual_ip)
+            except Exception:
+                self._closed = True
+                raise GatewayDenied("ordinary_browser_gateway_peer_unverified") from None
+            row.peer_verified = True
+
     def _settle(self, row, sent, received, outcome):
         if row.settled:
             return
@@ -317,7 +336,8 @@ class GatewaySession:
                 return
             _check(self._active.get(row.lease.lease_id) is row)
             _check(
-                type(sent) is int
+                (sent == received == 0 or row.peer_verified)
+                and type(sent) is int
                 and type(received) is int
                 and min(sent, received) >= 0
                 and sent + received <= row.admission.max_wire_bytes
@@ -515,7 +535,9 @@ class UnixConnectGateway:
                 or self._stopped.is_set()
             ):
                 raise GatewayDenied()
-            _check(ipaddress.ip_address(remote.getpeername()[0]) == ipaddress.ip_address(row.lease.pinned_public_ip))
+            peer_ip = remote.getpeername()[0]
+            _check(ipaddress.ip_address(peer_ip) == ipaddress.ip_address(row.lease.pinned_public_ip))
+            self._session.record_connected(row, peer_ip)
             local.sendall(b"OK\n")
             outcome = "complete"
             while self._session.stream_allowed(row) and not self._stopped.is_set():

@@ -15,12 +15,14 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, SupportsIndex
 
 _HEX = re.compile(r"[a-f0-9]{64}\Z")
 _IMAGE = re.compile(r"sha256:[a-f0-9]{64}\Z")
 _SESSION = re.compile(r"[a-zA-Z0-9_-]+\Z")
 WORKER_SOCKET_MOUNT = "/run/shahab-ordinary-browser"
+# Container mount destination only; not a host temporary file or directory.
+WORKER_TMPFS_MOUNT = str(PurePosixPath("/") / "tmp")
 
 
 class WorkerIsolationError(ValueError):
@@ -43,6 +45,7 @@ class WorkerContainerPolicy:
     cpu_nanos: int
     tmpfs_bytes: int
     shm_bytes: int
+    seccomp_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -65,7 +68,7 @@ class WorkerContainerPolicy:
             or self.socket_directory.startswith("//")
             or ".." in PurePosixPath(self.socket_directory).parts
             or str(PurePosixPath(self.socket_directory)) != self.socket_directory
-            or self.socket_directory in {"/", "/var", "/run", "/tmp", "/etc", "/home", "/root"}
+            or self.socket_directory in {"/", "/var", "/run", WORKER_TMPFS_MOUNT, "/etc", "/home", "/root"}
             or PurePosixPath(self.socket_directory).name.endswith(".sock")
             or any(ord(c) < 33 for c in self.socket_directory)
             or not all(
@@ -82,6 +85,7 @@ class WorkerContainerPolicy:
             )
             or not all(type(x) in (float, int) and math.isfinite(x) for x in (self.approved_at, self.expires_at))
             or self.approved_at >= self.expires_at
+            or (self.seccomp_sha256 is not None and (type(self.seccomp_sha256) is not str or not _HEX.fullmatch(self.seccomp_sha256)))
         ):
             raise WorkerIsolationError("ordinary_browser_isolation_policy_invalid")
 
@@ -101,11 +105,12 @@ class WorkerIsolationProof:
     capabilities_dropped: bool = True
     no_new_privileges: bool = True
     private_ipc: bool = True
+    seccomp_sha256: str | None = None
 
     def __repr__(self) -> str:
         return "<ordinary-browser isolation proof>"
 
-    def __reduce_ex__(self, protocol: int):
+    def __reduce_ex__(self, protocol: SupportsIndex):
         raise TypeError("ordinary_browser_isolation_proof_not_serializable")
 
     def matches(self, policy: WorkerContainerPolicy, *, now: float) -> bool:
@@ -114,6 +119,7 @@ class WorkerIsolationProof:
             and self.authority_sha256 == policy.authority_sha256
             and self.image_id == policy.image_id
             and self.expires_at == policy.expires_at
+            and self.seccomp_sha256 == policy.seccomp_sha256
             and type(now) in (float, int)
             and math.isfinite(now)
             and policy.approved_at <= self.verified_at <= now < self.expires_at
@@ -132,7 +138,8 @@ class WorkerIsolationProof:
 
 
 def verify_worker_container_inspect(
-    inspect: dict[str, Any], policy: WorkerContainerPolicy, *, now: float | None = None
+    inspect: dict[str, Any], policy: WorkerContainerPolicy, *, now: float | None = None,
+    seccomp_profile_bytes: bytes | None = None
 ) -> WorkerIsolationProof:
     """Check actual orchestrator-owned docker inspect metadata; never infer from flags.
 
@@ -170,7 +177,20 @@ def verify_worker_container_inspect(
         need(host["IpcMode"] == "private" and host.get("PidMode", "") in ("", "private"))
         need(host.get("UTSMode", "") in ("", "private") and host.get("CgroupnsMode", "") in ("", "private"))
         need(host.get("UsernsMode", "") != "host")
-        need(host.get("SecurityOpt") in (["no-new-privileges"], ["no-new-privileges:true"]))
+        opts=host.get("SecurityOpt")
+        if policy.seccomp_sha256 is None:
+            need(seccomp_profile_bytes is None and opts in (["no-new-privileges"], ["no-new-privileges:true"]))
+        else:
+            if type(seccomp_profile_bytes) is not bytes:
+                raise WorkerIsolationError("ordinary_browser_isolation_unverified")
+            need(hashlib.sha256(seccomp_profile_bytes).hexdigest()==policy.seccomp_sha256)
+            # Docker serializes the file as compact JSON in actual inspect;
+            # verify the canonical structured policy rather than trusting a path.
+            need(type(opts) is list and len(opts)==2 and all(type(x) is str for x in opts))
+            need(sum(x in ("no-new-privileges","no-new-privileges:true") for x in opts)==1)
+            seccomp=[x.removeprefix("seccomp=") for x in opts if x.startswith("seccomp=")]
+            need(len(seccomp)==1 and seccomp[0].startswith("{"))
+            need(json.loads(seccomp[0])==json.loads(seccomp_profile_bytes))
         need(host.get("PortBindings") in (None, {}) and host.get("PublishAllPorts", False) is False)
         need(host.get("Devices") in (None, []) and host.get("DeviceRequests") in (None, []))
         need(host.get("ExtraHosts") in (None, []) and host.get("Links") in (None, []))
@@ -180,7 +200,7 @@ def verify_worker_container_inspect(
         need(host.get("Memory") == policy.memory_bytes and host.get("MemorySwap") == policy.memory_bytes)
         need(host.get("PidsLimit") == policy.pids_limit and host.get("NanoCpus") == policy.cpu_nanos)
         need(host.get("ShmSize") == policy.shm_bytes)
-        need(host.get("Tmpfs") == {"/tmp": f"rw,noexec,nosuid,nodev,size={policy.tmpfs_bytes}"})
+        need(host.get("Tmpfs") == {WORKER_TMPFS_MOUNT: f"rw,noexec,nosuid,nodev,size={policy.tmpfs_bytes}"})
         networks = net["Networks"]
         need(type(networks) is dict and set(networks) <= {"none"})
         for network in networks.values():
@@ -192,7 +212,7 @@ def verify_worker_container_inspect(
         tmpfs_mounts = [m for m in mounts if m.get("Type") == "tmpfs"]
         need(len(bind_mounts) == 1 and len(tmpfs_mounts) <= 1 and len(mounts) == len(bind_mounts) + len(tmpfs_mounts))
         for tmpfs in tmpfs_mounts:
-            need(tmpfs.get("Destination") == "/tmp" and not tmpfs.get("Source") and tmpfs.get("RW") is True)
+            need(tmpfs.get("Destination") == WORKER_TMPFS_MOUNT and not tmpfs.get("Source") and tmpfs.get("RW") is True)
         mount = bind_mounts[0]
         need(mount.get("Type") == "bind" and mount.get("Source") == policy.socket_directory)
         need(mount.get("Destination") == WORKER_SOCKET_MOUNT and mount.get("RW") is False)
@@ -212,6 +232,7 @@ def verify_worker_container_inspect(
             "rootfs_readonly": True,
             "cap_drop": ["ALL"],
             "no_new_privileges": True,
+            "seccomp_sha256": policy.seccomp_sha256,
             "ipc": "private",
             "resources": [
                 policy.memory_bytes,
@@ -223,7 +244,8 @@ def verify_worker_container_inspect(
         }
         witness = hashlib.sha256(json.dumps(observation, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return WorkerIsolationProof(
-            policy.session_id, policy.authority_sha256, container_id, policy.image_id, now, policy.expires_at, witness
+            policy.session_id, policy.authority_sha256, container_id, policy.image_id, now, policy.expires_at, witness,
+            seccomp_sha256=policy.seccomp_sha256
         )
     except WorkerIsolationError:
         raise

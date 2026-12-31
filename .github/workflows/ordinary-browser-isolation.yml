@@ -5,6 +5,7 @@ on:
       - 'backend/app/application/ordinary_browser_container_policy.py'
       - 'backend/tests/test_ordinary_browser_container_policy.py'
       - 'backend/app/application/ordinary_browser_gateway.py'
+      - 'backend/app/application/ordinary_browser_host_authority.py'
       - 'backend/tests/test_ordinary_browser_gateway.py'
       - 'scripts/ci/verify_ordinary_browser_container.py'
       - '.github/workflows/ordinary-browser-isolation.yml'
