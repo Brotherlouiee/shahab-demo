@@ -939,7 +939,7 @@ def main() -> int:
                 "connect_timeout_seconds",
             }
             if (
-                set(row)
+                set(row) - {"bank_profile_candidate"}
                 not in (
                     fields,
                     fields | {"reviewed_api_gets"},
@@ -950,6 +950,10 @@ def main() -> int:
                     fields | {"browser_render", "reviewed_api_gets"},
                     fields | {"browser_render", "reviewed_configured_gets"},
                     fields | {"browser_render", "reviewed_api_gets", "reviewed_configured_gets"},
+                )
+                or (
+                    "bank_profile_candidate" in row
+                    and (row["bank_profile_candidate"] is not True or row.get("reviewed_post") is not None)
                 )
                 or not isinstance(row["approval_ref"], str)
                 or not row["approval_ref"].strip()
@@ -1074,6 +1078,7 @@ def main() -> int:
                 read_contracts={post_rule["operation"]: post_rule["contract"]} if post_rule is not None else {},
                 configured_gets=configured_gets,
                 browser_render=browser,
+                bank_profile_candidate=row.get("bank_profile_candidate", False),
             )
             raw = _management_bytes(profile.model_dump(mode="json"))
             assessment = sha256(_management_bytes(row["assessment"])).hexdigest()
@@ -1101,6 +1106,7 @@ def main() -> int:
                         **({"reviewed_api_gets": reviewed_api_gets} if reviewed_api_gets else {}),
                         **({"reviewed_configured_gets": configured_gets} if configured_gets else {}),
                         **({"browser_render": browser} if browser is not None else {}),
+                        **({"bank_profile_candidate": True} if profile.bank_profile_candidate else {}),
                     }
                 ),
             )
@@ -1109,7 +1115,11 @@ def main() -> int:
             if post_rule is None:
                 routes = frozenset(
                     Route(domain, bank_id, name, root, (), "public-content", "public-read")
-                    for name in (runtime.BROWSER_DISCOVERY_SPECS if browser is not None else runtime.DISCOVERY_SPECS)
+                    for name in (
+                        runtime.discovery_specs(profile)
+                        if profile.bank_profile_candidate
+                        else (runtime.BROWSER_DISCOVERY_SPECS if browser is not None else runtime.DISCOVERY_SPECS)
+                    )
                 )
             else:
                 selection = runtime.get.runner.selection(post_rule)
