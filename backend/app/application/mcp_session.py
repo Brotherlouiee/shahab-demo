@@ -448,6 +448,8 @@ class SessionV2:
         discovery_scope = getattr(self.bank, "discovery_scope", None)
         if discovery_scope is not None and self.bank.read_contract is None:
             cors = args.get("browser_cors")
+            referral = args.get("public_referrer")
+            require(referral is None or route.tool == "read_page")
             require(
                 (
                     args["method"] == "GET"
@@ -519,6 +521,51 @@ class SessionV2:
                     and pending[6]["context"][3] == selected.get("page_id")
                 )
                 return pending[6]["context"]
+            if route.tool == "search_public":
+                from shahab_mcp_core.profile import _draft_json
+                from shahab_mcp_core.public_search_contract import PublicSearchContract, project_public_search_url
+
+                identifier = selected.get("page_id")
+                search_id = selected.get("search_id")
+                require(isinstance(identifier, str) and len(identifier) == 24 and isinstance(search_id, str))
+                signed = discovery_scope.get("public_search_contracts", {})
+                require(signed == self.host.loaded.profile.public_search_contracts and search_id in signed)
+                contract = PublicSearchContract.from_dict(signed[search_id])
+                path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+                raw = path.read_bytes()
+                require(sha256(raw).hexdigest() == self._r1_state_pin)
+                catalog = json.loads(raw)
+                row = catalog["pages"].get(identifier)
+                require(
+                    catalog["bank_id"] == route.bank
+                    and isinstance(row, dict)
+                    and row.get("page_id") == identifier
+                    and row.get("bank_id") == route.bank
+                    and row.get("evidence_status") == "fetched"
+                    and row.get("content_source_url") == contract.source_url
+                    and self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+                    in self._r1_witnesses
+                )
+                digest = row["content_source_sha256"]
+                body, _ = self._r1_raw(digest)
+                arguments_json = selected.get("arguments_json")
+                require(isinstance(arguments_json, str))
+                arguments = _draft_json(arguments_json)
+                require(
+                    project_public_search_url(
+                        body.read_bytes(), contract.source_url, contract, arguments, observed_source_sha256=digest
+                    )
+                    == url
+                )
+                return (
+                    "site_search",
+                    route.bank,
+                    route.tool,
+                    identifier,
+                    self.identifier.hex,
+                    search_id,
+                    arguments_json,
+                )
             if route.tool == "open_site":
                 require(not selected and url == discovery_scope["root"])
                 identifier: str | None = None
@@ -539,6 +586,33 @@ class SessionV2:
                     and row["url"] == url
                     and self._r1_key(row, "source_url", "source_sha256", "observed_at") in self._r1_witnesses
                 )
+            if route.tool == "read_page" and discovery_scope.get("public_referrer_pairs"):
+                from shahab_mcp_core.public_referral import derive_public_referrer
+
+                pairs = discovery_scope["public_referrer_pairs"]
+                require(pairs == self.host.loaded.profile.public_referrer_pairs)
+                body, meta = self._r1_raw(row["source_sha256"])
+                matches = [
+                    o
+                    for o in meta.get("observations", [])
+                    if o.get("bank_id") == route.bank
+                    and o.get("url") == row["source_url"]
+                    and o.get("observed_at") == row["observed_at"]
+                    and o.get("sha256") == row["source_sha256"]
+                    and o.get("freshness") == "live"
+                    and o.get("tls_verification") == "verified"
+                ]
+                expected = derive_public_referrer(
+                    body.read_bytes(),
+                    row["source_url"],
+                    url,
+                    matches[0].get("response_referrer_policy") if len(matches) == 1 else None,
+                    pairs,
+                    set(self.host.loaded.profile.official_domains),
+                )
+                require(referral == expected)
+            else:
+                require(referral is None)
             return ("site_discovery", route.bank, route.tool, identifier, self.identifier.hex)
         if self.bank.selected_scopes and args["operation"] == self.runtime.get.authority.SELECTED:
             return self._authorize_selected("reserve", args)
@@ -737,6 +811,8 @@ class SessionV2:
                     (
                         self.tool_specs()
                         if bank.discovery_scope.get("bank_profile_candidate")
+                        or bank.discovery_scope.get("public_search_contracts")
+                        or bank.discovery_scope.get("public_ocr") is not None
                         else (get.BROWSER_DISCOVERY if bank.discovery_scope.get("browser_render") else get.DISCOVERY)
                     )
                     if bank.discovery_scope is not None and bank.read_contract is None
@@ -1270,7 +1346,11 @@ class SessionV2:
             if self.bank.read_contract is not None:
                 operation = self.runtime.parse(self.bank.read_contract)["operation"]
                 return {operation: self.runtime.SPECS[operation]}
-            if self.bank.discovery_scope.get("bank_profile_candidate") is True:
+            if (
+                self.bank.discovery_scope.get("bank_profile_candidate") is True
+                or self.bank.discovery_scope.get("public_search_contracts")
+                or self.bank.discovery_scope.get("public_ocr") is not None
+            ):
                 from shahab_mcp_core.profile import SiteProfile
 
                 return self.runtime.discovery_specs(SiteProfile.model_validate(self.runtime.parse(self.bank.profile)))
@@ -1280,7 +1360,11 @@ class SessionV2:
         return self.runtime.SPECS
 
     def _r1_standard_get(self, route: Route) -> bool:
-        if self.bank.discovery_scope is not None and self.bank.discovery_scope.get("bank_profile_candidate") is True:
+        if self.bank.discovery_scope is not None and (
+            self.bank.discovery_scope.get("bank_profile_candidate") is True
+            or self.bank.discovery_scope.get("public_search_contracts")
+            or self.bank.discovery_scope.get("public_ocr") is not None
+        ):
             return self.bank.read_contract is None and route.tool in self.tool_specs()
         standard = getattr(
             getattr(self.runtime, "get", None),
@@ -1546,6 +1630,10 @@ class SessionV2:
                     )
                 else:
                     require(final == url and i not in followed)
+                if "public_referrer_sha256" in reserves[i]:
+                    require(
+                        obs["request_sha256"] == reserves[i]["public_referrer_sha256"] and not obs.get("redirect_chain")
+                    )
                 require(obs["response_bytes"] == settled[i]["count"] and i not in matched)
                 body, _ = self._r1_raw(obs["sha256"])
                 require(body.stat().st_size == obs["response_bytes"])
@@ -2006,8 +2094,65 @@ class SessionV2:
                 reviewed_display_selectors=reviewed,
             )
             require(data.get("embedded_documents", []) == projection.get("embedded_documents", []))
+            from shahab_mcp_core.public_search_contract import PublicSearchContractError, verify_public_search_contract
+
+            contracts = scope.get("public_search_contracts", {})
+            require(contracts == getattr(self.host.loaded.profile, "public_search_contracts", {}))
+            searches = []
+            for key, value in contracts.items():
+                try:
+                    verify_public_search_contract(
+                        body.read_bytes(), obs["url"], value, observed_source_sha256=obs["sha256"]
+                    )
+                except PublicSearchContractError:
+                    continue
+                searches.append({"search_id": key, "fields": value["fields"], "network_authority": False})
+            require(data.get("public_searches", []) == searches)
         else:
             require(not data.get("embedded_documents"))
+            require(not data.get("public_searches"))
+
+    def _verify_public_ocr_result(self, args: dict, content: dict, before: int) -> bool:
+        from shahab_mcp_core.profile import _draft_json
+        from shahab_mcp_core.public_document_ocr import configured_ocr, extract_public_pdf_ocr
+        from shahab_mcp_core.registry import PublicRegistry
+
+        require(
+            self.host.requests == before and not content["sources"] and self._r1_registry_pin() == self._r1_state_pin
+        )
+        scope = self.bank.discovery_scope
+        require(scope is not None)
+        signed = scope.get("public_ocr") if scope is not None else None
+        require(signed is not None and signed == self.host.loaded.profile.public_ocr)
+        if content["status"] == "not_supported":
+            require(content["freshness"] == "offline" and content["data"] is None and content["error"] is None)
+            return False
+        require(
+            content["status"] == "partial"
+            and content["freshness"] == "cached"
+            and content["warnings"] == ["ocr_text_unverified"]
+            and content["coverage"]
+            == {"network_dispatches": 0, "legal_acceptance": False, "independent_adjudication_required": True}
+        )
+        row = PublicRegistry(self.host.loaded).get("pages", args["page_id"])
+        require(row and row.get("evidence_status") == "fetched" and row.get("actual_content_type") == "application/pdf")
+        require(
+            self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+            in self._r1_witnesses
+        )
+        body, _ = self._r1_raw(row["content_source_sha256"])
+        engine, limits = configured_ocr(signed, timeout_ceiling=self.host.remaining())
+        # Independent local execution verifies the reported engine output, not
+        # that the OCR's reading is a legally accurate transcription.
+        expected = extract_public_pdf_ocr(
+            body.read_bytes(),
+            expected_source_sha256=row["content_source_sha256"],
+            page_numbers=_draft_json(args["pages_json"]),
+            engine=engine,
+            limits=limits,
+        )
+        require(content["data"] == expected and expected["legal_acceptance"] is False)
+        return True
 
     def _r1_validate_result(self, route: Route, args: dict[str, Any], content: dict, before: int) -> bool:
         from shahab_mcp_core.models import MCPResponse
@@ -2015,8 +2160,10 @@ class SessionV2:
 
         # Pydantic validates the existing Core contract, not a new schema.
         MCPResponse.model_validate(content, strict=True)
+        if route.tool == "ocr_public_document" and self.bank.discovery_scope is not None:
+            return self._verify_public_ocr_result(args, content, before)
         if (
-            route.tool == "render_page"
+            route.tool in ("render_page", "search_public")
             and content["status"] in ("not_supported", "not_found")
             and not content["sources"]
         ):
@@ -2113,6 +2260,7 @@ class SessionV2:
                     "request_sha256",
                 ):
                     require(source[field] == observed[field])
+                require(source.get("response_referrer_policy") == observed.get("response_referrer_policy"))
                 require(
                     source["freshness"] == "live"
                     and source["tls_verification"] == "verified"
@@ -2129,7 +2277,7 @@ class SessionV2:
             require(used == set(current))
             data = content["data"]
             if isinstance(data, dict):
-                if self.bank.discovery_scope is not None and route.tool in ("open_site", "read_page"):
+                if self.bank.discovery_scope is not None and route.tool in ("open_site", "read_page", "search_public"):
                     self._verify_public_document_projection(args, data, current)
                 for collection in ("items", "services", "systems"):
                     for row in data.get(collection, []):
