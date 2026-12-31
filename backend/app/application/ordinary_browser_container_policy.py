@@ -85,7 +85,10 @@ class WorkerContainerPolicy:
             )
             or not all(type(x) in (float, int) and math.isfinite(x) for x in (self.approved_at, self.expires_at))
             or self.approved_at >= self.expires_at
-            or (self.seccomp_sha256 is not None and (type(self.seccomp_sha256) is not str or not _HEX.fullmatch(self.seccomp_sha256)))
+            or (
+                self.seccomp_sha256 is not None
+                and (type(self.seccomp_sha256) is not str or not _HEX.fullmatch(self.seccomp_sha256))
+            )
         ):
             raise WorkerIsolationError("ordinary_browser_isolation_policy_invalid")
 
@@ -138,8 +141,11 @@ class WorkerIsolationProof:
 
 
 def verify_worker_container_inspect(
-    inspect: dict[str, Any], policy: WorkerContainerPolicy, *, now: float | None = None,
-    seccomp_profile_bytes: bytes | None = None
+    inspect: dict[str, Any],
+    policy: WorkerContainerPolicy,
+    *,
+    now: float | None = None,
+    seccomp_profile_bytes: bytes | None = None,
 ) -> WorkerIsolationProof:
     """Check actual orchestrator-owned docker inspect metadata; never infer from flags.
 
@@ -177,20 +183,20 @@ def verify_worker_container_inspect(
         need(host["IpcMode"] == "private" and host.get("PidMode", "") in ("", "private"))
         need(host.get("UTSMode", "") in ("", "private") and host.get("CgroupnsMode", "") in ("", "private"))
         need(host.get("UsernsMode", "") != "host")
-        opts=host.get("SecurityOpt")
+        opts = host.get("SecurityOpt")
         if policy.seccomp_sha256 is None:
             need(seccomp_profile_bytes is None and opts in (["no-new-privileges"], ["no-new-privileges:true"]))
         else:
             if type(seccomp_profile_bytes) is not bytes:
                 raise WorkerIsolationError("ordinary_browser_isolation_unverified")
-            need(hashlib.sha256(seccomp_profile_bytes).hexdigest()==policy.seccomp_sha256)
+            need(hashlib.sha256(seccomp_profile_bytes).hexdigest() == policy.seccomp_sha256)
             # Docker serializes the file as compact JSON in actual inspect;
             # verify the canonical structured policy rather than trusting a path.
-            need(type(opts) is list and len(opts)==2 and all(type(x) is str for x in opts))
-            need(sum(x in ("no-new-privileges","no-new-privileges:true") for x in opts)==1)
-            seccomp=[x.removeprefix("seccomp=") for x in opts if x.startswith("seccomp=")]
-            need(len(seccomp)==1 and seccomp[0].startswith("{"))
-            need(json.loads(seccomp[0])==json.loads(seccomp_profile_bytes))
+            need(type(opts) is list and len(opts) == 2 and all(type(x) is str for x in opts))
+            need(sum(x in ("no-new-privileges", "no-new-privileges:true") for x in opts) == 1)
+            seccomp = [x.removeprefix("seccomp=") for x in opts if x.startswith("seccomp=")]
+            need(len(seccomp) == 1 and seccomp[0].startswith("{"))
+            need(json.loads(seccomp[0]) == json.loads(seccomp_profile_bytes))
         need(host.get("PortBindings") in (None, {}) and host.get("PublishAllPorts", False) is False)
         need(host.get("Devices") in (None, []) and host.get("DeviceRequests") in (None, []))
         need(host.get("ExtraHosts") in (None, []) and host.get("Links") in (None, []))
@@ -244,8 +250,14 @@ def verify_worker_container_inspect(
         }
         witness = hashlib.sha256(json.dumps(observation, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         return WorkerIsolationProof(
-            policy.session_id, policy.authority_sha256, container_id, policy.image_id, now, policy.expires_at, witness,
-            seccomp_sha256=policy.seccomp_sha256
+            policy.session_id,
+            policy.authority_sha256,
+            container_id,
+            policy.image_id,
+            now,
+            policy.expires_at,
+            witness,
+            seccomp_sha256=policy.seccomp_sha256,
         )
     except WorkerIsolationError:
         raise

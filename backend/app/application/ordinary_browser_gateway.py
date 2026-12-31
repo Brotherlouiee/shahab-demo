@@ -305,8 +305,12 @@ class GatewaySession:
             authority = self._authority
             if authority is None:
                 raise GatewayDenied()
-            _check(self.stream_allowed(row) and not row.peer_verified and _public_pin(actual_ip)
-                   and ipaddress.ip_address(actual_ip) == ipaddress.ip_address(row.lease.pinned_public_ip))
+            _check(
+                self.stream_allowed(row)
+                and not row.peer_verified
+                and _public_pin(actual_ip)
+                and ipaddress.ip_address(actual_ip) == ipaddress.ip_address(row.lease.pinned_public_ip)
+            )
             try:
                 authority.record_connected(row.accounting, actual_ip=actual_ip)
             except Exception:

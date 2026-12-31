@@ -35,47 +35,114 @@ class FixtureAuthority:
         return reservation
 
     def record_connected(self, reservation, *, actual_ip):
-        self.connected.append((reservation,actual_ip))
+        self.connected.append((reservation, actual_ip))
 
     def settle_connect(self, reservation, **result):
         self.settled.append((reservation, result))
-
 
 
 class ExistingHostAuthorityAdapterTests(unittest.TestCase):
     def test_no_standalone_authority_and_exact_binding(self):
         import hashlib
         from unittest.mock import Mock
-        from backend.tests.test_ordinary_browser_container_policy import policy, fixture
+
         from backend.app.application.ordinary_browser_container_policy import verify_worker_container_inspect
         from backend.app.application.ordinary_browser_host_authority import ExistingHostConnectAuthority
-        p=policy(); raw=b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
-        sec=hashlib.sha256(raw).hexdigest()
-        scope=dict(origin="https://public.example.com",public_ip="8.8.8.8",expires_at="1970-01-01T00:03:20+00:00",
-                   worker=dict(image_id=p.image_id,uid=p.uid,gid=p.gid,seccomp_sha256=sec,memory_bytes=p.memory_bytes,
-                               pids_limit=p.pids_limit,cpu_nanos=p.cpu_nanos,tmpfs_bytes=p.tmpfs_bytes,shm_bytes=p.shm_bytes))
-        digest=hashlib.sha256(json.dumps(scope,sort_keys=True,separators=(",",":")).encode()).hexdigest()
-        p=replace(p,authority_sha256=digest,seccomp_sha256=sec)
-        data=fixture();data["Config"]["Labels"]["shahab.authority_sha256"]=digest
-        data["HostConfig"]["SecurityOpt"]=["no-new-privileges","seccomp="+raw.decode()]
-        proof=verify_worker_container_inspect(data,p,now=110,seccomp_profile_bytes=raw)
-        host=Mock();host.bind_ordinary_browser.return_value=False
+        from backend.tests.test_ordinary_browser_container_policy import fixture, policy
+
+        p = policy()
+        raw = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        sec = hashlib.sha256(raw).hexdigest()
+        scope = dict(
+            origin="https://public.example.com",
+            public_ip="8.8.8.8",
+            expires_at="1970-01-01T00:03:20+00:00",
+            worker=dict(
+                image_id=p.image_id,
+                uid=p.uid,
+                gid=p.gid,
+                seccomp_sha256=sec,
+                memory_bytes=p.memory_bytes,
+                pids_limit=p.pids_limit,
+                cpu_nanos=p.cpu_nanos,
+                tmpfs_bytes=p.tmpfs_bytes,
+                shm_bytes=p.shm_bytes,
+            ),
+        )
+        digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        p = replace(p, authority_sha256=digest, seccomp_sha256=sec)
+        data = fixture()
+        data["Config"]["Labels"]["shahab.authority_sha256"] = digest
+        data["HostConfig"]["SecurityOpt"] = ["no-new-privileges", "seccomp=" + raw.decode()]
+        proof = verify_worker_container_inspect(data, p, now=110, seccomp_profile_bytes=raw)
+        host = Mock()
+        host.bind_ordinary_browser.return_value = False
         with self.assertRaises(GatewayDenied):
-            ExistingHostConnectAuthority(host=host,owner="fixture",scope=scope,policy=p,proof=proof,clock=lambda:120)
-        host.bind_ordinary_browser.return_value=True
-        adapter=ExistingHostConnectAuthority(host=host,owner="fixture",scope=scope,policy=p,proof=proof,clock=lambda:120)
-        request=ConnectAdmission(p.session_id,digest,"event","public.example.com","8.8.8.8",130,200)
-        host.reserve_ordinary_wire.return_value=None
-        with self.assertRaises(GatewayDenied):adapter.reserve_connect(request)
-        host.reserve_ordinary_wire.return_value="actual-host-token"
-        row=adapter.reserve_connect(request)
-        host.record_ordinary_wire_peer.return_value=True
-        with self.assertRaises(GatewayDenied):adapter.record_connected(row,actual_ip="1.1.1.1")
-        adapter.record_connected(row,actual_ip="8.8.8.8")
-        host.settle_ordinary_wire.return_value=True
-        adapter.settle_connect(row,sent_wire_bytes=60,received_wire_bytes=80,outcome="complete")
-        host.settle_ordinary_wire.assert_called_once_with(owner="fixture",context_id=p.session_id,token="actual-host-token",sent=60,received=80,outcome="complete")
-        with self.assertRaises(GatewayDenied):adapter.settle_connect(row,sent_wire_bytes=0,received_wire_bytes=0,outcome="complete")
+            ExistingHostConnectAuthority(
+                host=host, owner="fixture", scope=scope, policy=p, proof=proof, clock=lambda: 120
+            )
+        host.bind_ordinary_browser.return_value = True
+        from threading import RLock
+
+        host.lock = RLock()
+        host.p = {"bank_id": "legal", "response_bytes": 1000, "total_bytes": 1500}
+        host.used = 700
+        host.reserved = 50
+        host.remaining.return_value = 20
+        host.prepare_ordinary_browser_request.return_value = True
+        host.handle.return_value = "actual-http-token"
+        host.ordinary_browser_bindings = {"fixture": {"peer_proven": True}}
+        adapter = ExistingHostConnectAuthority(
+            host=host, owner="fixture", scope=scope, policy=p, proof=proof, clock=lambda: 120
+        )
+        with self.assertRaises(GatewayDenied):
+            adapter.admit_http(
+                request_id="write",
+                url="https://public.example.com/",
+                method="POST",
+                resource_type="Document",
+                has_post_data=True,
+            )
+        http_grant = adapter.admit_http(
+            request_id="event",
+            url="https://public.example.com/",
+            method="GET",
+            resource_type="Document",
+            has_post_data=False,
+        )
+        reserve_call = host.handle.call_args
+        self.assertEqual(reserve_call.args[2]["max_response_bytes"], 750)
+        self.assertEqual(
+            reserve_call.kwargs["catalog_context"], ("site_ordinary_browser", "legal", p.session_id, "event")
+        )
+        adapter.record_http_decoded(http_grant, sequence=1, count=20)
+        request = ConnectAdmission(p.session_id, digest, "event", "public.example.com", "8.8.8.8", 130, 200)
+        host.reserve_ordinary_wire.return_value = None
+        with self.assertRaises(GatewayDenied):
+            adapter.reserve_connect(request)
+        host.reserve_ordinary_wire.return_value = "actual-host-token"
+        row = adapter.reserve_connect(request)
+        host.record_ordinary_wire_peer.return_value = True
+        with self.assertRaises(GatewayDenied):
+            adapter.record_connected(row, actual_ip="1.1.1.1")
+        adapter.record_connected(row, actual_ip="8.8.8.8")
+        host.settle_ordinary_wire.return_value = True
+        adapter.settle_connect(row, sent_wire_bytes=60, received_wire_bytes=80, outcome="complete")
+        host.settle_ordinary_wire.assert_called_once_with(
+            owner="fixture",
+            context_id=p.session_id,
+            token="actual-host-token",
+            sent=60,
+            received=80,
+            outcome="complete",
+        )
+        adapter.settle_http(http_grant, response_bytes=20, outcome="response")
+        self.assertEqual(
+            host.handle.call_args.args[2], {"token": "actual-http-token", "response_bytes": 20, "outcome": "response"}
+        )
+        with self.assertRaises(GatewayDenied):
+            adapter.settle_connect(row, sent_wire_bytes=0, received_wire_bytes=0, outcome="complete")
+
 
 class GatewayPolicyTests(unittest.TestCase):
     def setUp(self):
