@@ -283,9 +283,13 @@ class SessionV2:
         if not self._r1_standard_get(route):
             return None
         # These GET tools are entirely local; do not renew early on their behalf.
-        if route.tool in ("categories", "search", "list_pages") or (
-            route.tool == "sitemap" and not args.get("refresh")
-        ):
+        if route.tool in (
+            "categories",
+            "search",
+            "list_pages",
+            "draft_bank_profile",
+            "validate_bank_profile_draft",
+        ) or (route.tool == "sitemap" and not args.get("refresh")):
             return None
         from shahab_mcp_core.profile import BankProfile, SiteProfile
 
@@ -730,7 +734,11 @@ class SessionV2:
                 route.bank == first.bank == profile["site_id" if bank.discovery_scope is not None else "bank_id"]
                 and route.tool
                 in (
-                    (get.BROWSER_DISCOVERY if bank.discovery_scope.get("browser_render") else get.DISCOVERY)
+                    (
+                        self.tool_specs()
+                        if bank.discovery_scope.get("bank_profile_candidate")
+                        else (get.BROWSER_DISCOVERY if bank.discovery_scope.get("browser_render") else get.DISCOVERY)
+                    )
                     if bank.discovery_scope is not None and bank.read_contract is None
                     else get.STANDARD
                 )
@@ -1262,12 +1270,18 @@ class SessionV2:
             if self.bank.read_contract is not None:
                 operation = self.runtime.parse(self.bank.read_contract)["operation"]
                 return {operation: self.runtime.SPECS[operation]}
+            if self.bank.discovery_scope.get("bank_profile_candidate") is True:
+                from shahab_mcp_core.profile import SiteProfile
+
+                return self.runtime.discovery_specs(SiteProfile.model_validate(self.runtime.parse(self.bank.profile)))
             if self.bank.discovery_scope.get("browser_render") is not None:
                 return self.runtime.BROWSER_DISCOVERY_SPECS
             return self.runtime.DISCOVERY_SPECS
         return self.runtime.SPECS
 
     def _r1_standard_get(self, route: Route) -> bool:
+        if self.bank.discovery_scope is not None and self.bank.discovery_scope.get("bank_profile_candidate") is True:
+            return self.bank.read_contract is None and route.tool in self.tool_specs()
         standard = getattr(
             getattr(self.runtime, "get", None),
             ("BROWSER_DISCOVERY" if self.bank.discovery_scope.get("browser_render") else "DISCOVERY")
@@ -1689,7 +1703,7 @@ class SessionV2:
             from shahab_mcp_core.discovery import SiteDiscoveryAdapter
 
             require(
-                tool in ("list_pages", "search")
+                tool in ("list_pages", "search", "draft_bank_profile", "validate_bank_profile_draft")
                 or (tool == "read_page" and not registry.get("pages", args.get("page_id")))
             )
             discovery_adapter = SiteDiscoveryAdapter(
@@ -2223,6 +2237,78 @@ class SessionV2:
         self._r1_state_pin = self._r1_registry_pin()
         return local
 
+    def _save_profile_draft(self, route: Route, content: dict[str, Any]) -> None:
+        """Persist only the independently checked non-operational artifact.
+
+        The signed discovery directory remains the existing private evidence
+        boundary. Content-addressed versions are not a bank publication or a
+        second registry, and the agent cannot choose filesystem paths.
+        """
+        from shahab_mcp_core.profile import load_profile
+        from shahab_mcp_core.registry import AtomicJsonState
+
+        require(
+            self.bank.discovery_scope is not None
+            and self.bank.discovery_scope.get("bank_profile_candidate") is True
+            and route.tool in ("draft_bank_profile", "validate_bank_profile_draft")
+            and self.private.resolve(strict=True) == self.private
+            and self.private.is_dir()
+            and not self.private.is_symlink()
+        )
+        artifact = content["data"]["artifact"]
+        require(artifact["publication"] == "draft_only" and artifact["network_authority"] is False)
+        profile_bytes = json.dumps(
+            artifact["profile"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+        require(sha256(profile_bytes).hexdigest() == artifact["profile_sha256"])
+        draft_digest = sha256(encoded(artifact)).hexdigest()
+        parent = self.private
+        for part in ("profile-drafts", self.identifier.hex, draft_digest):
+            parent = parent / part
+            parent.mkdir(exist_ok=True)
+            require(not parent.is_symlink() and parent.resolve(strict=True) == parent and parent.is_dir())
+        profile_path = parent / "bank.json"
+        evidence_path = parent / "evidence.json"
+        require(profile_path.resolve() == profile_path and not profile_path.is_symlink())
+        require(evidence_path.resolve() == evidence_path and not evidence_path.is_symlink())
+        if not profile_path.exists():
+            # Publish an exact canonical file only after the model and Host
+            # checked it; existing digest-addressed content is never replaced.
+            with tempfile.NamedTemporaryFile(dir=parent, prefix=".draft-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(profile_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                if profile_path.exists():
+                    require(profile_path.read_bytes() == profile_bytes)
+                else:
+                    os.replace(temporary, profile_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        require(profile_path.read_bytes() == profile_bytes)
+        require(load_profile(profile_path).profile.model_dump(mode="json") == artifact["profile"])
+        store = AtomicJsonState(evidence_path)
+        previous = store.read()
+        record = dict(
+            artifact_sha256=draft_digest,
+            profile_sha256=artifact["profile_sha256"],
+            provenance=artifact["provenance"],
+            schema_version=artifact["profile"]["schema_version"],
+            source_artifact=dict(self.bank.artifact),
+            source_scope_binding=self.bank.binding(),
+            session=self.identifier.hex,
+            validation=artifact["validation"],
+            publication="draft_only",
+            network_authority=False,
+        )
+        if previous is not None:
+            require({k: v for k, v in previous.items() if k != "independently_revalidated"} == record)
+        record["independently_revalidated"] = route.tool == "validate_bank_profile_draft" or bool(
+            previous and previous.get("independently_revalidated")
+        )
+        store.write(record)
+
     def _verify_durable_result(self, route: Route, content: dict[str, Any]) -> None:
         """Verify the same persistent Host receipt and current-source identity, not a local replay."""
         host = self.host
@@ -2302,6 +2388,11 @@ class SessionV2:
                 else "SPECS",
                 None,
             )
+            if (
+                self.bank.discovery_scope is not None
+                and self.bank.discovery_scope.get("bank_profile_candidate") is True
+            ):
+                specs = self.tool_specs()
             spec = specs.get(route.tool) if isinstance(specs, dict) else None
             if spec is None:
                 require(dict(route.arguments) == args)
@@ -2363,6 +2454,13 @@ class SessionV2:
                     raise
                 self._check(route)
                 self._r1_local_accepted |= local
+                if (
+                    local
+                    and route.tool in ("draft_bank_profile", "validate_bank_profile_draft")
+                    and content["status"] == "ok"
+                ):
+                    await asyncio.to_thread(self._save_profile_draft, route, content)
+                    self._check(route)
             elif self.bank.durable is not None:
                 await asyncio.to_thread(self._verify_durable_result, route, content)
                 self._check(route)

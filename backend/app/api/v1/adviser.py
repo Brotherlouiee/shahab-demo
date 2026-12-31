@@ -105,6 +105,11 @@ def published_bindings(installed: Mapping[str, AdviserRead]) -> dict[str, Advise
             or bool(binding.discovery_aliases) != (binding.bank.discovery_scope is not None)
             or (
                 binding.bank.discovery_scope is not None
+                and profile.get("bank_profile_candidate", False)
+                is not binding.bank.discovery_scope.get("bank_profile_candidate", False)
+            )
+            or (
+                binding.bank.discovery_scope is not None
                 and (
                     not binding.issue_request
                     or profile.get("configured_gets", [])

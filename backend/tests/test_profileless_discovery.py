@@ -611,3 +611,94 @@ class BrowserProjectionTests(unittest.TestCase):
             content["coverage"]["denied_public_resources"][0]["url"] = url + "api/public?token=hidden"
             with self.assertRaises(Denied):
                 session._verify_browser_projection({"max_chars": 8}, content, 0)
+
+
+class ProfileDraftArtifactTests(unittest.TestCase):
+    def test_private_artifact_is_exact_and_validation_does_not_publish(self):
+        from uuid import uuid4
+
+        from shahab_mcp_core.parsers import entity_id
+        from shahab_mcp_core.profile import SiteProfile, build_observed_bank_profile, load_profile
+
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as path:
+            private = Path(path).resolve()
+            profile = SiteProfile(
+                site_id="fixture_bank",
+                site_name="\u0628\u0627\u0646\u06a9",
+                official_domains=["example.test"],
+                base_url="https://example.test/",
+                bank_profile_candidate=True,
+            )
+            page = entity_id(profile.site_id, "page", profile.base_url)
+            row = dict(
+                page_id=page,
+                url=profile.base_url,
+                evidence_status="fetched",
+                content_source_url=profile.base_url,
+                content_source_sha256="a" * 64,
+                content_observed_at="2026-12-31T00:00:00+00:00",
+                actual_content_type="text/html",
+            )
+            draft = build_observed_bank_profile(
+                profile, lambda i: row if i == page else None, tool_prefix="fixture", source_routes={"home": [page]}
+            )
+            bank = SimpleNamespace(
+                discovery_scope={"bank_profile_candidate": True}, artifact={"version": "test"}, binding=lambda: "b" * 64
+            )
+            session = SimpleNamespace(private=private, identifier=uuid4(), bank=bank)
+            data = {"data": {"artifact": draft}}
+            SessionV2._save_profile_draft(session, SimpleNamespace(tool="draft_bank_profile"), data)
+            paths = list(private.glob("profile-drafts/*/*/bank.json"))
+            self.assertEqual(len(paths), 1)
+            self.assertEqual(sha256(paths[0].read_bytes()).hexdigest(), draft["profile_sha256"])
+            self.assertEqual(load_profile(paths[0]).profile.model_dump(mode="json"), draft["profile"])
+            witness = paths[0].with_name("evidence.json")
+            self.assertFalse(json.loads(witness.read_bytes())["independently_revalidated"])
+            SessionV2._save_profile_draft(session, SimpleNamespace(tool="validate_bank_profile_draft"), data)
+            record = json.loads(witness.read_bytes())
+            self.assertTrue(record["independently_revalidated"])
+            self.assertEqual(record["publication"], "draft_only")
+            self.assertFalse(record["network_authority"])
+            self.assertEqual(len(list(private.glob("profile-drafts/*/*/bank.json"))), 1)
+
+    def test_backend_recomputes_draft_and_rejects_tampered_worker_result(self):
+        from shahab_mcp_core.discovery import SiteDiscoveryAdapter
+        from shahab_mcp_core.profile import LoadedSiteProfile, SiteProfile
+        from shahab_mcp_core.registry import PublicRegistry
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            site = SiteProfile(
+                site_id="fixture_bank",
+                site_name="Bank",
+                official_domains=["example.test"],
+                base_url="https://example.test/",
+                bank_profile_candidate=True,
+            )
+            loaded = LoadedSiteProfile(site, root / "site.json", root)
+            registry = PublicRegistry(loaded)
+            row = registry.put(
+                "pages",
+                "page",
+                site.base_url,
+                dict(
+                    evidence_status="fetched",
+                    content_source_url=site.base_url,
+                    content_source_sha256="a" * 64,
+                    content_observed_at="2026-12-31T00:00:00+00:00",
+                    actual_content_type="text/html",
+                ),
+                "page_id",
+            )
+            adapter = SiteDiscoveryAdapter(loaded, client=object(), registry=registry, authorization_provider=object())
+            args = {"tool_prefix": "fixture", "source_routes_json": json.dumps({"home": [row["page_id"]]})}
+            content = adapter.call("draft_bank_profile", args).model_dump(mode="json")
+            SessionV2._r1_local_expected(None, registry, "draft_bank_profile", args, content)
+            content["data"]["artifact"]["profile_sha256"] = "0" * 64
+            with self.assertRaises(Denied):
+                SessionV2._r1_local_expected(None, registry, "draft_bank_profile", args, content)
