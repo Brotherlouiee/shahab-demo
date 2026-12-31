@@ -2585,6 +2585,20 @@ class SessionV2:
         finally:
             lease.close()
 
+    def _validate_call_arguments(self, route: Route, args: dict[str, Any]) -> None:
+        """Validate discovery input against the same signed-profile inventory advertised to the agent."""
+        if self.bank.discovery_scope is not None and self.bank.read_contract is None:
+            specs = self.tool_specs()
+        else:
+            specs = getattr(self.runtime, "SPECS", None)
+        spec = specs.get(route.tool) if isinstance(specs, dict) else None
+        if spec is None:
+            require(dict(route.arguments) == args)
+        else:
+            validator = getattr(self.runtime, "Draft202012Validator", None)
+            schema = spec.json_schema(read_contract=True) if self.bank.read_contract is not None else spec.json_schema()
+            require(validator is not None and validator(schema).is_valid(args))
+
     async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Accept only the agent's selection. Do not select or retry a tool."""
         require(self.owner is asyncio.current_task() and not self.closed and self.current is None)
@@ -2599,27 +2613,7 @@ class SessionV2:
             route = choices[0]
             args = arguments
             policy, _ = self._authority(route)
-            specs = getattr(
-                self.runtime,
-                ("BROWSER_DISCOVERY_SPECS" if self.bank.discovery_scope.get("browser_render") else "DISCOVERY_SPECS")
-                if self.bank.discovery_scope is not None and self.bank.read_contract is None
-                else "SPECS",
-                None,
-            )
-            if (
-                self.bank.discovery_scope is not None
-                and self.bank.discovery_scope.get("bank_profile_candidate") is True
-            ):
-                specs = self.tool_specs()
-            spec = specs.get(route.tool) if isinstance(specs, dict) else None
-            if spec is None:
-                require(dict(route.arguments) == args)
-            else:
-                validator = getattr(self.runtime, "Draft202012Validator", None)
-                schema = (
-                    spec.json_schema(read_contract=True) if self.bank.read_contract is not None else spec.json_schema()
-                )
-                require(validator is not None and validator(schema).is_valid(args))
+            self._validate_call_arguments(route, args)
             dispatch_window = self._selected_dispatch_window(route, args)
             preferred_window = self._preferred_route_dispatch_window(route, args, dispatch_window)
             needs_renewal = self._check_available(

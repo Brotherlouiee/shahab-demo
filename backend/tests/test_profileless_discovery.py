@@ -747,6 +747,55 @@ class ProfileDraftArtifactTests(unittest.TestCase):
 
 
 class LegalCapabilityAuthorityTests(unittest.TestCase):
+    def test_public_search_admission_matches_advertised_signed_profile_schema(self):
+        from jsonschema import Draft202012Validator
+        from shahab_mcp_core.contracts import SITE_DISCOVERY_TOOLS, discovery_tools
+        from shahab_mcp_core.profile import SiteProfile
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        url = "https://example.test/"
+        contract = {
+            "source_url": url,
+            "source_sha256": "a" * 64,
+            "action_url": url + "results",
+            "form_selector": "#find",
+            "fields": {"q": {"kind": "text", "required": True, "control_selector": "#q", "max_length": 40}},
+            "query_bytes": 256,
+            "proof": {"kind": "form_get"},
+        }
+        signed = {"law": contract}
+        profile = SiteProfile(
+            site_id="legal_site",
+            site_name="Legal",
+            base_url=url,
+            official_domains=["example.test"],
+            public_search_contracts=signed,
+        )
+        scope = {"root": url, "mode": "observed_public_get", "public_search_contracts": signed}
+        bank = SimpleNamespace(
+            discovery_scope=scope,
+            profile=profile.model_dump_json().encode(),
+            read_contract=None,
+        )
+        runtime = SimpleNamespace(
+            parse=json.loads,
+            DISCOVERY_SPECS={spec.name: spec for spec in SITE_DISCOVERY_TOOLS},
+            discovery_specs=lambda loaded: {spec.name: spec for spec in discovery_tools(loaded)},
+            Draft202012Validator=Draft202012Validator,
+        )
+        route = Route("legal-public", "legal_site", "search_public", url, (), "public-content", "public-read")
+        session = SessionV2(SimpleNamespace(), {route: 1}, bank, runtime, Path("."), lambda _: None)
+        args = {"page_id": "a" * 24, "search_id": "law", "arguments_json": '{"q":"Public law"}'}
+        self.assertNotIn("search_public", runtime.DISCOVERY_SPECS)
+        self.assertIn("search_public", session.tool_specs())
+        self.assertTrue(session._r1_standard_get(route))
+        session._validate_call_arguments(route, args)
+        for invalid in ({**args, "extra": True}, {**args, "arguments_json": {"q": "Public law"}}, {}):
+            with self.assertRaises(Denied):
+                session._validate_call_arguments(route, invalid)
+
     def test_signed_search_host_and_backend_recompute_destination(self):
         from datetime import UTC, datetime
         from unittest.mock import patch
