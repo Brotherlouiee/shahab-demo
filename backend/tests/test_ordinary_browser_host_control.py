@@ -1,0 +1,228 @@
+"""Actual Linux private UDS + existing Core Host ledger; no external I/O."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import socket
+import sys
+import tempfile
+import time
+import unittest
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+from backend.app.application.ordinary_browser_container_policy import verify_worker_container_inspect
+from backend.app.application.ordinary_browser_gateway import GatewayDenied, GatewaySession
+from backend.app.application.ordinary_browser_host_authority import ExistingHostConnectAuthority
+from backend.app.application.ordinary_browser_host_control import HostBrowserControl, UnixBrowserControlSocket
+from backend.tests.test_ordinary_browser_container_policy import fixture, policy
+
+
+@unittest.skipUnless(sys.platform.startswith("linux") and hasattr(socket, "SO_PEERCRED"), "actual Linux UDS")
+class RealOrdinaryControlTests(unittest.TestCase):
+    def test_existing_host_control_dispatch_no_external_source(self):
+        self._exercise(use_socket=False)
+
+    def test_real_worker_control_existing_host_no_external_source(self):
+        self._exercise(use_socket=True)
+
+    def _exercise(self, *, use_socket):
+        try:
+            import test_host_authority as h
+            from shahab_mcp_core.ordinary_browser_native_guard import compile_native_guard
+            from shahab_mcp_core.ordinary_browser_worker import ChromiumWorkerConfig, UnixBrowserControlClient
+        except ImportError:
+            self.skipTest("exact new canonical Core + Host script required")
+        uid = os.geteuid()
+        if uid == 0:
+            self.skipTest("nonroot fixture required")
+        now = time.time()
+        stamp = lambda x: datetime.fromtimestamp(x, UTC).isoformat()  # noqa: E731
+        raw = b'{"defaultAction":"SCMP_ACT_ERRNO","syscalls":[]}'
+        sec = hashlib.sha256(raw).hexdigest()
+        browser = "a" * 64
+        root = "https://public.example.com/"
+        with tempfile.TemporaryDirectory(prefix="ordinary-control-") as folder:
+            path = Path(folder).resolve()
+            p = replace(
+                policy(),
+                uid=uid,
+                gid=uid,
+                approved_at=now - 10,
+                expires_at=now + 60,
+                socket_directory=str(path),
+                seccomp_sha256=sec,
+            )
+            scope = dict(
+                origin=root.rstrip("/"),
+                initial_url=root,
+                public_ip="8.8.8.8",
+                approved_at=stamp(now - 10),
+                expires_at=stamp(now + 60),
+                navigation_rules=[{"path": "/", "allowed_query_names": []}],
+                resource_rules=[
+                    {
+                        "path": "/style.css",
+                        "allowed_query_names": [],
+                        "resource_types": ["Stylesheet"],
+                        "methods": ["GET"],
+                    }
+                ],
+                wire_budget={"total_bytes": 1000, "per_connection_bytes": 500},
+                worker=dict(
+                    image_id=p.image_id,
+                    chromium_sha256=browser,
+                    seccomp_sha256=sec,
+                    uid=uid,
+                    gid=uid,
+                    memory_bytes=p.memory_bytes,
+                    pids_limit=p.pids_limit,
+                    cpu_nanos=p.cpu_nanos,
+                    tmpfs_bytes=p.tmpfs_bytes,
+                    shm_bytes=p.shm_bytes,
+                ),
+            )
+            digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            p = replace(p, authority_sha256=digest)
+            data = fixture()
+            data["Config"]["User"] = f"{uid}:{uid}"
+            data["Config"]["Labels"]["shahab.authority_sha256"] = digest
+            data["HostConfig"]["SecurityOpt"] = ["no-new-privileges", "seccomp=" + raw.decode()]
+            data["Mounts"][0]["Source"] = str(path)
+            proof = verify_worker_container_inspect(data, p, now=now, seccomp_profile_bytes=raw)
+            host = h.Host(
+                dict(
+                    version=1,
+                    mode="live",
+                    bank_id="legal",
+                    run_id="control-fixture",
+                    seconds=60,
+                    expires=stamp(now + 60),
+                    discovery_scope={"ordinary_browser": scope},
+                    response_bytes=1000,
+                    total_bytes=2000,
+                    requests=2,
+                    seeds=[root],
+                ),
+                path / "audit.jsonl",
+                60,
+                loaded=SimpleNamespace(profile=SimpleNamespace(ordinary_browser=scope)),
+            )
+            auth = ExistingHostConnectAuthority(host=host, owner="fixture", scope=scope, policy=p, proof=proof)
+            gateway = GatewaySession(
+                context_id=p.session_id,
+                authority_sha256=digest,
+                worker_uid=uid,
+                expires_at=p.expires_at,
+                authority=auth,
+                transport_host="public.example.com",
+                transport_public_ip="8.8.8.8",
+            )
+            plan = compile_native_guard(scope, verified_scope_sha256=digest)
+            with self.assertRaises(GatewayDenied):
+                HostBrowserControl(
+                    authority=auth, gateway=gateway, native_rules_sha256="0" * 64, chromium_sha256=browser
+                )
+            control = HostBrowserControl(
+                authority=auth, gateway=gateway, native_rules_sha256=plan.rules_sha256, chromium_sha256=browser
+            )
+            secret = gateway.worker_launch_secret()
+
+            def frame(seq, op, args):
+                return dict(
+                    protocol="shahab-ordinary-control-v1",
+                    context_id=p.session_id,
+                    secret=secret,
+                    sequence=seq,
+                    op=op,
+                    args=args,
+                )
+
+            with self.assertRaises(GatewayDenied):
+                control.dispatch(uid=uid + 1, frame=frame(1, "connect", {"host": "public.example.com"}))
+            endpoint = UnixBrowserControlSocket(path / "control.sock", control) if use_socket else None
+            if endpoint is not None:
+                endpoint.start()
+            config = ChromiumWorkerConfig(
+                p.session_id,
+                uid,
+                1,
+                Path("/unused"),
+                browser,
+                path / "transport.sock",
+                secret,
+                path,
+                now + 60,
+                path / "control.sock",
+            )
+            if use_socket:
+                client = UnixBrowserControlClient(config)
+            else:
+                # Pure dispatch path, real existing Host ledger. No kernel
+                # transport proof; the separate Linux test proves the UDS.
+                class FixtureControlClient:
+                    seq = 0
+
+                    def invoke(self, op, args):
+                        self.seq += 1
+                        response = control.dispatch(uid=uid, frame=frame(self.seq, op, args))
+                        return response if response["ok"] else None
+
+                    def ready(self, **kw):
+                        assert self.invoke("ready", kw)
+
+                    def admit(self, **kw):
+                        result = self.invoke("admit", kw)
+                        return result["ceiling"] if result else None
+
+                    def lease(self, hostname):
+                        row = self.invoke("connect", {"host": hostname})
+                        return SimpleNamespace(**row["lease"]) if row else None
+
+                    def settle(self, **kw):
+                        assert self.invoke("settle", kw)
+
+                    def close(self):
+                        pass
+
+                client = FixtureControlClient()
+            args = dict(request_id="root", url=root, method="GET", resource_type="Document", has_post_data=False)
+            try:
+                self.assertIsNone(client.lease("public.example.com"))
+                self.assertIsNone(client.admit(**args))
+                self.assertEqual(host.requests, 0)
+                client.ready(scope_sha256=digest, rules_sha256=plan.rules_sha256, chromium_sha256=browser)
+                self.assertIsNone(client.admit(**dict(args, request_id="write", method="POST", has_post_data=True)))
+                self.assertEqual(client.admit(**args), 1000)
+                self.assertEqual((host.requests, host.reserved, host.used), (1, 1000, 0))
+                self.assertIsNone(client.admit(**args))
+                self.assertIsNone(client.lease("other.example.com"))
+                self.assertEqual(client.lease("public.example.com").pinned_public_ip, "8.8.8.8")
+                self.assertIsNone(client.lease("public.example.com"))
+                # No external connector. The unused lease and actual failure
+                # are settled without fabricating a successful TLS or content receipt.
+                client.settle(
+                    request_id="root",
+                    response_bytes=0,
+                    outcome="transport_error",
+                    tls_secure=False,
+                    cached=False,
+                    status=0,
+                )
+                self.assertEqual((host.requests, host.reserved, host.used), (1, 0, 0))
+                client.close()
+            finally:
+                gateway.close()
+                if endpoint is not None:
+                    endpoint.close()
+                else:
+                    control.close()
+                auth.close()
+                host.close()
+            self.assertEqual(host.ordinary_browser_bindings["fixture"]["wire_used"], 0)
+            self.assertIsNone(host.failure)
+            self.assertFalse((path / "control.sock").exists())
