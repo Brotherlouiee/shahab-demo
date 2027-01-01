@@ -92,3 +92,54 @@ class WorkerFailureEvidence(unittest.TestCase):
                 runner.run(host=None, private=Path("/tmp"), core_version="0.2.7.dev54", cancelled=threading.Event())
             self.assertEqual(len(logs.output), 1)
             self.assertTrue(logs.output[0].endswith("reason=" + expected))
+
+
+class ContainerIdReadiness(unittest.TestCase):
+    def test_incremental_docker_cidfile_is_pending_until_exact(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        if not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("Linux Docker cidfile")
+        try:
+            from backend.app.application.ordinary_browser_orchestration import _container_id_if_complete
+        except ImportError:
+            self.skipTest("exact unified Core required")
+        with tempfile.TemporaryDirectory() as folder:
+            cidfile = Path(folder) / "worker.cid"
+            self.assertIsNone(_container_id_if_complete(cidfile))
+            # Deterministic reproduction of the actual CI line-350 race:
+            # the file exists even though Docker has not finished writing it.
+            with cidfile.open("wb", buffering=0) as stream:
+                self.assertIsNone(_container_id_if_complete(cidfile))
+                stream.write(b"a" * 31)
+                self.assertIsNone(_container_id_if_complete(cidfile))
+                stream.write(b"b" * 33)
+                self.assertEqual(_container_id_if_complete(cidfile), "a" * 31 + "b" * 33)
+                stream.write(b"\n")
+                self.assertEqual(_container_id_if_complete(cidfile), "a" * 31 + "b" * 33)
+
+    def test_malformed_or_symlink_cidfile_fails_closed(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        if not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("Linux Docker cidfile")
+        try:
+            from backend.app.application.ordinary_browser_orchestration import _container_id_if_complete
+        except ImportError:
+            self.skipTest("exact unified Core required")
+        with tempfile.TemporaryDirectory() as folder:
+            cidfile = Path(folder) / "worker.cid"
+            for raw in (b"a" * 63 + b"\n", b"a" * 65, b"a" * 30 + b"z", b" " + b"a" * 64):
+                cidfile.write_bytes(raw)
+                with self.assertRaisesRegex(GatewayDenied, "^ordinary_browser_container_id_invalid$"):
+                    _container_id_if_complete(cidfile)
+            cidfile.unlink()
+            target = Path(folder) / "forged"
+            target.write_bytes(b"a" * 64)
+            cidfile.symlink_to(target)
+            with self.assertRaisesRegex(GatewayDenied, "^ordinary_browser_container_id_invalid$"):
+                _container_id_if_complete(cidfile)

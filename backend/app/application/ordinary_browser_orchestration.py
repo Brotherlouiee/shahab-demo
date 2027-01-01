@@ -47,6 +47,33 @@ def _need(value: Any, code: str = "ordinary_browser_orchestration_unverified") -
         raise GatewayDenied(code)
 
 
+def _container_id_if_complete(path: Path) -> str | None:
+    """Docker creates its cidfile before the full ID has been written.
+
+    A missing file or lowercase hex prefix is a pending startup observation,
+    not permission to inspect or dispatch. The caller polls only while its
+    signed deadline and Docker process remain active. Malformed or nonregular
+    files still fail closed; never inspect or remove a partial ID.
+    """
+    code = "ordinary_browser_container_id_invalid"
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise GatewayDenied(code) from None
+    with os.fdopen(fd, "rb") as stream:
+        _need(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), code)
+        raw = stream.read(66)  # exact 64 hex bytes, optional newline, excess sentinel
+    complete_line = raw.endswith(b"\n")
+    value = raw.removesuffix(b"\n")
+    _need(len(value) <= 64 and all(c in b"0123456789abcdef" for c in value), code)
+    if len(value) < 64:
+        _need(not complete_line, code)
+        return None
+    return value.decode("ascii")
+
+
 def _require_worker_exit(proc: Any, control: HostBrowserControl) -> None:
     """Data-free classification of independently observed startup/Host progress."""
     if proc.returncode == 0 and control._ready and not control._active:
@@ -177,6 +204,12 @@ class TrustedInitialBrowserOrchestrator:
                 "ordinary_browser_worker_seccomp_unverified",
                 "ordinary_browser_worker_identity_unverified",
                 "ordinary_browser_private_directory_unverified",
+                "ordinary_browser_container_id_invalid",
+                "ordinary_browser_operation_cancelled",
+                "ordinary_browser_deadline_expired",
+                "ordinary_browser_container_command_unverified",
+                "ordinary_browser_socket_path_invalid",
+                "ordinary_browser_initial_response_unverified",
                 "ordinary_browser_worker_not_ready",
                 "ordinary_browser_worker_no_admission_event",
                 "ordinary_browser_worker_admission_unsettled",
@@ -235,9 +268,9 @@ class TrustedInitialBrowserOrchestrator:
         name = "shahab-ordinary-" + uuid.uuid4().hex
 
         def remaining() -> float:
-            _need(cancelled is None or not cancelled.is_set())
+            _need(cancelled is None or not cancelled.is_set(), "ordinary_browser_operation_cancelled")
             left = min(deadline - time.time(), host.remaining())
-            _need(left > 0)
+            _need(left > 0, "ordinary_browser_deadline_expired")
             return left
 
         if capture_projection:
@@ -290,7 +323,7 @@ class TrustedInitialBrowserOrchestrator:
                 worker["shm_bytes"],
                 seccomp_sha256=worker["seccomp_sha256"],
             )
-            _need("," not in str(sockets))
+            _need("," not in str(sockets), "ordinary_browser_socket_path_invalid")
             args = self._command(
                 "run",
                 "--pull",
@@ -345,9 +378,8 @@ class TrustedInitialBrowserOrchestrator:
                 inspect = None
                 while proc.poll() is None:
                     wait = remaining()
-                    if cidfile.is_file():
-                        cid = cidfile.read_text().strip()
-                        _need(len(cid) == 64 and all(c in "0123456789abcdef" for c in cid))
+                    cid = _container_id_if_complete(cidfile)
+                    if cid is not None:
                         try:
                             row = json.loads(
                                 subprocess.check_output(
@@ -362,7 +394,7 @@ class TrustedInitialBrowserOrchestrator:
                     time.sleep(min(0.05, wait))
                 if not isinstance(inspect, dict):
                     raise GatewayDenied("ordinary_browser_isolation_unverified")
-                _need(inspect["Config"]["Cmd"] == list(_ENTRY))
+                _need(inspect["Config"]["Cmd"] == list(_ENTRY), "ordinary_browser_container_command_unverified")
                 proof = verify_worker_container_inspect(inspect, policy, seccomp_profile_bytes=seccomp)
                 authority = ExistingHostConnectAuthority(host=host, owner=name, scope=scope, policy=policy, proof=proof)
                 gateway = GatewaySession(
@@ -411,10 +443,10 @@ class TrustedInitialBrowserOrchestrator:
                 # startup failures from missing or unresolved admission.
                 _require_worker_exit(proc, control)
                 result = json.loads(stdout)
-                _need(result.get("guard_verified") is True)
+                _need(result.get("guard_verified") is True, "ordinary_browser_guard_unverified")
                 projection = None
                 if capture_projection:
-                    _need(result.get("probe_outcome") == "response")
+                    _need(result.get("probe_outcome") == "response", "ordinary_browser_initial_response_unverified")
                     projection = _verified_projection(control, result.get("public_projection"))
                 else:
                     _need(result.get("probe_outcome") == "transport_error" and "public_projection" not in result)
@@ -425,20 +457,24 @@ class TrustedInitialBrowserOrchestrator:
                 failed = False
                 if proc.poll() is None:
                     try:
-                        if cidfile.is_file():
-                            cid = cidfile.read_text().strip()
-                            if len(cid) == 64 and all(c in "0123456789abcdef" for c in cid):
-                                subprocess.run(
-                                    self._command("rm", "-f", cid),
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=5,
-                                    check=False,
-                                )
-                        proc.kill()
-                        proc.wait(timeout=5)
-                    except (OSError, subprocess.SubprocessError):
+                        cid = _container_id_if_complete(cidfile)
+                        if cid is not None:
+                            subprocess.run(
+                                self._command("rm", "-f", cid),
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5,
+                                check=False,
+                            )
+                    except (OSError, subprocess.SubprocessError, GatewayDenied):
                         failed = True
+                    finally:
+                        if proc.poll() is None:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=5)
+                            except (OSError, subprocess.SubprocessError):
+                                failed = True
                 for resource in (transport, control_endpoint, authority):
                     if resource is not None:
                         try:
