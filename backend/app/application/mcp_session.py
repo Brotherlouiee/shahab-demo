@@ -447,6 +447,7 @@ class SessionV2:
         require(args["bank_id"] == route.bank)
         discovery_scope = getattr(self.bank, "discovery_scope", None)
         if discovery_scope is not None and self.bank.read_contract is None:
+            require(discovery_scope.get("ordinary_browser") is None)
             cors = args.get("browser_cors")
             referral = args.get("public_referrer")
             require(referral is None or route.tool == "read_page")
@@ -744,19 +745,90 @@ class SessionV2:
         require(0 < args["deadline_seconds"] <= remaining / 1e9)
         return None
 
+    def _authorize_ordinary_browser(
+        self, host: Any, owner: str, args: dict[str, Any], context: object
+    ) -> tuple[str, str, str, str]:
+        """Recheck the active C02 question before each in-process browser dispatch.
+
+        Only ExistingHostConnectAuthority supplies the context; no agent or
+        worker IPC argument can supply it. The Core Host consumes the pending
+        event exactly once under its own lock after this independent check.
+        """
+        from shahab_mcp_core.ordinary_browser_policy import ordinary_browser_allows_request
+
+        route = self.current
+        if route is None:
+            raise Denied("inactive")
+        remaining = self._check(route)
+        discovery = self.bank.discovery_scope or {}
+        ordinary = discovery.get("ordinary_browser")
+        if not isinstance(ordinary, dict):
+            raise Denied("ordinary_browser_scope_denied")
+        require(
+            self.bank.read_contract is None
+            and self.host is host
+            and host.p.get("discovery_scope", {}).get("ordinary_browser") == ordinary
+            and host.loaded.profile.ordinary_browser == ordinary
+            and route.tool == "open_site"
+            and route.destination == ordinary["initial_url"]
+            and self._catalog_arguments == {}
+            and type(context) is tuple
+            and len(context) == 4
+            and all(isinstance(item, str) and item for item in context)
+            and context[:2] == ("site_ordinary_browser", route.bank)
+            and args["bank_id"] == route.bank
+            and args["operation"] == self.runtime.get.authority.SEED
+            and args["method"] in {"GET", "OPTIONS"}
+            and args["request_bytes"] == 0
+            and 0 < args["deadline_seconds"] <= remaining / 1e9
+            and 0 < args["max_response_bytes"] <= host.p["response_bytes"]
+            and set(args)
+            == {
+                "bank_id",
+                "operation",
+                "exact_url",
+                "method",
+                "request_bytes",
+                "max_response_bytes",
+                "deadline_seconds",
+            }
+        )
+        ctx = cast(tuple[str, str, str, str], context)
+        state = host.ordinary_browser_bindings.get(owner)
+        require(state is not None and not state["closed"] and state["context"] == ctx[2])
+        pending = state["pending"].get(ctx[3])
+        require(
+            isinstance(pending, tuple)
+            and len(pending) == 3
+            and pending[:2] == (args["exact_url"], args["method"])
+            and ordinary_browser_allows_request(ordinary, *pending)
+            and (pending[2] != "Document" or pending[0] == ordinary["initial_url"])
+        )
+        return ctx
+
     def _bind(self, base: type[Any]) -> type[Any]:
         # Called inside Host.serve's lock. Re-enter the backend event loop so
         # identity/policy readers are never called on the worker mailbox thread.
         loop = asyncio.get_running_loop()
 
         async def verify(
-            method: str, args: dict[str, Any], owner: str
+            method: str, args: dict[str, Any], owner: str, host: Any, ordinary_context: object
         ) -> tuple[str | None, ...] | dict[str, Any] | None:
+            if ordinary_context is not None:
+                require(method == "reserve")
+                return self._authorize_ordinary_browser(host, owner, args, ordinary_context)
             if method == "read":
                 return self._authorize_selected(method, args)
             return self._authorize(args, owner)
 
-        def handle(host: Any, owner: str, method: str, args: dict[str, Any]) -> Any:
+        def handle(host: Any, owner: str, method: str, args: dict[str, Any], *, catalog_context: object = None) -> Any:
+            if catalog_context is not None and (
+                method != "reserve"
+                or not isinstance(catalog_context, tuple)
+                or len(catalog_context) != 4
+                or catalog_context[0] != "site_ordinary_browser"
+            ):
+                return False
             context = None
             selected = bool(
                 self.bank.selected_scopes
@@ -764,7 +836,7 @@ class SessionV2:
                 and method in ("read", "reserve")
             )
             if method == "reserve" or selected:
-                future = asyncio.run_coroutine_threadsafe(verify(method, args, owner), loop)
+                future = asyncio.run_coroutine_threadsafe(verify(method, args, owner, host, catalog_context), loop)
                 try:
                     context = future.result(timeout=max(0.0, host.remaining()))
                 except Exception:
@@ -782,7 +854,58 @@ class SessionV2:
                 return base.handle(host, owner, method, args, catalog_context=context)
             return base.handle(host, owner, method, args)
 
-        return type("C02BoundHostV2", (base,), {"handle": handle})
+        async def check_wire(host: Any, owner: str, context_id: str, request_id: str | None) -> bool:
+            route = self.current
+            if route is None:
+                return False
+            self._check(route)
+            ordinary = (self.bank.discovery_scope or {}).get("ordinary_browser")
+            state = host.ordinary_browser_bindings.get(owner)
+            return bool(
+                self.host is host
+                and isinstance(ordinary, dict)
+                and route.tool == "open_site"
+                and route.destination == ordinary["initial_url"]
+                and self._catalog_arguments == {}
+                and host.p.get("discovery_scope", {}).get("ordinary_browser") == ordinary
+                and state
+                and not state["closed"]
+                and state["context"] == context_id
+                and (request_id is None or request_id in state["active"])
+            )
+
+        def wire_allowed(host: Any, owner: str, context_id: str, request_id: str | None = None) -> bool:
+            future = asyncio.run_coroutine_threadsafe(check_wire(host, owner, context_id, request_id), loop)
+            try:
+                allowed = future.result(timeout=max(0.0, host.remaining()))
+            except Exception:
+                future.cancel()
+                self.cancel()
+                return False
+            return bool(allowed and not self.cancelled.is_set() and host.remaining() > 0)
+
+        def reserve_wire(host: Any, /, **kwargs: Any) -> Any:
+            # Opening a new TLS leg is another independently authoritative
+            # event, even when its HTTP reservation was previously accepted.
+            if not wire_allowed(host, kwargs["owner"], kwargs["context_id"], kwargs["request_id"]):
+                return None
+            return base.reserve_ordinary_wire(host, **kwargs)
+
+        def record_peer(host: Any, /, **kwargs: Any) -> bool:
+            # Fence revoked authority before relaying TLS bytes from a new leg.
+            if not wire_allowed(host, kwargs["owner"], kwargs["context_id"]):
+                return False
+            return bool(base.record_ordinary_wire_peer(host, **kwargs))
+
+        return type(
+            "C02BoundHostV2",
+            (base,),
+            {
+                "handle": handle,
+                "reserve_ordinary_wire": reserve_wire,
+                "record_ordinary_wire_peer": record_peer,
+            },
+        )
 
     @staticmethod
     def _response_ceiling(profile_limit: int, ceiling: int) -> int:
