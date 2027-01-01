@@ -1,9 +1,11 @@
-name: DEV55 R84 cloud-native development preflight
+name: Navigator cloud Host qualification (no live authority)
 on:
   pull_request:
     paths:
       - '.github/workflows/dev54-cloud-native-preflight.yml'
       - 'scripts/ci/verify_dev54_cloud_live.py'
+      - 'scripts/ci/navigator_host_qualification.py'
+      - 'backend/tests/test_navigator_host_qualification.py'
 permissions:
   contents: read
   actions: read
@@ -16,11 +18,16 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Park first attempt without any live authority
-        if: github.run_attempt != 2
+      - name: Run Host identity contract regressions (no source authority)
+        run: python3 -m unittest discover -s backend/tests -p test_navigator_host_qualification.py -v
+      - name: Identify allocated runner before installing or transferring anything
         run: |
-          echo "R84 is authorized only for exact attempt 2 after CI and signed preflight."
-          exit 1
+          set -euo pipefail
+          out="$RUNNER_TEMP/dev54-preflight-evidence"
+          mkdir -p "$out"
+          python3 scripts/ci/navigator_host_qualification.py capture "$out/navigator-host-before-updates.json"
+          uname -r
+          echo "This hosted runner is qualification-only; no C02, OCI transfer, or source requests."
       - name: Apply only available official Ubuntu security updates for actual linked packages on disposable CI VM
         shell: bash
         run: |
@@ -41,87 +48,12 @@ jobs:
           python-version: '3.12.16'
       - name: Install the existing verified exact DEV55 Host dependencies (no live authority)
         run: bash scripts/ci/setup_phase2_core.sh
-      - name: Fetch only the exact scanned Worker artifact in CI, not on owner's PC
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/dev54-oci"
-          mkdir -p "$out"
-          curl --fail --show-error --silent --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/Brotherlouiee/shahab-mcp/actions/artifacts/18408452089/zip' -o "$out/owner-worker.zip"
-          printf '%s  %s\n' '0e2d935e0e4605cb345b024da496254ae89213212f2aafd14c2698f806a71dee' "$out/owner-worker.zip" | sha256sum -c -
-          python - "$out" <<'PY'
-          import zipfile,pathlib,sys,json
-          p=pathlib.Path(sys.argv[1])
-          expected={'image.tar.gz','image-identity.txt','browser-binary.sha256','source-identity.txt','security-summary.json','SHA256SUMS'}
-          with zipfile.ZipFile(p/'owner-worker.zip') as z:
-              assert len(z.namelist())==len(expected) and set(z.namelist())==expected
-              for name in z.namelist():
-                  assert not z.getinfo(name).is_dir()
-                  with z.open(name) as source,(p/name).open('xb') as target:
-                      import shutil
-                      shutil.copyfileobj(source,target)
-          source=dict(line.split('=',1) for line in (p/'source-identity.txt').read_text().splitlines())
-          assert source['core_source']=='a617324e177521e16163f8d5ffd195b9d14c884f'
-          assert source['core_tree']=='5fe9afaaeecf146b7a666231fe3b9bbb3a7a0a2f'
-          assert source['wheel_sha256']=='59e1cb4565fbd37ca7c89572251ae6cd6f2a0211b45f18c1ab662aed9148b992'
-          assert source['run_id']=='53156451270'
-          assert json.loads((p/'security-summary.json').read_text())['findings']==[]
-          PY
-          (cd "$out" && sha256sum -c SHA256SUMS)
-          docker load -i "$out/image.tar.gz"
-          image=shahab-ordinary-dev55:staged
-          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Size}}' "$image" > "$out/loaded-image-identity.txt"
-          docker image inspect "$image" > "$out/loaded-inspect.json"
-          python - "$out" <<'PY'
-          import json,tarfile,hashlib,sys,pathlib
-          p=pathlib.Path(sys.argv[1])
-          expected=(p/'image-identity.txt').read_text().split()
-          actual=(p/'loaded-image-identity.txt').read_text().split()
-          assert expected[:2]==actual[:2], (expected,actual)
-          with tarfile.open(p/'image.tar.gz','r:gz') as t:
-              manifests=json.load(t.extractfile('manifest.json'))
-              rows=[m for m in manifests if 'shahab-ordinary-dev55:staged' in m.get('RepoTags',[])]
-              assert len(rows)==1
-              cfgraw=t.extractfile(rows[0]['Config']).read()
-          cfg=json.loads(cfgraw)
-          config_id='sha256:'+hashlib.sha256(cfgraw).hexdigest()
-          loaded=json.loads((p/'loaded-inspect.json').read_text())[0]
-          assert loaded['Id']==config_id==actual[0]
-          assert loaded['RootFS']['Layers']==cfg['rootfs']['diff_ids']
-          assert loaded['Os']+'/'+loaded['Architecture']==expected[1]
-          print('Immutable OCI config and all rootfs diff IDs match;',len(loaded['RootFS']['Layers']),'layers. Docker storage size bytes:',expected[2],actual[2])
-          PY
-          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" "$image" sh -c 'sha256sum -c /opt/shahab/browser-binary.sha256 >&2 && cat /opt/shahab/browser-binary.sha256' > "$out/loaded-browser-binary.sha256"
-          cmp "$out/browser-binary.sha256" "$out/loaded-browser-binary.sha256"
-          printf 'worker_id=%s\nuid=%s\ngid=%s\n' "$(docker image inspect --format '{{.Id}}' "$image")" "$(id -u)" "$(id -g)" > "$out/host-binding.txt"
-          cat "$out/host-binding.txt" "$out/loaded-browser-binary.sha256"
-      - name: Derive exact Host code bindings and public DNS diagnostic only
+      - name: Capture the exact post-update Host installation
         shell: bash
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/dev54-preflight-evidence"
-          mkdir -p "$out"
-          cp "$RUNNER_TEMP/dev54-oci/"{host-binding.txt,loaded-browser-binary.sha256,loaded-image-identity.txt,source-identity.txt,security-summary.json} "$out/"
-          "$SHAHAB_CI_PYTHON" -I -B - "$out" <<'PY'
-          import sys,os,hashlib,json,ipaddress,socket,ssl,pathlib,platform
-          root=pathlib.Path.cwd().resolve()
-          core=pathlib.Path(os.environ['SHAHAB_CI_CORE_ROOT']).resolve()
-          sys.path[:0]=[str(root),str(core/'scripts')]
-          import unified_local_runtime as runtime
-          from scripts.phase2_tunnel_host import _backend_app_digest
-          from scripts.ci.verify_dev54_cloud_live import private_directory_for_run
-          from backend.app.application import ordinary_browser_orchestration,ordinary_browser_gateway,ordinary_browser_host_control
-          addresses=sorted({r[4][0] for r in socket.getaddrinfo('qavanin.ir',443,type=socket.SOCK_STREAM)})
-          assert addresses and all(ipaddress.ip_address(a).is_global for a in addresses)
-          result={'backend_app_sha256':_backend_app_digest(),'code':runtime.code_pins(),'dns_public':addresses,
-                  'runtime_python':platform.python_version(),'runtime_tls':ssl.OPENSSL_VERSION,'runtime_uid':os.geteuid(),'runtime_gid':os.getegid(),
-                  'seccomp_sha256':hashlib.sha256((core/'containers/ordinary-browser/chromium-seccomp.json').read_bytes()).hexdigest(),
-                  'private_directory':str(private_directory_for_run(os.environ['GITHUB_RUN_ID']))}
-          pathlib.Path(sys.argv[1],'host-code-binding.json').write_text(json.dumps(result,sort_keys=True,indent=2))
-          print(json.dumps(result,sort_keys=True))
-          PY
+          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/navigator_host_qualification.py capture "$out/navigator-host-identity.json"
       - name: Scan real native Host package inventory and installed Python environment (no live request)
         id: native_security
         shell: bash
@@ -249,46 +181,20 @@ jobs:
           print('Native Host installed packages:',len(debs),'Python:',len(rt))
           if any(bad.values()): raise SystemExit('native Host security gate blocked')
           PY
-      - name: Retrieve the exact owner-reviewed Host-risk baseline; do not suppress new findings
-        if: always() && github.run_attempt == 2 && (steps.native_security.outcome == 'failure' || steps.native_security.outcome == 'success')
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Confirm no Host drift since the scan and produce qualification evidence
+        if: always() && (steps.native_security.outcome == 'failure' || steps.native_security.outcome == 'success')
         shell: bash
         run: |
           set -euo pipefail
           out="$RUNNER_TEMP/dev54-preflight-evidence"
-          test -s "$out/host-security-summary.json"
-          test -s "$out/linked-os-diagnostic.json"
-          curl --fail --show-error --silent --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/Brotherlouiee/shahab-demo/actions/artifacts/18402479612/zip -o "$RUNNER_TEMP/approved-host-baseline.zip"
-          printf '%s  %s\n' 'f2755c05af4b16fd27356aa94be4c08883f2b35c06b365196c6605b7800e8fab' "$RUNNER_TEMP/approved-host-baseline.zip" | sha256sum -c -
-          python - "$RUNNER_TEMP/approved-host-baseline.zip" "$out" <<'PY'
-          import json,pathlib,sys,zipfile
-          with zipfile.ZipFile(sys.argv[1]) as z:
-              name='host-security-summary.json'
-              assert z.namelist().count(name)==1
-              raw=z.read(name)
-          evidence=json.loads(raw)
-          assert evidence['findings']['python']==evidence['findings']['venv']==[]
-          assert len(evidence['findings']['os'])==13368
-          pathlib.Path(sys.argv[2],'approved-host-baseline.json').write_bytes(raw)
-          PY
-      - name: One owner-authorized DEV-only actual Qavanin local stdio MCP test (full OS gate remains failed)
-        if: always() && github.run_attempt == 2 && (steps.native_security.outcome == 'failure' || steps.native_security.outcome == 'success')
-        env:
-          SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE: ${{ secrets.SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/dev54-preflight-evidence"
-          test -s "$out/approved-host-baseline.json"
-          # Never expose the signed grant or owner private key in source/logs.
-          test -n "$SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE"
-          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_dev54_cloud_live.py "$out"
-      - name: Preserve preflight-only small evidence (no OCI or secret)
+          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/navigator_host_qualification.py capture "$out/navigator-host-after-scan.json"
+          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/navigator_host_qualification.py verify "$out/navigator-host-identity.json" "$out/navigator-host-after-scan.json"
+          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/navigator_host_qualification.py report "$out"
+      - name: Preserve qualification-only evidence (no OCI or secret)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: shahab-dev54-cloud-host-preflight
+          name: shahab-navigator-host-qualification
           path: ${{ runner.temp }}/dev54-preflight-evidence/
           if-no-files-found: warn
           retention-days: 3

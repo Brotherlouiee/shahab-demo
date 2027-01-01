@@ -33,8 +33,13 @@ RETIRED_APPROVALS = {
     "Sentinel_af527c74b2b48191ab202ed67cc779b9",
     "Sentinel_585d0fd3e088819189afe61788212727",
     "Sentinel_80b6f5e200b4819191534e57eb0124a0",
+    "Sentinel_0d6d122925dc8191817ba8bf86f0f93c",
 }
 CURRENT_APPROVAL = None
+# R84 is terminal. Future live execution requires a fresh exact owner decision,
+# reviewed Host identity, and a separately enabled candidate revision.
+ACTIVE_APPROVAL: str | None = None
+ACTIVE_REVISION: int | None = None
 ARTIFACT = {
     "version": "0.2.7.dev55",
     "wheel": "59e1cb4565fbd37ca7c89572251ae6cd6f2a0211b45f18c1ab662aed9148b992",
@@ -83,6 +88,8 @@ def safe_exception_details(exc):
 
 def prepare(out: pathlib.Path):
     """Require the owner's exact short-lived signature and this exact single job."""
+    if ACTIVE_APPROVAL is None or ACTIVE_REVISION is None:
+        raise RuntimeError("all historical cloud live approvals retired; qualification only")
     raw = os.environ.pop("SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE", "")
     if not raw:
         raise RuntimeError("no signed cloud authority")
@@ -101,9 +108,9 @@ def prepare(out: pathlib.Path):
         isinstance(bundle["approval_ref"], str)
         and bundle["approval_ref"].startswith("Sentinel_")
         and bundle["approval_ref"] not in RETIRED_APPROVALS
-        and bundle["approval_ref"] == "Sentinel_0d6d122925dc8191817ba8bf86f0f93c"
+        and bundle["approval_ref"] == ACTIVE_APPROVAL
     )
-    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == 84
+    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == ACTIVE_REVISION
     assert str(bundle["run_id"]) == os.environ["GITHUB_RUN_ID"]
     assert str(bundle["run_attempt"]) == os.environ["GITHUB_RUN_ATTEMPT"] == "2"
     actual_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -135,6 +142,19 @@ def prepare(out: pathlib.Path):
     assert row["limits"]["decoded_bytes"] == 4194304
     assert row["limits"]["max_redirects"] == row["limits"]["renewals"] == 0
     assert scope["wire_budget"] == {"total_bytes": 8388608, "per_connection_bytes": 4194304}
+    # Signed C02 must bind the exact separately reviewed Host identity, not
+    # a mutable runner label. All existing security gates below remain intact.
+    from importlib.util import module_from_spec, spec_from_file_location
+    qualification_spec = spec_from_file_location(
+        "navigator_host_qualification", pathlib.Path(__file__).resolve().with_name("navigator_host_qualification.py")
+    )
+    assert qualification_spec is not None and qualification_spec.loader is not None
+    qualification = module_from_spec(qualification_spec)
+    qualification_spec.loader.exec_module(qualification)
+    observed_identity = qualification.read_json(out / "navigator-host-identity.json")
+    qualification.verify_identity(observed_identity, qualification.capture())
+    binding_token = "host_identity_sha256=" + observed_identity["identity_sha256"]
+    assert binding_token in row["assessment"]["evaluation_basis"].split()
     summary = json.loads((out / "host-security-summary.json").read_text())
     linked = json.loads((out / "linked-os-diagnostic.json").read_text())
     allowed = {
