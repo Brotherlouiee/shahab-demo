@@ -27,7 +27,12 @@ from mcp.client.stdio import stdio_client
 
 OWNER_KEY_SHA = "ffd9966302c5786bcaffc3ecb0ac1367f2d4e7883a4db3fda07f2d45e032adce"
 ROOT_URL = "https://qavanin.ir/"
-RETIRED_APPROVALS = {"Sentinel_fa6c736659f8819191db7471cbfb9e1a", "Sentinel_417d82bf01c881919148d36caf482058"}
+RETIRED_APPROVALS = {
+    "Sentinel_fa6c736659f8819191db7471cbfb9e1a",
+    "Sentinel_417d82bf01c881919148d36caf482058",
+    "Sentinel_af527c74b2b48191ab202ed67cc779b9",
+    "Sentinel_585d0fd3e088819189afe61788212727",
+}
 CURRENT_APPROVAL = None
 ARTIFACT = {
     "version": "0.2.7.dev54",
@@ -96,7 +101,7 @@ def prepare(out: pathlib.Path):
         and bundle["approval_ref"].startswith("Sentinel_")
         and bundle["approval_ref"] not in RETIRED_APPROVALS
     )
-    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == 82
+    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == 83
     assert str(bundle["run_id"]) == os.environ["GITHUB_RUN_ID"]
     assert str(bundle["run_attempt"]) == os.environ["GITHUB_RUN_ATTEMPT"] == "2"
     actual_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
