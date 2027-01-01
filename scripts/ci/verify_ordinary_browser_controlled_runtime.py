@@ -259,6 +259,9 @@ async def main():
         assert len(receipts) == 1 and receipts[0].settled and not receipts[0].completed
         assert receipts[0].requests == 1 and receipts[0].decoded_bytes == 0
     print("Actual SessionV2 C02 gate → existing Host → isolated Chromium → refused fixture transport PASS")
+    from scripts.ci.verify_ordinary_browser_stdio_fixture import full_signed_stdio_fixture
+
+    await full_signed_stdio_fixture(core, scope)
 
 
 if __name__ == "__main__":
