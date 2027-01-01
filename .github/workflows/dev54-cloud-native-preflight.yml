@@ -1,0 +1,168 @@
+name: DEV54 cloud native Host preflight
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dev54-cloud-native-preflight.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cloud-native-preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+      - name: Install the existing verified exact DEV54 Host dependencies (no live authority)
+        run: bash scripts/ci/setup_phase2_core.sh
+      - name: Fetch only the exact scanned Worker artifact in CI, not on owner's PC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dev54-oci"
+          mkdir -p "$out"
+          curl --fail --show-error --silent --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/Brotherlouiee/shahab-mcp/actions/artifacts/18401564163/zip' -o "$out/owner-worker.zip"
+          printf '%s  %s\n' '113ab1b2756b5329056ef3b0e4670fe85af075ddabbc84503d573731b01cb915' "$out/owner-worker.zip" | sha256sum -c -
+          python - "$out" <<'PY'
+          import zipfile,pathlib,sys,json
+          p=pathlib.Path(sys.argv[1])
+          expected={'image.tar.gz','image-identity.txt','browser-binary.sha256','source-identity.txt','security-summary.json','SHA256SUMS'}
+          with zipfile.ZipFile(p/'owner-worker.zip') as z:
+              assert len(z.namelist())==len(expected) and set(z.namelist())==expected
+              for name in z.namelist():
+                  assert not z.getinfo(name).is_dir()
+                  with z.open(name) as source,(p/name).open('xb') as target:
+                      import shutil
+                      shutil.copyfileobj(source,target)
+          source=dict(line.split('=',1) for line in (p/'source-identity.txt').read_text().splitlines())
+          assert source['core_source']=='971b44fb5cdb54f512fdacd2fa526f030d6a7692'
+          assert source['core_tree']=='b30e2f7254419dbca33369e58548c8050d43d4c4'
+          assert source['wheel_sha256']=='a8c5f0f76f7159ca3756aa2f2e0ef1cedb695fde65a211b1affbfac4c43f7a09'
+          assert source['run_id']=='53141361532'
+          assert json.loads((p/'security-summary.json').read_text())['findings']==[]
+          PY
+          (cd "$out" && sha256sum -c SHA256SUMS)
+          docker load -i "$out/image.tar.gz"
+          image=shahab-ordinary-dev54:staged
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Size}}' "$image" > "$out/loaded-image-identity.txt"
+          cmp "$out/image-identity.txt" "$out/loaded-image-identity.txt"
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" "$image" sh -c 'sha256sum -c /opt/shahab/browser-binary.sha256 >&2 && cat /opt/shahab/browser-binary.sha256' > "$out/loaded-browser-binary.sha256"
+          cmp "$out/browser-binary.sha256" "$out/loaded-browser-binary.sha256"
+          printf 'worker_id=%s\nuid=%s\ngid=%s\n' "$(docker image inspect --format '{{.Id}}' "$image")" "$(id -u)" "$(id -g)" > "$out/host-binding.txt"
+          cat "$out/host-binding.txt" "$out/loaded-browser-binary.sha256"
+      - name: Derive exact Host code bindings and public DNS diagnostic only
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dev54-preflight-evidence"
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP/dev54-oci/"{host-binding.txt,loaded-browser-binary.sha256,loaded-image-identity.txt,source-identity.txt,security-summary.json} "$out/"
+          "$SHAHAB_CI_PYTHON" -I -B - "$out" <<'PY'
+          import sys,os,hashlib,json,ipaddress,socket,ssl,pathlib,platform
+          root=pathlib.Path.cwd().resolve()
+          core=pathlib.Path(os.environ['SHAHAB_CI_CORE_ROOT']).resolve()
+          sys.path[:0]=[str(root),str(core/'scripts')]
+          import unified_local_runtime as runtime
+          from scripts.phase2_tunnel_host import _backend_app_digest
+          from backend.app.application import ordinary_browser_orchestration,ordinary_browser_gateway,ordinary_browser_host_control
+          addresses=sorted({r[4][0] for r in socket.getaddrinfo('qavanin.ir',443,type=socket.SOCK_STREAM)})
+          assert addresses and all(ipaddress.ip_address(a).is_global for a in addresses)
+          result={'backend_app_sha256':_backend_app_digest(),'code':runtime.code_pins(),'dns_public':addresses,
+                  'runtime_python':platform.python_version(),'runtime_tls':ssl.OPENSSL_VERSION,'runtime_uid':os.geteuid(),'runtime_gid':os.getegid(),
+                  'seccomp_sha256':hashlib.sha256((core/'containers/ordinary-browser/chromium-seccomp.json').read_bytes()).hexdigest(),
+                  'private_directory':'/tmp/shahab-dev54-cloud-live'}
+          pathlib.Path(sys.argv[1],'host-code-binding.json').write_text(json.dumps(result,sort_keys=True,indent=2))
+          print(json.dumps(result,sort_keys=True))
+          PY
+      - name: Scan real native Host package inventory and installed Python environment (no live request)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/native-host-scan"
+          out="$RUNNER_TEMP/dev54-preflight-evidence"
+          mkdir -p "$work/tools" "$work/db" "$work/os/var/lib/dpkg" "$work/os/etc"
+          cd "$work"
+          cp /var/lib/dpkg/status "$work/os/var/lib/dpkg/status"
+          cp -L /etc/os-release "$work/os/etc/os-release"
+          curl -fsSL https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_amd64.tar.gz -o grype.tar.gz
+          curl -fsSL https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz -o syft.tar.gz
+          printf '%s\n' 'eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe  grype.tar.gz' '8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  syft.tar.gz' | sha256sum -c -
+          tar -xzf grype.tar.gz -C tools grype
+          tar -xzf syft.tar.gz -C tools syft
+          export GRYPE_DB_CACHE_DIR="$work/db" GRYPE_DB_AUTO_UPDATE=false GRYPE_DB_MAX_ALLOWED_BUILT_AGE=24h GRYPE_DB_VALIDATE_AGE=true GRYPE_DB_VALIDATE_BY_HASH_ON_START=true GRYPE_CHECK_FOR_APP_UPDATE=false SYFT_CHECK_FOR_APP_UPDATE=false
+          curl -fsSL https://grype.anchore.io/databases/v6/latest.json -o listing.json
+          python - <<'PY'
+          import json,datetime,pathlib,re
+          x=json.load(open('listing.json')); now=datetime.datetime.now(datetime.timezone.utc)
+          t=datetime.datetime.fromisoformat(x['built'].replace('Z','+00:00'))
+          assert x['status']=='active' and x['schemaVersion'].startswith('v6.') and datetime.timedelta(0)<=now-t<=datetime.timedelta(hours=24)
+          assert re.fullmatch(r'vulnerability-db_[A-Za-z0-9_.:\-]+\.tar\.zst',x['path'])
+          assert re.fullmatch(r'sha256:[a-f0-9]{64}',x['checksum'])
+          pathlib.Path('db-path').write_text(x['path'])
+          pathlib.Path('db-sha').write_text(x['checksum'].split(':')[1]+'  db.tar.zst\n')
+          PY
+          curl -fsSL "https://grype.anchore.io/databases/v6/$(cat db-path)" -o db.tar.zst
+          sha256sum -c db-sha
+          tools/grype db import db.tar.zst
+          tools/grype db status -o json > "$out/db-status.json"
+          tools/grype db providers -o json > "$out/db-providers.json"
+          cp listing.json "$out/"
+          python - "$out" <<'PY'
+          import sys,pathlib,json,datetime
+          p=pathlib.Path(sys.argv[1]);now=datetime.datetime.now(datetime.timezone.utc)
+          assert json.loads((p/'db-status.json').read_text())['valid'] is True
+          providers={v['name']:v for v in json.loads((p/'db-providers.json').read_text())}
+          for k in ('ubuntu','github','nvd','eol','govulndb'):
+              dt=datetime.datetime.fromisoformat(providers[k]['dateCaptured'].replace('Z','+00:00'))
+              assert datetime.timedelta(0)<=now-dt<=datetime.timedelta(hours=24),k
+          PY
+          base=$("$SHAHAB_CI_PYTHON" -I -c 'import sys;print(sys.base_prefix)')
+          venv=$("$SHAHAB_CI_PYTHON" -I -c 'import sys;print(sys.prefix)')
+          "$SHAHAB_CI_PYTHON" -I -B -c 'import importlib.metadata as m,json;print(json.dumps(sorted((d.metadata["Name"],d.version) for d in m.distributions())))' > "$out/host-python-inventory.json"
+          dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1=="ii"{print $2}' | sort > "$out/host-dpkg-inventory.txt"
+          printf '%s\n' '{"include-matcher-suppressions":true}' > grype.json
+          for src in os python venv; do
+            case "$src" in os) path="$work/os";; python) path="$base";; venv) path="$venv";; esac
+            tools/syft scan "dir:$path" -o syft-json="$out/$src-sbom.json"
+            tools/grype -c grype.json "sbom:$out/$src-sbom.json" -o json > "$out/$src-grype.json"
+          done
+          python - "$out" <<'PY'
+          import json,pathlib,sys,re,collections
+          p=pathlib.Path(sys.argv[1])
+          rt={(re.sub(r'[-_.]+','-',n).lower(),v) for n,v in json.loads((p/'host-python-inventory.json').read_text())}
+          assert ('shahab-mcp-core','0.2.7.dev54') in rt
+          venv=json.loads((p/'venv-sbom.json').read_text())
+          found={(re.sub(r'[-_.]+','-',a['name']).lower(),a['version']) for a in venv['artifacts'] if a['type']=='python'}
+          assert rt<=found, sorted(rt-found)
+          osbom=json.loads((p/'os-sbom.json').read_text()); assert osbom['distro']['id']=='ubuntu'
+          debs={a['name'] for a in osbom['artifacts'] if a['type']=='deb'}
+          assert set((p/'host-dpkg-inventory.txt').read_text().splitlines())==debs
+          bad={}
+          for src in ('os','python','venv'):
+              j=json.loads((p/f'{src}-grype.json').read_text())
+              matches=set()
+              for m in j['matches']+j.get('ignoredMatches',[]):
+                  for v in [m['vulnerability'],*m.get('relatedVulnerabilities',[])]:
+                      if v.get('severity','').lower() in ('high','critical'):
+                          matches.add((v['id'],v['severity'],m['artifact']['name']))
+              bad[src]=sorted(matches)
+              print(src, 'primary severities:',collections.Counter(m['vulnerability']['severity'] for m in j['matches']), 'all high/critical tuples:',len(matches))
+          (p/'host-security-summary.json').write_text(json.dumps({'rpm_or_deb':len(debs),'python_runtime':len(rt),'findings':bad,'scope':'native cloud Host preflight; no live request'},indent=2))
+          print('Native Host installed packages:',len(debs),'Python:',len(rt))
+          if any(bad.values()): raise SystemExit('native Host security gate blocked')
+          PY
+      - name: Preserve preflight-only small evidence (no OCI or secret)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shahab-dev54-cloud-host-preflight
+          path: ${{ runner.temp }}/dev54-preflight-evidence/
+          if-no-files-found: warn
+          retention-days: 3
