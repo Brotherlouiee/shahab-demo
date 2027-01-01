@@ -20,6 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from shahab_mcp_core.ordinary_browser_native_guard import compile_native_guard
@@ -124,11 +125,39 @@ class TrustedInitialBrowserOrchestrator:
     def _command(self, *args: str) -> list[str]:
         return [self._docker, "--host", "unix:///var/run/docker.sock", *args]
 
-    def run(self, *, host: Any, private: Path, core_version: str) -> InitialBrowserResult:
-        return self._run(host=host, private=private, core_version=core_version, capture_projection=True)
+    def preflight(self, scope: dict[str, Any]) -> None:
+        """Verify the locally staged immutable image without pulling or dispatch."""
+        worker = scope["worker"]
+        _need(os.geteuid() == worker["uid"] != 0 and os.getegid() == worker["gid"])
+        _need(hashlib.sha256(self._seccomp.read_bytes()).hexdigest() == worker["seccomp_sha256"])
+        remaining = datetime.fromisoformat(scope["expires_at"]).timestamp() - time.time()
+        _need(remaining > 0)
+        try:
+            image = json.loads(
+                subprocess.check_output(
+                    self._command("image", "inspect", worker["image_id"]),
+                    stderr=subprocess.DEVNULL,
+                    timeout=remaining,
+                )
+            )
+            _need(type(image) is list and len(image) == 1 and image[0]["Id"] == worker["image_id"])
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError):
+            raise GatewayDenied("ordinary_browser_provider_unavailable") from None
+
+    def run(self, *, host: Any, private: Path, core_version: str, cancelled: Event) -> InitialBrowserResult:
+        return self._run(
+            host=host, private=private, core_version=core_version, capture_projection=True, cancelled=cancelled
+        )
 
     def _run(
-        self, *, host: Any, private: Path, core_version: str, capture_projection: bool, _fixture_connector: Any = None
+        self,
+        *,
+        host: Any,
+        private: Path,
+        core_version: str,
+        capture_projection: bool,
+        _fixture_connector: Any = None,
+        cancelled: Event | None = None,
     ) -> InitialBrowserResult:
         # _fixture_connector is reserved for the no-network CI test. There
         # is no path from runtime/agent arguments to this parameter.
@@ -152,9 +181,34 @@ class TrustedInitialBrowserOrchestrator:
         name = "shahab-ordinary-" + uuid.uuid4().hex
 
         def remaining() -> float:
+            _need(cancelled is None or not cancelled.is_set())
             left = min(deadline - time.time(), host.remaining())
             _need(left > 0)
             return left
+
+        if capture_projection:
+            # Reconfirm the exact reviewed public IP on the actual Host;
+            # Chromium receives only the pinned TLS connection, no DNS path.
+            # Bound the OS resolver process by the existing signed deadline.
+            try:
+                addresses = json.loads(
+                    subprocess.check_output(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-c",
+                            "import json,socket,sys; print(json.dumps(sorted({r[4][0] for r in "
+                            "socket.getaddrinfo(sys.argv[1],443,type=socket.SOCK_STREAM)})))",
+                            scope["origin"].removeprefix("https://"),
+                        ],
+                        stderr=subprocess.DEVNULL,
+                        timeout=remaining(),
+                    )
+                )
+                _need(type(addresses) is list and scope["public_ip"] in addresses)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                raise GatewayDenied("ordinary_browser_public_dns_unverified") from None
 
         with tempfile.TemporaryDirectory(prefix="ordinary-", dir=private) as folder:
             path = Path(folder).resolve()
@@ -289,9 +343,16 @@ class TrustedInitialBrowserOrchestrator:
                     initial_probe=True,
                     capture_projection=capture_projection,
                 )
-                stdout, _ = proc.communicate(
-                    json.dumps(frame, separators=(",", ":")).encode() + b"\n", timeout=remaining()
-                )
+                message: bytes | None = json.dumps(frame, separators=(",", ":")).encode() + b"\n"
+                while True:
+                    try:
+                        stdout, _ = proc.communicate(message, timeout=min(0.25, remaining()))
+                        break
+                    except subprocess.TimeoutExpired:
+                        # subprocess retains partial input/output; no replay of
+                        # the launch frame or any source request.
+                        message = None
+                remaining()
                 _need(proc.returncode == 0 and control._ready and not control._active)
                 result = json.loads(stdout)
                 _need(result.get("guard_verified") is True)

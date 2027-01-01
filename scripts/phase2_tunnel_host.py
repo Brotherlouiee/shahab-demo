@@ -611,9 +611,15 @@ def main() -> int:
     )
     parser.add_argument("--adviser-registry", type=Path, help="Owner-signed publication roster, read while running.")
     parser.add_argument("--adviser-registry-owner-key", help="Pinned Ed25519 public key (64 hex characters).")
+    parser.add_argument("--ordinary-browser-docker", type=Path, help="Trusted Linux host Docker executable.")
+    parser.add_argument("--ordinary-browser-seccomp", type=Path, help="Exact pinned Chromium seccomp file.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=8769, type=int)
     args = parser.parse_args()
+    if (args.ordinary_browser_docker is None) != (args.ordinary_browser_seccomp is None):
+        parser.error("both trusted ordinary-browser launcher paths are required")
+    if args.ordinary_browser_docker is not None and args.adviser_registry is None:
+        parser.error("ordinary-browser requires an owner-signed publication registry")
     if (args.adviser_registry is None) != (args.adviser_registry_owner_key is None):
         parser.error("registry and pinned owner public key are both required")
     if args.adviser_registry is not None and (
@@ -680,6 +686,12 @@ def main() -> int:
         os.environ.pop("SHAHAB_REDIS_URL", None)
 
     runtime = importlib.import_module("unified_local_runtime")
+    if args.ordinary_browser_docker is not None:
+        from backend.app.application.ordinary_browser_orchestration import TrustedInitialBrowserOrchestrator
+
+        runtime.ordinary_browser_orchestrator = TrustedInitialBrowserOrchestrator(
+            docker_path=args.ordinary_browser_docker, seccomp_path=args.ordinary_browser_seccomp
+        )
     from backend.app.core.config import AppEnvironment, get_settings
     from backend.app.main import create_app
 
@@ -1054,10 +1066,26 @@ def main() -> int:
                     or row.get("reviewed_post") is not None
                 ):
                     raise ValueError("ordinary_browser_scope_lifetime_or_effect_mismatch")
-                # Publication remains fail-closed until the actual production
-                # Host controller/gateway and all-target receipt proof are wired.
-                # Mere profile validity is not browser provider availability.
-                raise ValueError("ordinary_browser_provider_unavailable")
+                # No ordinary GET, OCR, semantic search or render-page
+                # fallback. First document only until same-context navigation
+                # and its separate per-link acceptance are implemented.
+                from backend.app.application.ordinary_browser_orchestration import TrustedInitialBrowserOrchestrator
+
+                runner = getattr(runtime, "ordinary_browser_orchestrator", None)
+                if type(runner) is not TrustedInitialBrowserOrchestrator:
+                    raise ValueError("ordinary_browser_provider_unavailable")
+                if (
+                    browser is not None
+                    or reviewed_api_gets
+                    or configured_gets
+                    or row.get("bank_profile_candidate")
+                    or row.get("public_search_contracts")
+                    or row.get("public_ocr") is not None
+                    or row.get("public_referrer_pairs")
+                    or row.get("reviewed_display_selectors")
+                    or row.get("tls_trust_store", "certifi") != "certifi"
+                ):
+                    raise ValueError("ordinary_browser_scope_mixed_modes")
             candidate = runtime.get.runner.candidate
             artifact = {
                 "version": candidate.VERSION,
@@ -1069,6 +1097,8 @@ def main() -> int:
             if row["artifact"] != artifact or row["backend_app_sha256"] != _backend_app_digest():
                 raise ValueError("discovery scope deployment identity mismatch")
             runtime.get.runner.verify(**artifact)
+            if ordinary_browser is not None:
+                runner.preflight(ordinary_browser)
             cfg = RuntimeConfig(
                 cache_ttl_seconds=0,
                 max_response_bytes=limits["per_response_bytes"],
@@ -1181,7 +1211,7 @@ def main() -> int:
             if post_rule is None:
                 routes = frozenset(
                     Route(domain, bank_id, name, root, (), "public-content", "public-read")
-                    for name in runtime.discovery_specs(profile)
+                    for name in (("open_site",) if ordinary_browser is not None else runtime.discovery_specs(profile))
                 )
             else:
                 selection = runtime.get.runner.selection(post_rule)

@@ -23,11 +23,17 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
+from jsonschema import Draft202012Validator
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from backend.app.accounts.public_read import ReadScope  # noqa: E402
+from shahab_mcp_core.contracts import SITE_DISCOVERY_TOOLS  # noqa: E402
+from shahab_mcp_core.profile import SiteProfile  # noqa: E402
+
+from backend.app.accounts.public_read import Denied, ReadScope  # noqa: E402
 from backend.app.application.mcp_session import PublishedBank, SessionV2  # noqa: E402
 from backend.app.application.ordinary_browser_container_policy import WORKER_TMPFS_MOUNT  # noqa: E402
 from backend.app.application.ordinary_browser_gateway import GatewayDenied  # noqa: E402
@@ -116,11 +122,19 @@ async def main():
     fixture = PublicRead()
     fixture.setUp()
     route = replace(fixture.a, bank="legal-control-fixture", tool="open_site", destination=origin + "/")
-    profile = json.dumps({"site_id": route.bank, "ordinary_browser": scope}).encode()
+    reviewed = SiteProfile(
+        site_id=route.bank,
+        site_name="Fixture only",
+        base_url=origin + "/",
+        official_domains=["public.example.com"],
+        ordinary_browser=scope,
+    )
+    profile = reviewed.model_dump_json().encode()
+    version = tomllib.loads((core / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     bank = PublishedBank(
         profile,
         hashlib.sha256(profile).hexdigest(),
-        {},
+        {"version": version},
         {},
         2,
         131072,
@@ -142,23 +156,30 @@ async def main():
         requests=2,
         byte_limit=131072,
     )
-    version = tomllib.loads((core / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     docker_path = Path(shutil.which("docker") or "").resolve()
     with tempfile.TemporaryDirectory(prefix="shahab-real-control-") as folder:
         private = Path(folder).resolve()
+        receipts = []
         session = SessionV2(
             ReadScope(fixture.access, fixture.token, lambda actor: fixture.policy, clock),
             {route: 1},
             bank,
-            SimpleNamespace(get=SimpleNamespace(authority=h)),
+            SimpleNamespace(
+                get=SimpleNamespace(authority=h),
+                parse=json.loads,
+                DISCOVERY_SPECS={x.name: x for x in SITE_DISCOVERY_TOOLS},
+                Draft202012Validator=Draft202012Validator,
+            ),
             private,
-            lambda _: None,
+            receipts.append,
         )
         session.scope.claim()
         session.owner = asyncio.current_task()
         session.scope.check(route, starting=True)
-        session.current = route
-        session._catalog_arguments = {}
+        session.current = None
+        session.prefix = route.bank + "_"
+        session.folder = private
+        session._started_ns = clock()
         host = session._bind(h.Host)(
             dict(
                 version=1,
@@ -175,7 +196,7 @@ async def main():
             ),
             private / "audit.jsonl",
             120,
-            loaded=SimpleNamespace(profile=SimpleNamespace(ordinary_browser=scope)),
+            loaded=SimpleNamespace(profile=reviewed),
         )
         session.host = host
         attempts = []
@@ -188,14 +209,27 @@ async def main():
 
         try:
             runner = TrustedInitialBrowserOrchestrator(docker_path=docker_path, seccomp_path=seccomp.resolve())
-            result = await asyncio.to_thread(
-                runner._run,
-                host=host,
-                private=private,
-                core_version=version,
-                capture_projection=False,
-                _fixture_connector=refuse_source,
-            )
+            runner.preflight(scope)
+            session.runtime.ordinary_browser_orchestrator = runner
+            assert set(session.tool_specs()) == {"open_site"}
+            results = []
+
+            def run_refusal(**kwargs):
+                # Real product call() boundary, but the CI-only connector is
+                # deliberately substituted before any external socket opens.
+                result = runner._run(**kwargs, capture_projection=False, _fixture_connector=refuse_source)
+                results.append(result)
+                return result
+
+            with patch.object(runner, "run", side_effect=run_refusal):
+                try:
+                    await session.call(session.prefix + "open_site", {})
+                except Denied:
+                    pass
+                else:
+                    raise AssertionError("refused transport falsely delivered content")
+            assert len(results) == 1 and session.calls == 1 and session.failed and session.cancelled.is_set()
+            result = results[0]
             with lock:
                 count = len(attempts)
             print(
@@ -216,9 +250,11 @@ async def main():
             state = next(iter(host.ordinary_browser_bindings.values()))
             assert state["closed"] and state["wire_used"] == state["wire_reserved"] == 0
         finally:
-            await asyncio.to_thread(host.close)
+            await session._settle()
             session.scope.close()
         assert not host.failure
+        assert len(receipts) == 1 and receipts[0].settled and not receipts[0].completed
+        assert receipts[0].requests == 1 and receipts[0].decoded_bytes == 0
     print("Actual SessionV2 C02 gate → existing Host → isolated Chromium → refused fixture transport PASS")
 
 

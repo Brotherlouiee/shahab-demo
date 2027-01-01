@@ -202,6 +202,8 @@ class SessionV2:
         self._r1_state_pin: str | None = None
         self._r1_witnesses: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._r1_local_accepted = False
+        self._ordinary_task: asyncio.Task[Any] | None = None
+        self._ordinary_completed = False
         self.delivery_limit: int | None = None
         self.resume_token: str | None = None
         self.continuation_token: str | None = None
@@ -1274,8 +1276,69 @@ class SessionV2:
             raise Denied("protocol")
         return result
 
+    def _ordinary_browser_mode(self) -> bool:
+        return bool((self.bank.discovery_scope or {}).get("ordinary_browser") is not None)
+
+    def _ordinary_runner(self):
+        from .ordinary_browser_orchestration import TrustedInitialBrowserOrchestrator
+
+        runner = getattr(self.runtime, "ordinary_browser_orchestrator", None)
+        if type(runner) is not TrustedInitialBrowserOrchestrator:
+            raise Denied("ordinary_browser_provider_unavailable")
+        return runner
+
+    async def _call_ordinary_initial(self, route: Route, args: dict[str, Any]) -> dict[str, Any]:
+        # First document capability only; never use the ordinary GET worker
+        # as a silent fallback and never imply multi-step search is available.
+        require(route.tool == "open_site" and args == {} and self._ordinary_task is None)
+        if self.folder is None:
+            raise Denied("ordinary_browser_provider_unavailable")
+        from .ordinary_browser_orchestration import InitialBrowserResult
+
+        runner = self._ordinary_runner()
+        self._ordinary_task = asyncio.create_task(
+            asyncio.to_thread(
+                runner.run,
+                host=self.host,
+                private=self.folder,
+                core_version=self.bank.artifact["version"],
+                cancelled=self.cancelled,
+            )
+        )
+        returned = await asyncio.shield(self._ordinary_task)
+        require(type(returned) is InitialBrowserResult and returned.guard_verified and returned.outcome == "response")
+        projection = returned.projection
+        require(
+            isinstance(projection, dict)
+            and self.host.requests > 0
+            and not self.host.failure
+            and not self.host.active
+            and not self.host.reserved
+            and projection.get("freshness") == "live"
+            and projection.get("tls_verification") == "verified"
+            and projection.get("source_url_sha256") == sha256(route.destination.encode("utf8")).hexdigest()
+        )
+        self._check(route)
+        self._ordinary_completed = True
+        assert isinstance(projection, dict)
+        return {
+            "status": "ok",
+            "freshness": "live",
+            "data": projection["data"],
+            "browser_receipt": {key: value for key, value in projection.items() if key != "data"},
+            "ordinary_browser_initial_document_only": True,
+        }
+
     async def _start(self, folder: Path, discovery_checkpoint: dict[str, Any] | None = None) -> None:
         self.host, pins = self._issue(folder)
+        if self._ordinary_browser_mode():
+            require(discovery_checkpoint is None and self.bank.read_contract is None)
+            self._ordinary_runner()
+            self._ordinary_task = None
+            self._ordinary_completed = False
+            self.prefix = self.host.loaded.profile.site_id + "_"
+            require(set(self.tool_specs()) == {"open_site"} and not self.host.requests and not self.host.failure)
+            return
         if discovery_checkpoint is not None:
             self._restore_discovery_checkpoint(discovery_checkpoint)
         launcher = self.runtime.launcher
@@ -1467,6 +1530,9 @@ class SessionV2:
     # and pinned worker. These are transient witness checks, not a second registry.
     def tool_specs(self):
         if self.bank.discovery_scope is not None:
+            if self._ordinary_browser_mode():
+                self._ordinary_runner()
+                return {"open_site": self.runtime.DISCOVERY_SPECS["open_site"]}
             if self.bank.read_contract is not None:
                 operation = self.runtime.parse(self.bank.read_contract)["operation"]
                 return {operation: self.runtime.SPECS[operation]}
@@ -2761,6 +2827,9 @@ class SessionV2:
             if self.bank.catalog_scopes or self.bank.selected_scopes or self.bank.discovery_scope is not None:
                 self._catalog_arguments = self.runtime.parse(encoded(args))
             self._check(route)
+            if self._ordinary_browser_mode():
+                async with asyncio.timeout(min(self.host.remaining(), remaining / 1e9)):
+                    return await self._call_ordinary_initial(route, args)
             standard_get = self._r1_standard_get(route)
             before = self.host.requests
             if standard_get:
@@ -2844,6 +2913,13 @@ class SessionV2:
         child, host = self.child, self.host
         native = getattr(host, "resource_runtime", None) if host is not None else None
         try:
+            if self._ordinary_task is not None:
+                if not self._ordinary_task.done():
+                    self.cancel()
+                try:
+                    await asyncio.shield(self._ordinary_task)
+                except Exception:
+                    self.failed = True
             if child is not None:
                 child.stdin.close()
                 try:
@@ -2901,8 +2977,10 @@ class SessionV2:
                         settled
                         and not self.failed
                         and not self.cancelled.is_set()
-                        and child is not None
-                        and child.returncode == 0
+                        and (
+                            (child is not None and child.returncode == 0)
+                            or (self._ordinary_browser_mode() and self._ordinary_completed)
+                        )
                         and (host.requests or self._r1_local_accepted)
                         and all(self.runtime.get.authority.digest(k) == v for k, v in host.pins.items())
                     )
