@@ -446,8 +446,23 @@ class TrustedInitialBrowserOrchestrator:
                 _need(result.get("guard_verified") is True, "ordinary_browser_guard_unverified")
                 projection = None
                 if capture_projection:
-                    _need(result.get("probe_outcome") == "response", "ordinary_browser_initial_response_unverified")
-                    projection = _verified_projection(control, result.get("public_projection"))
+                    outcome = result.get("probe_outcome")
+                    if outcome in {"interactive_blocked", "intermediary_budget_exhausted"}:
+                        witness = control.diagnostic_summary()
+                        expected = "interactive_blocked" if outcome == "interactive_blocked" else "intermediary"
+                        _need(
+                            witness["root_observation"] == expected
+                            and witness["root_document"] is not None
+                            and not witness["root_projection_confirmed"]
+                            and "public_projection" not in result
+                            and (
+                                outcome != "intermediary_budget_exhausted" or witness["request_budget_remaining"] == 0
+                            ),
+                            "ordinary_browser_initial_response_unverified",
+                        )
+                    else:
+                        _need(outcome == "response", "ordinary_browser_initial_response_unverified")
+                        projection = _verified_projection(control, result.get("public_projection"))
                 else:
                     _need(result.get("probe_outcome") == "transport_error" and "public_projection" not in result)
                 return InitialBrowserResult(result["probe_outcome"], True, proof.evidence_sha256, projection)

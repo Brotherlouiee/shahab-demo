@@ -33,7 +33,10 @@ class RealOrdinaryControlTests(unittest.TestCase):
     def test_fresh_same_root_in_same_context_requires_its_own_signed_budget(self):
         self._exercise(use_socket=False, requests=2)
 
-    def _exercise(self, *, use_socket, requests=1):
+    def test_settled_synthetic_public_intermediary_is_noncontent_and_budget_fenced(self):
+        self._exercise(use_socket=False, synthetic_response=True)
+
+    def _exercise(self, *, use_socket, requests=1, synthetic_response=False):
         try:
             import test_host_authority as h
             from shahab_mcp_core.ordinary_browser_native_guard import compile_native_guard
@@ -204,19 +207,45 @@ class RealOrdinaryControlTests(unittest.TestCase):
                 self.assertEqual((host.requests, host.reserved, host.used), (1, 1000, 0))
                 self.assertIsNone(client.admit(**args))
                 self.assertIsNone(client.lease("other.example.com"))
-                self.assertEqual(client.lease("public.example.com").pinned_public_ip, "8.8.8.8")
+                lease = client.lease("public.example.com")
+                self.assertEqual(lease.pinned_public_ip, "8.8.8.8")
                 self.assertIsNone(client.lease("public.example.com"))
-                # No external connector. The unused lease and actual failure
-                # are settled without fabricating a successful TLS or content receipt.
-                client.settle(
-                    request_id="root",
-                    response_bytes=0,
-                    outcome="transport_error",
-                    tls_secure=False,
-                    cached=False,
-                    status=0,
-                )
-                self.assertEqual((host.requests, host.reserved, host.used), (1, 0, 0))
+                # This optional metadata fixture explicitly simulates trusted
+                # peer/accounting events; it NEVER opens a source socket and
+                # is not live/TLS/content acceptance evidence.
+                if synthetic_response:
+                    wire = gateway.acquire(
+                        uid=uid,
+                        context_id=p.session_id,
+                        secret=secret,
+                        lease_id=lease.lease_id,
+                        host="public.example.com",
+                    )
+                    gateway.record_connected(wire, "8.8.8.8")
+                    self.assertIsNotNone(client.invoke("record", {"request_id": "root", "sequence": 1, "count": 12}))
+                    gateway.settle(wire, sent=2, received=22, outcome="complete")
+                    client.settle(
+                        request_id="root",
+                        response_bytes=12,
+                        outcome="response",
+                        tls_secure=True,
+                        cached=False,
+                        status=200,
+                    )
+                    observation = client.invoke("noncontent", {"request_id": "root", "kind": "intermediary"})
+                    self.assertEqual(observation["remaining_requests"], 0)
+                else:
+                    # Unused lease; settle failure without inventing a TLS receipt.
+                    client.settle(
+                        request_id="root",
+                        response_bytes=0,
+                        outcome="transport_error",
+                        tls_secure=False,
+                        cached=False,
+                        status=0,
+                    )
+                used = 12 if synthetic_response else 0
+                self.assertEqual((host.requests, host.reserved, host.used), (1, 0, used))
                 if requests == 2:
                     # A fresh, same-root browser event can be admitted only
                     # with separately remaining signed budget. It is not a
@@ -238,13 +267,14 @@ class RealOrdinaryControlTests(unittest.TestCase):
                 self.assertEqual(
                     summary["root_document"],
                     {
-                        "outcome": "transport_error",
-                        "status": 0,
-                        "tls_secure": False,
+                        "outcome": "response" if synthetic_response else "transport_error",
+                        "status": 200 if synthetic_response else 0,
+                        "tls_secure": synthetic_response,
                         "cached": False,
-                        "decoded_bytes": 0,
+                        "decoded_bytes": used,
                     },
                 )
+                self.assertEqual(summary["root_observation"], "intermediary" if synthetic_response else None)
                 self.assertEqual(summary["root_settlement_count"], requests)
                 self.assertFalse(summary["root_projection_confirmed"])
                 self.assertEqual(summary["request_budget_remaining"], 0)
@@ -253,7 +283,12 @@ class RealOrdinaryControlTests(unittest.TestCase):
                 self.assertEqual(summary["admission_denials"]["effect_denied"], 1)
                 self.assertNotIn(root, json.dumps(summary))
                 self.assertNotIn(secret, json.dumps(summary))
-                self.assertEqual((host.requests, host.reserved, host.used), (requests, 0, 0))
+                self.assertEqual((host.requests, host.reserved, host.used), (requests, 0, used))
+                if synthetic_response:
+                    # Forged observation identity cannot change the witness or
+                    # confer authority. This ends this synthetic control channel.
+                    self.assertIsNone(client.invoke("noncontent", {"request_id": "unknown", "kind": "intermediary"}))
+                    self.assertEqual(control.diagnostic_summary()["root_observation"], "intermediary")
                 client.close()
             finally:
                 gateway.close()
@@ -263,6 +298,6 @@ class RealOrdinaryControlTests(unittest.TestCase):
                     control.close()
                 auth.close()
                 host.close()
-            self.assertEqual(host.ordinary_browser_bindings["fixture"]["wire_used"], 0)
+            self.assertEqual(host.ordinary_browser_bindings["fixture"]["wire_used"], 24 if synthetic_response else 0)
             self.assertIsNone(host.failure)
             self.assertFalse((path / "control.sock").exists())

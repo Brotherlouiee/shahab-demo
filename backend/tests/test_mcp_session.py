@@ -63,6 +63,32 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         session.current = self.route
         return session._bind(Boundary)()
 
+    async def test_ordinary_browser_noncontent_is_typed_denial_not_completed_delivery(self):
+        try:
+            from backend.app.application.ordinary_browser_orchestration import (
+                InitialBrowserResult,
+                TrustedInitialBrowserOrchestrator,
+            )
+        except ImportError:
+            self.skipTest("exact Core required")
+        for outcome in ("interactive_blocked", "intermediary_budget_exhausted"):
+            session = self.new_session()
+            session.folder = self.root
+            session.bank = replace(session.bank, artifact={"version": "fixture"})
+            session.host = SimpleNamespace(requests=1, failure=None, active={}, reserved=0)
+            runner = object.__new__(TrustedInitialBrowserOrchestrator)
+            session.runtime.ordinary_browser_orchestrator = runner
+            route = replace(self.route, tool="open_site")
+            result = InitialBrowserResult(outcome, True, "a" * 64, None)
+            with (
+                patch.object(runner, "run", return_value=result),
+                patch.object(session, "_check", return_value=1),
+                self.assertRaisesRegex(Denied, "^ordinary_browser_" + outcome + "$"),
+            ):
+                await session._call_ordinary_initial(route, {})
+            self.assertFalse(session._ordinary_completed)
+            self.assertEqual(session.host.requests, 1)
+
     async def test_ordinary_browser_rechecks_c02_before_actual_core_host_reservation(self):
         try:
             import test_host_authority as core

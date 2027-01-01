@@ -1306,7 +1306,20 @@ class SessionV2:
             )
         )
         returned = await asyncio.shield(self._ordinary_task)
-        require(type(returned) is InitialBrowserResult and returned.guard_verified and returned.outcome == "response")
+        require(type(returned) is InitialBrowserResult and returned.guard_verified)
+        if returned.outcome in {"interactive_blocked", "intermediary_budget_exhausted"}:
+            # A verified root observation is not legal content, and never a
+            # successful delivery. The Host ledger must already be settled.
+            require(
+                returned.projection is None
+                and self.host.requests > 0
+                and not self.host.failure
+                and not self.host.active
+                and not self.host.reserved
+            )
+            self._check(route)
+            raise Denied("ordinary_browser_" + returned.outcome)
+        require(returned.outcome == "response")
         projection = returned.projection
         require(
             isinstance(projection, dict)

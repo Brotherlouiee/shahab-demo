@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# CI-only installation of the one canonical unified DEV54 wheel. Nothing is rebuilt.
+# CI-only installation of the one canonical unified DEV55 wheel. Nothing is rebuilt.
 set -euo pipefail
 repo="$RUNNER_TEMP/shahab-core-ci"
 venv="$RUNNER_TEMP/shahab-backend-ci-venv"
-ref=971b44fb5cdb54f512fdacd2fa526f030d6a7692
+ref=a617324e177521e16163f8d5ffd195b9d14c884f
 git init "$repo"
 git -C "$repo" remote add origin https://github.com/Brotherlouiee/shahab-mcp.git
 git -C "$repo" fetch --depth=1 origin "$ref"
@@ -15,7 +15,7 @@ py="$venv/bin/python"
 "$py" -m pip install --upgrade pip
 "$py" -m pip install -e "$GITHUB_WORKSPACE[test,quality]" \
   -r "$core/requirements-browser-render.lock" \
-  -r "$core/requirements-0.2.7.dev54.lock" \
+  -r "$core/requirements-0.2.7.dev55.lock" \
   -r "$core/scripts/requirements-post-optional-v2.lock" \
   -r "$core/scripts/requirements-post-legacy.lock" \
   -r "$core/scripts/requirements-post-formats.lock" \
@@ -26,16 +26,16 @@ cd "$core"
 "$py" -I -B - <<'PY'
 import hashlib, json, pathlib
 root = pathlib.Path.cwd().parent
-manifest = root / "mcp core/reports/POST-READ-UNIFIED/wheel-0.2.7.dev54-manifest.json"
+manifest = root / "mcp core/reports/POST-READ-UNIFIED/wheel-0.2.7.dev55-manifest.json"
 raw = manifest.read_bytes()
-assert hashlib.sha256(raw).hexdigest() == "7409ef86e745ec75a442b8b11f2f6a06b7585fc9e4191defdec7fe523fabd04d"
+assert hashlib.sha256(raw).hexdigest() == "36efddd949712d2085a60a3b22dd1f8eb10e3486bbc6795e0f3bf113b9dbdfd6"
 data = json.loads(raw)
 assert len(data["build"]["inputs"]) == 72
 for item in [*data["build"]["inputs"], data["lock"], data["legacy_lock"], data["format_lock"], data["optional_lock"], data["wheel"]]:
     blob = (root / item["path"]).read_bytes()
     assert len(blob) == item["size_bytes"] and hashlib.sha256(blob).hexdigest() == item["sha256"], item["path"]
 PY
-"$py" -m pip install --no-deps dist/shahab_mcp_core-0.2.7.dev54-py3-none-any.whl
+"$py" -m pip install --no-deps dist/shahab_mcp_core-0.2.7.dev55-py3-none-any.whl
 "$py" -m pip install --require-hashes --only-binary=:all: -r requirements-ocr-onnx.lock
 "$py" -m pip check
 "$py" -I -B scripts/prepare_persian_ocr_models.py "$RUNNER_TEMP/shahab-ocr-models"

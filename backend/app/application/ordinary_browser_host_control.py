@@ -80,6 +80,8 @@ class HostBrowserControl:
         # positive projection gate remain the sole authority.
         self._root_settlement: dict[str, object] | None = None
         self._root_settlement_count = 0
+        self._last_root_request: str | None = None
+        self._root_observation: str | None = None
         self._admission_denials: dict[str, int] = {
             "control_not_ready": 0,
             "malformed": 0,
@@ -129,6 +131,7 @@ class HostBrowserControl:
                 return {
                     "root_document": dict(self._root_settlement) if self._root_settlement is not None else None,
                     "root_settlement_count": self._root_settlement_count,
+                    "root_observation": self._root_observation,
                     "root_projection_confirmed": any(p["url_sha256"] == root_sha for p in self._projections.values()),
                     "request_budget_remaining": max(0, host.p["requests"] - host.requests),
                     "admission_denials": dict(self._admission_denials),
@@ -280,6 +283,8 @@ class HostBrowserControl:
                     "decoded_bytes": a["response_bytes"],
                 }
                 self._root_settlement_count += 1
+                self._last_root_request = a["request_id"]
+                self._root_observation = None
             if (
                 a["outcome"] == "response"
                 and 200 <= a["status"] < 300
@@ -291,6 +296,29 @@ class HostBrowserControl:
                     meta, status=a["status"], response_bytes=a["response_bytes"]
                 )
             return {"ok": True}
+        if op == "noncontent" and set(a) == {"request_id", "kind"}:
+            # Trusted Worker-visible observation, never an independent legal
+            # claim. Cross-check the exact current settled native TLS root.
+            rid, kind = a["request_id"], a["kind"]
+            if (
+                not isinstance(rid, str)
+                or kind not in {"intermediary", "empty", "no_discovery_links", "interactive_blocked"}
+                or rid != self._last_root_request
+                or rid not in self._settled_documents
+                or rid in self._projections
+                or self._active
+            ):
+                raise GatewayDenied("ordinary_browser_projection_unverified")
+            host = self._authority._host
+            with host.lock:
+                root = host.p["discovery_scope"]["ordinary_browser"]["initial_url"]
+                record = self._settled_documents[rid]
+                if record["url_sha256"] != hashlib.sha256(root.encode("utf8")).hexdigest():
+                    raise GatewayDenied("ordinary_browser_projection_unverified")
+                self._root_observation = kind
+                remaining = max(0, host.p["requests"] - host.requests)
+            # Remaining budget is an observation, not permission to dispatch.
+            return {"ok": True, "remaining_requests": remaining}
         if op == "projection" and set(a) == {"request_id", "projection_sha256", "projection_bytes", "visible_links"}:
             rid = a["request_id"]
             record = self._settled_documents.get(rid)

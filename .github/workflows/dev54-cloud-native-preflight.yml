@@ -1,4 +1,4 @@
-name: DEV54 cloud native Host preflight and one reviewed live diagnostic
+name: DEV54 retired – DEV55 live gate blocked until exact image and owner approval
 on:
   pull_request:
     paths:
@@ -16,10 +16,9 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Park first attempt before provisioning; bind one authorized rerun to exact run ID
-        if: github.run_attempt != 2
+      - name: Block retired DEV54 preflight for the DEV55 candidate
         run: |
-          echo "The reviewed development-only live diagnostic is allowed only on attempt 2 of its preselected run."
+          echo "DEV54 R83 is retired. No live authority exists for DEV55; exact image and fresh approval required."
           exit 1
       - name: Apply only available official Ubuntu security updates for actual linked packages on disposable CI VM
         shell: bash

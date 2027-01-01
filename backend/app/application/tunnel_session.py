@@ -777,7 +777,13 @@ class AdviserTunnel:
             reason = (
                 str(error)
                 if isinstance(error, Denied)
-                and str(error) in {"public_source_timeout", "public_source_deadline_exceeded"}
+                and str(error)
+                in {
+                    "public_source_timeout",
+                    "public_source_deadline_exceeded",
+                    "ordinary_browser_interactive_blocked",
+                    "ordinary_browser_intermediary_budget_exhausted",
+                }
                 else "scope_or_execution_denied"
             )
             return dict(row, status="failed", reason=reason)
