@@ -76,9 +76,63 @@ class HostBrowserControl:
         self._projections: dict[str, dict] = {}
         self._seen: set[str] = set()
         self._leased: set[str] = set()
+        # Only bounded, data-free audit metadata. The original ledger and
+        # positive projection gate remain the sole authority.
+        self._root_settlement: dict[str, object] | None = None
+        self._root_settlement_count = 0
+        self._admission_denials: dict[str, int] = {
+            "control_not_ready": 0,
+            "malformed": 0,
+            "effect_denied": 0,
+            "outside_signed_scope": 0,
+            "request_budget_exhausted": 0,
+            "other_authority_denied": 0,
+        }
 
     def __repr__(self):
         return "<ordinary-browser-control redacted>"
+
+    def _record_admission_denial(self, args: object) -> None:
+        """Diagnostic classification only, after the actual authority rejected an event."""
+        from shahab_mcp_core.ordinary_browser_policy import ordinary_browser_allows_request
+
+        if not self._ready:
+            reason = "control_not_ready"
+        elif (
+            type(args) is not dict
+            or set(args) != {"request_id", "url", "method", "resource_type", "has_post_data"}
+            or not all(isinstance(args[k], str) for k in ("request_id", "url", "method", "resource_type"))
+            or type(args["has_post_data"]) is not bool
+        ):
+            reason = "malformed"
+        elif args["has_post_data"] or args["method"] not in {"GET", "OPTIONS"}:
+            reason = "effect_denied"
+        else:
+            host = self._authority._host
+            with host.lock:
+                scope = host.p["discovery_scope"]["ordinary_browser"]
+                if not ordinary_browser_allows_request(scope, args["url"], args["method"], args["resource_type"]):
+                    reason = "outside_signed_scope"
+                elif host.requests >= host.p["requests"]:
+                    reason = "request_budget_exhausted"
+                else:
+                    reason = "other_authority_denied"
+        self._admission_denials[reason] += 1
+
+    def diagnostic_summary(self) -> dict[str, Any]:
+        """Independent receipt metadata; never claims DOM/content success."""
+        with self._lock:
+            host = self._authority._host
+            with host.lock:
+                root = host.p["discovery_scope"]["ordinary_browser"]["initial_url"]
+                root_sha = hashlib.sha256(root.encode("utf8")).hexdigest()
+                return {
+                    "root_document": dict(self._root_settlement) if self._root_settlement is not None else None,
+                    "root_settlement_count": self._root_settlement_count,
+                    "root_projection_confirmed": any(p["url_sha256"] == root_sha for p in self._projections.values()),
+                    "request_budget_remaining": max(0, host.p["requests"] - host.requests),
+                    "admission_denials": dict(self._admission_denials),
+                }
 
     def dispatch(self, *, uid: int, frame: dict) -> dict:
         """Only actual kernel-observed UID supplied by the private socket."""
@@ -110,6 +164,12 @@ class HostBrowserControl:
                     raise GatewayDenied()
                 result = self._operate(op, args)
             except GatewayDenied:
+                if op == "admit":
+                    try:
+                        self._record_admission_denial(args)
+                    except Exception:
+                        # Diagnostics must never change the existing decision.
+                        self._admission_denials["other_authority_denied"] += 1
                 if op not in {"admit", "connect"}:
                     self._closed = True
                 result = {"ok": False}
@@ -205,6 +265,21 @@ class HostBrowserControl:
             self._authority.settle_http(row, response_bytes=a["response_bytes"], outcome=a["outcome"])
             self._active.pop(a["request_id"])
             meta = self._request_meta.pop(a["request_id"])
+            root = self._authority._host.p["discovery_scope"]["ordinary_browser"]["initial_url"]
+            if (
+                meta["resource_type"] == "Document"
+                and meta["url_sha256"] == hashlib.sha256(root.encode("utf8")).hexdigest()
+            ):
+                # Actual Host settlement has succeeded. Store only verified
+                # accounting metadata from the trusted Worker; no source body.
+                self._root_settlement = {
+                    "outcome": a["outcome"],
+                    "status": a["status"] if 100 <= a["status"] <= 599 else 0,
+                    "tls_secure": a["tls_secure"],
+                    "cached": a["cached"],
+                    "decoded_bytes": a["response_bytes"],
+                }
+                self._root_settlement_count += 1
             if (
                 a["outcome"] == "response"
                 and 200 <= a["status"] < 300

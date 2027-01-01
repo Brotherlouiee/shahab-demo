@@ -475,6 +475,17 @@ class TrustedInitialBrowserOrchestrator:
                                 proc.wait(timeout=5)
                             except (OSError, subprocess.SubprocessError):
                                 failed = True
+                # Always leave one trusted, bounded witness, even when the
+                # Worker times out before a usable DOM projection. No body,
+                # URL, cookies, tokens, or raw Worker output is logged.
+                if control is not None:
+                    try:
+                        _LOG.warning(
+                            "ORDINARY_BROWSER_DOCUMENT_WITNESS %s",
+                            json.dumps(control.diagnostic_summary(), sort_keys=True, separators=(",", ":")),
+                        )
+                    except Exception:
+                        _LOG.warning("ORDINARY_BROWSER_DOCUMENT_WITNESS unavailable")
                 for resource in (transport, control_endpoint, authority):
                     if resource is not None:
                         try:

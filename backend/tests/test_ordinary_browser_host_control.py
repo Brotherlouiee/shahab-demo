@@ -30,7 +30,10 @@ class RealOrdinaryControlTests(unittest.TestCase):
     def test_real_worker_control_existing_host_no_external_source(self):
         self._exercise(use_socket=True)
 
-    def _exercise(self, *, use_socket):
+    def test_fresh_same_root_in_same_context_requires_its_own_signed_budget(self):
+        self._exercise(use_socket=False, requests=2)
+
+    def _exercise(self, *, use_socket, requests=1):
         try:
             import test_host_authority as h
             from shahab_mcp_core.ordinary_browser_native_guard import compile_native_guard
@@ -105,7 +108,7 @@ class RealOrdinaryControlTests(unittest.TestCase):
                     discovery_scope={"ordinary_browser": scope},
                     response_bytes=1000,
                     total_bytes=2000,
-                    requests=2,
+                    requests=requests,
                     seeds=[root],
                 ),
                 path / "audit.jsonl",
@@ -214,6 +217,43 @@ class RealOrdinaryControlTests(unittest.TestCase):
                     status=0,
                 )
                 self.assertEqual((host.requests, host.reserved, host.used), (1, 0, 0))
+                if requests == 2:
+                    # A fresh, same-root browser event can be admitted only
+                    # with separately remaining signed budget. It is not a
+                    # replay of the first event and still has no source socket.
+                    second = dict(args, request_id="second-root")
+                    self.assertEqual(client.admit(**second), 1000)
+                    self.assertEqual((host.requests, host.reserved), (2, 1000))
+                    client.settle(
+                        request_id="second-root",
+                        response_bytes=0,
+                        outcome="transport_error",
+                        tls_secure=False,
+                        cached=False,
+                        status=0,
+                    )
+                self.assertIsNone(client.admit(**dict(args, request_id="next-root")))
+                self.assertIsNone(client.admit(**dict(args, request_id="outside", url=root + "unreviewed")))
+                summary = control.diagnostic_summary()
+                self.assertEqual(
+                    summary["root_document"],
+                    {
+                        "outcome": "transport_error",
+                        "status": 0,
+                        "tls_secure": False,
+                        "cached": False,
+                        "decoded_bytes": 0,
+                    },
+                )
+                self.assertEqual(summary["root_settlement_count"], requests)
+                self.assertFalse(summary["root_projection_confirmed"])
+                self.assertEqual(summary["request_budget_remaining"], 0)
+                self.assertGreaterEqual(summary["admission_denials"]["request_budget_exhausted"], 1)
+                self.assertEqual(summary["admission_denials"]["outside_signed_scope"], 1)
+                self.assertEqual(summary["admission_denials"]["effect_denied"], 1)
+                self.assertNotIn(root, json.dumps(summary))
+                self.assertNotIn(secret, json.dumps(summary))
+                self.assertEqual((host.requests, host.reserved, host.used), (requests, 0, 0))
                 client.close()
             finally:
                 gateway.close()
