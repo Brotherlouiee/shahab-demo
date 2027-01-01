@@ -15,6 +15,21 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
+      - name: Apply only available official Ubuntu security updates for actual linked packages on disposable CI VM
+        shell: bash
+        run: |
+          set -euo pipefail
+          source=/etc/apt/sources.list.d/ubuntu.sources
+          test -r "$source"
+          # Use only the distribution's signed archives, not runner third-party sources.
+          opts=(-o "Dir::Etc::sourcelist=$source" -o Dir::Etc::sourceparts=-)
+          packages=(libc6 libc-bin libssl3t64 openssl libsqlite3-0 libgcc-s1 libuuid1)
+          dpkg-query -W "${packages[@]}"
+          sudo apt-get "${opts[@]}" update
+          sudo apt-get "${opts[@]}" -s --only-upgrade --no-install-recommends install "${packages[@]}" | tee "$RUNNER_TEMP/native-security-plan.txt"
+          if grep -q '^Remv ' "$RUNNER_TEMP/native-security-plan.txt"; then exit 1; fi
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${opts[@]}" -y --only-upgrade --no-install-recommends install "${packages[@]}"
+          dpkg-query -W "${packages[@]}"
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.16'
