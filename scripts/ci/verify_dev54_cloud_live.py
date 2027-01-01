@@ -1,4 +1,4 @@
-"""One owner-authorized DEV55 cloud live diagnostic, using actual local stdio MCP.
+"""One owner-authorized DEV56 cloud live diagnostic, using actual local stdio MCP.
 
 Never invent a grant, bypass the Host publisher, use a fixture connector, or
 restart the owner's tunnel. The existing signed registry and local owner
@@ -41,10 +41,10 @@ CURRENT_APPROVAL = None
 ACTIVE_APPROVAL: str | None = None
 ACTIVE_REVISION: int | None = None
 ARTIFACT = {
-    "version": "0.2.7.dev55",
-    "wheel": "59e1cb4565fbd37ca7c89572251ae6cd6f2a0211b45f18c1ab662aed9148b992",
-    "manifest": "36efddd949712d2085a60a3b22dd1f8eb10e3486bbc6795e0f3bf113b9dbdfd6",
-    "lock": "0ba102ccf824958e465e13131dee4fbf2bd70ba180000cefb99adc814c1f231f",
+    "version": "0.2.7.dev56",
+    "wheel": "6733e668345ec6ea4db63bc9e524c13109174f8136230259c5fc54c8d38d1b1e",
+    "manifest": "7a2616b264698664234a476de1af5141fe6b824605b46ad6ad671683db73302f",
+    "lock": "289e1f0bd1a67c9d2efef7d6958c6ec5498a3d996b462100f3b61c86d7ff3407",
 }
 PRIVATE: pathlib.Path | None = None
 CREATED_PRIVATE = False
@@ -234,7 +234,7 @@ async def main():
     params = StdioServerParameters(command=sys.executable, args=args, cwd=str(root), env=env)
     evidence = {
         "scope": "one signed ordinary browser session; at most two natural GETs of the exact public root",
-        "dev": "DEV55",
+        "dev": "DEV56",
         "external_tunnel_tested": False,
         "security_full_host_pass": False,
         "exception_approval": CURRENT_APPROVAL,
