@@ -48,3 +48,48 @@ class InitialProjectionEvidence(unittest.TestCase):
         control._projections["ambiguous"] = record
         with self.assertRaises(GatewayDenied):
             _verified_projection(control, value)
+
+
+class WorkerFailureEvidence(unittest.TestCase):
+    def test_worker_exit_classifies_without_source_data(self):
+        try:
+            from backend.app.application.ordinary_browser_orchestration import _require_worker_exit
+        except ImportError:
+            self.skipTest("exact unified Core required")
+        proc = SimpleNamespace(returncode=1)
+        control = SimpleNamespace(_ready=False, _seen=set(), _active={})
+        for code, updates in (
+            ("ordinary_browser_worker_not_ready", {}),
+            ("ordinary_browser_worker_no_admission_event", {"_ready": True}),
+            ("ordinary_browser_worker_admission_unsettled", {"_seen": {"event"}, "_active": {"event": object()}}),
+            ("ordinary_browser_worker_failed_after_event", {"_active": {}}),
+        ):
+            for field, value in updates.items():
+                setattr(control, field, value)
+            with self.assertRaisesRegex(GatewayDenied, "^" + code + "$"):
+                _require_worker_exit(proc, control)
+        proc.returncode = 0
+        _require_worker_exit(proc, control)
+
+
+    def test_failure_log_exposes_only_known_code(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        try:
+            from backend.app.application.ordinary_browser_orchestration import TrustedInitialBrowserOrchestrator
+        except ImportError:
+            self.skipTest("exact unified Core required")
+        runner = object.__new__(TrustedInitialBrowserOrchestrator)
+        for raw, expected in (
+            ("ordinary_browser_worker_not_ready", "ordinary_browser_worker_not_ready"),
+            ("fixture-do-not-log-arbitrary-content", "unclassified"),
+        ):
+            with (
+                patch.object(runner, "_run", side_effect=GatewayDenied(raw)),
+                self.assertLogs("backend.app.application.ordinary_browser_orchestration") as logs,
+                self.assertRaises(GatewayDenied),
+            ):
+                runner.run(host=None, private=Path("/tmp"), core_version="0.2.7.dev54", cancelled=threading.Event())
+            self.assertEqual(len(logs.output), 1)
+            self.assertTrue(logs.output[0].endswith("reason=" + expected))

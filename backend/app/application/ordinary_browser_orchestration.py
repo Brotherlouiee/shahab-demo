@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import stat
 import subprocess
@@ -36,12 +37,24 @@ from .ordinary_browser_gateway import GatewayDenied, GatewaySession, UnixConnect
 from .ordinary_browser_host_authority import ExistingHostConnectAuthority
 from .ordinary_browser_host_control import HostBrowserControl, UnixBrowserControlSocket
 
+_LOG = logging.getLogger(__name__)
+
 _ENTRY = ("python", "-I", "-B", "-m", "shahab_mcp_core.ordinary_browser_probe_entry")
 
 
-def _need(value: Any) -> None:
+def _need(value: Any, code: str = "ordinary_browser_orchestration_unverified") -> None:
     if not value:
-        raise GatewayDenied("ordinary_browser_orchestration_unverified")
+        raise GatewayDenied(code)
+
+
+def _require_worker_exit(proc: Any, control: HostBrowserControl) -> None:
+    """Data-free classification of independently observed startup/Host progress."""
+    if proc.returncode == 0 and control._ready and not control._active:
+        return  # unchanged acceptance boundary; projection is verified separately
+    _need(control._ready, "ordinary_browser_worker_not_ready")
+    _need(bool(control._seen), "ordinary_browser_worker_no_admission_event")
+    _need(not control._active, "ordinary_browser_worker_admission_unsettled")
+    _need(proc.returncode == 0, "ordinary_browser_worker_failed_after_event")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -145,9 +158,35 @@ class TrustedInitialBrowserOrchestrator:
             raise GatewayDenied("ordinary_browser_provider_unavailable") from None
 
     def run(self, *, host: Any, private: Path, core_version: str, cancelled: Event) -> InitialBrowserResult:
-        return self._run(
-            host=host, private=private, core_version=core_version, capture_projection=True, cancelled=cancelled
-        )
+        try:
+            return self._run(
+                host=host, private=private, core_version=core_version, capture_projection=True, cancelled=cancelled
+            )
+        except GatewayDenied as error:
+            # Only exact data-free codes, never arbitrary error text, URLs,
+            # signed policy, exception arguments or worker stdout/stderr.
+            known = {
+                "ordinary_browser_orchestration_unverified",
+                "ordinary_browser_public_dns_unverified",
+                "ordinary_browser_isolation_unverified",
+                "ordinary_browser_host_binding_unverified",
+                "ordinary_browser_unix_gateway_unavailable",
+                "ordinary_browser_control_unavailable",
+                "ordinary_browser_guard_unverified",
+                "ordinary_browser_scope_binding_unverified",
+                "ordinary_browser_worker_seccomp_unverified",
+                "ordinary_browser_worker_identity_unverified",
+                "ordinary_browser_private_directory_unverified",
+                "ordinary_browser_worker_not_ready",
+                "ordinary_browser_worker_no_admission_event",
+                "ordinary_browser_worker_admission_unsettled",
+                "ordinary_browser_worker_failed_after_event",
+                "ordinary_browser_orchestration_unresolved",
+                "ordinary_browser_gateway_denied",
+            }
+            reason = str(error)
+            _LOG.warning("ORDINARY_BROWSER_RUN_DENIED reason=%s", reason if reason in known else "unclassified")
+            raise
 
     def _run(
         self,
@@ -167,14 +206,29 @@ class TrustedInitialBrowserOrchestrator:
             scope, scope["initial_url"], {scope["origin"].removeprefix("https://")}
         )
         assert isinstance(scope, dict)
-        _need(scope == host.loaded.profile.ordinary_browser and host.remaining() > 0 and not host.failure)
+        _need(
+            scope == host.loaded.profile.ordinary_browser and host.remaining() > 0 and not host.failure,
+            "ordinary_browser_scope_binding_unverified",
+        )
         worker = scope["worker"]
         digest = hashlib.sha256(json.dumps(scope, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         seccomp = self._seccomp.read_bytes()
-        _need(hashlib.sha256(seccomp).hexdigest() == worker["seccomp_sha256"])
-        _need(os.geteuid() == worker["uid"] != 0 and os.getegid() == worker["gid"])
-        _need(private.is_absolute() and private.resolve() == private and private.is_dir() and not private.is_symlink())
-        _need(private.stat().st_uid == os.geteuid() and stat.S_IMODE(private.stat().st_mode) == 0o700)
+        _need(
+            hashlib.sha256(seccomp).hexdigest() == worker["seccomp_sha256"],
+            "ordinary_browser_worker_seccomp_unverified",
+        )
+        _need(
+            os.geteuid() == worker["uid"] != 0 and os.getegid() == worker["gid"],
+            "ordinary_browser_worker_identity_unverified",
+        )
+        _need(
+            private.is_absolute() and private.resolve() == private and private.is_dir() and not private.is_symlink(),
+            "ordinary_browser_private_directory_unverified",
+        )
+        _need(
+            private.stat().st_uid == os.geteuid() and stat.S_IMODE(private.stat().st_mode) == 0o700,
+            "ordinary_browser_private_directory_unverified",
+        )
         deadline = min(datetime.fromisoformat(scope["expires_at"]).timestamp(), time.time() + host.remaining())
         approved = datetime.fromisoformat(scope["approved_at"]).timestamp()
         plan = compile_native_guard(scope, verified_scope_sha256=digest)
@@ -353,7 +407,9 @@ class TrustedInitialBrowserOrchestrator:
                         # the launch frame or any source request.
                         message = None
                 remaining()
-                _need(proc.returncode == 0 and control._ready and not control._active)
+                # Preserve the previous acceptance condition; distinguish
+                # startup failures from missing or unresolved admission.
+                _require_worker_exit(proc, control)
                 result = json.loads(stdout)
                 _need(result.get("guard_verified") is True)
                 projection = None
