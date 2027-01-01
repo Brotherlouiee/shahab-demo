@@ -45,7 +45,7 @@ jobs:
     needs: change-scope
     if: needs.change-scope.outputs.run_images == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 18
     services:
       postgres:
         image: postgres:16-alpine
@@ -180,6 +180,8 @@ jobs:
           TRIVY_CACHE_DIR: ${{ runner.temp }}/shahab-trivy-db
           TRIVY_NO_PROGRESS: 'true'
           TRIVY_TIMEOUT: 3m
+          # A fresh alternative is allowed only for PR test evidence, never protected publication.
+          SHAHAB_GRYPE_FALLBACK: ${{ github.event_name == 'pull_request' && 'true' || 'false' }}
         run: python tests/images/security_gate.py
       - name: Export and reload the exact scanned images, with no registry credentials
         run: |

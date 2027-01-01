@@ -68,6 +68,8 @@ def validate_gates(sha, runs, jobs_by_run):
 
 def validate_image_evidence(sha, summary, smoke, builds):
     """A green A.1-era job without A.2 scan/provenance must never qualify."""
+    if summary.get("testOnly") is not None or summary.get("scannerKind", "trivy") != "trivy":
+        raise ValueError("PR-only fallback scan is not production release evidence")
     if summary.get("sourceSha") != sha or summary.get("status") != "passed":
         raise ValueError("Missing successful scan at approved SHA")
     if smoke.get("sourceSha") != sha or smoke.get("status") != "passed":

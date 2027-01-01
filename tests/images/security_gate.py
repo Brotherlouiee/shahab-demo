@@ -39,6 +39,10 @@ def db_timestamp(scanner, now):
     return updated
 
 
+class FreshDBUnavailable(ValueError):
+    """No official Trivy database passed preflight; not a scan failure."""
+
+
 @contextmanager
 def fresh_db():
     attempts = []
@@ -67,7 +71,7 @@ def fresh_db():
             yield command, repo, scanner
             return
     (OUT / "scanner-db-preflight.json").write_text(json.dumps(attempts, indent=2) + "\n")
-    raise ValueError("No official scanner database passed the existing freshness policy")
+    raise FreshDBUnavailable("No official scanner database passed the existing freshness policy")
 
 
 def assess(report, image_id):
@@ -134,8 +138,13 @@ def main():
     assert smoke["status"] == "passed" and smoke["sourceSha"] == source
     assert len(smoke["imageIds"]) == 2 and len(set(smoke["imageIds"])) == 2
     OUT.mkdir(parents=True, exist_ok=True)
-    with fresh_db() as (trivy, repository, scanner):
-        scan(smoke, source, trivy, repository, scanner)
+    try:
+        with fresh_db() as (trivy, repository, scanner):
+            scan(smoke, source, trivy, repository, scanner)
+    except FreshDBUnavailable:
+        from grype_fallback import fallback_scan
+
+        fallback_scan(smoke, source, OUT, ROOT, run)
 
 
 def scan(smoke, source, trivy, repository, scanner):
