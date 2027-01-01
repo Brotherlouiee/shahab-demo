@@ -1,4 +1,4 @@
-"""One owner-authorized DEV57 development diagnostic, using actual local stdio MCP.
+"""DEV58 development diagnostic; no current live authorization, using actual local stdio MCP.
 
 Never invent a grant, bypass the Host publisher, use a fixture connector, or
 restart the owner's tunnel. The existing signed registry and local owner
@@ -28,8 +28,8 @@ from mcp.client.stdio import stdio_client
 
 OWNER_KEY_SHA = "ffd9966302c5786bcaffc3ecb0ac1367f2d4e7883a4db3fda07f2d45e032adce"
 ROOT_URL = "https://qavanin.ir/"
-CORE_HEAD = "a649f90d4e37cff4753d995e6269b90afcdff3d0"
-WORKER_IMAGE = "sha256:a7de0cbb3d7998054310c76aa8352d4686f2345ed1c0ecec2870186e9fc12e27"
+CORE_HEAD = "1e39b64a4bdabdcb9330b05d6cbc7c9193dc9c53"
+WORKER_IMAGE = "sha256:c4c794264549d1a6f666b58a86d4e22fc3b41471fd88625dfeeef8f79aecbfed"
 RETIRED_APPROVALS = {
     "Sentinel_fa6c736659f8819191db7471cbfb9e1a",
     "Sentinel_417d82bf01c881919148d36caf482058",
@@ -44,10 +44,10 @@ CURRENT_APPROVAL = None
 ACTIVE_APPROVAL: str | None = None
 ACTIVE_REVISION: int | None = None
 ARTIFACT = {
-    "version": "0.2.7.dev57",
-    "wheel": "108074e403fac31bd675e53244a32b26f7474196fc381eef5e11441a8032cc52",
-    "manifest": "5d48f52ab8ce6ca2ce517305be063fcc8009084ad95683c958e8262acdc78291",
-    "lock": "672ead5aa1dce0a055f900ecfbbcfadc9d7a36f84eb340056aa826db1426de10",
+    "version": "0.2.7.dev58",
+    "wheel": "6f06ce1238c066a324bac8257e429dd11d34060f69a3afd174e952719694dd52",
+    "manifest": "ee1aef1206275f70a69475f1714d0218446a106d2b3aa3be14501f5b48e4799b",
+    "lock": "5c4b1b0bca2e319ee84d6226dcb80c34e13abc711d534ebdfee3fc33867e1ff3",
 }
 PRIVATE: pathlib.Path | None = None
 CREATED_PRIVATE = False
@@ -335,7 +335,7 @@ async def main(out: pathlib.Path, execution: ExecutionContext):
     params = StdioServerParameters(command=sys.executable, args=args, cwd=str(root), env=env)
     evidence = {
         "scope": "one signed ordinary browser session; at most two natural GETs of the exact public root",
-        "dev": "DEV57",
+        "dev": "DEV58",
         "external_tunnel_tested": False,
         "security_full_host_pass": FULL_HOST_PASS,
         "approval_ref": CURRENT_APPROVAL,

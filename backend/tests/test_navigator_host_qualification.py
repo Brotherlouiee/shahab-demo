@@ -132,7 +132,7 @@ class HostQualificationTests(unittest.TestCase):
         image = "sha256:" + "a" * 64
         binary = "b" * 64
         packages = ["chromium", "python3.12", *[f"fixture-rpm-{i}" for i in range(98)]]
-        runtime = [["shahab-mcp-core", "0.2.7.dev57"], *[[f"fixture-python-{i}", "1"] for i in range(29)]]
+        runtime = [["shahab-mcp-core", "0.2.7.dev58"], *[[f"fixture-python-{i}", "1"] for i in range(29)]]
         now = datetime.now(UTC).isoformat()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

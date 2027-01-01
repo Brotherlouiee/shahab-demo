@@ -4,8 +4,8 @@ set -euo pipefail
 # Explicit paths, never infer paths from a hosted runner or change OS packages.
 if [[ $# != 4 && $# != 5 ]]; then echo "Usage: bash scan_navigator_host.sh BACKEND_ROOT CORE_ROOT VENV_PYTHON OUTPUT_DIR [REVIEWED_WORKER_IMAGE_ID]" >&2; exit 2; fi
 worker_image=${5:-}
-# The current exact reviewed DEV57 image; never execute a tag or other image.
-if [[ -n "$worker_image" && "$worker_image" != sha256:a7de0cbb3d7998054310c76aa8352d4686f2345ed1c0ecec2870186e9fc12e27 ]]; then
+# The current exact reviewed DEV58 image; never execute a tag or other image.
+if [[ -n "$worker_image" && "$worker_image" != sha256:c4c794264549d1a6f666b58a86d4e22fc3b41471fd88625dfeeef8f79aecbfed ]]; then
   echo "Worker identity must be separately reviewed before changing the pinned image." >&2; exit 2
 fi
 root=$(realpath -e -- "$1")
@@ -119,7 +119,7 @@ done
 import json,pathlib,sys,re,collections
 p=pathlib.Path(sys.argv[1])
 rt={(re.sub(r'[-_.]+','-',n).lower(),v) for n,v in json.loads((p/'host-python-inventory.json').read_text())}
-assert ('shahab-mcp-core','0.2.7.dev57') in rt
+assert ('shahab-mcp-core','0.2.7.dev58') in rt
 venv=json.loads((p/'venv-sbom.json').read_text())
 found={(re.sub(r'[-_.]+','-',a['name']).lower(),a['version']) for a in venv['artifacts'] if a['type']=='python'}
 assert rt<=found, sorted(rt-found)

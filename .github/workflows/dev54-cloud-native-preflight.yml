@@ -51,7 +51,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.16'
-      - name: Install the existing verified exact DEV57 Host dependencies (no live authority)
+      - name: Install the existing verified exact DEV58 Host dependencies (no live authority)
         run: bash scripts/ci/setup_phase2_core.sh
       - name: Verify the exact installed SDK and retired local live gate
         run: |

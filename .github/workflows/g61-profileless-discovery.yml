@@ -1,4 +1,4 @@
-name: G61 profileless discovery أ¢â‚¬â€‌ exact Core DEV57
+name: G61 profileless discovery - exact Core DEV58
 on:
   pull_request:
     paths:

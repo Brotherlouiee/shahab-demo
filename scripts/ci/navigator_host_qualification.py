@@ -306,7 +306,7 @@ def verify_worker_evidence(path: pathlib.Path, expected_image_id: str, *, actual
 
     runtime = {(norm(n), v) for n, v in read_json(path / "runtime-python-inventory.json")}
     scanned = {(norm(a["name"]), a["version"]) for a in sbom["artifacts"] if a["type"] == "python"}
-    if len(runtime) < 30 or not runtime <= scanned or ("shahab-mcp-core", "0.2.7.dev57") not in runtime:
+    if len(runtime) < 30 or not runtime <= scanned or ("shahab-mcp-core", "0.2.7.dev58") not in runtime:
         raise ValueError("Worker Python inventory mismatch")
     binary = (path / "browser-binary.sha256").read_text().split()
     if (
