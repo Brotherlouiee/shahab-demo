@@ -219,4 +219,3 @@ if __name__=="__main__":
         # Only the exclusive directory created by this invocation.
         if CREATED_PRIVATE and PRIVATE.is_dir() and not PRIVATE.is_symlink() and PRIVATE.resolve()==PRIVATE:
             shutil.rmtree(PRIVATE)
-
