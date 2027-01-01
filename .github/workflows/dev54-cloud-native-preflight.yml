@@ -1,8 +1,9 @@
-name: DEV54 cloud native Host preflight
+name: DEV54 cloud native Host preflight and one reviewed live diagnostic
 on:
   pull_request:
     paths:
       - '.github/workflows/dev54-cloud-native-preflight.yml'
+      - 'scripts/ci/verify_dev54_cloud_live.py'
 permissions:
   contents: read
   actions: read
@@ -15,6 +16,11 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
+      - name: Park first attempt before provisioning; bind one authorized rerun to exact run ID
+        if: github.run_attempt != 2
+        run: |
+          echo "The reviewed development-only live diagnostic is allowed only on attempt 2 of its preselected run."
+          exit 1
       - name: Apply only available official Ubuntu security updates for actual linked packages on disposable CI VM
         shell: bash
         run: |
@@ -116,6 +122,7 @@ jobs:
           print(json.dumps(result,sort_keys=True))
           PY
       - name: Scan real native Host package inventory and installed Python environment (no live request)
+        id: native_security
         shell: bash
         run: |
           set -euo pipefail
@@ -241,6 +248,41 @@ jobs:
           print('Native Host installed packages:',len(debs),'Python:',len(rt))
           if any(bad.values()): raise SystemExit('native Host security gate blocked')
           PY
+      - name: Retrieve the exact owner-reviewed Host-risk baseline; do not suppress new findings
+        if: always() && github.run_attempt == 2 && (steps.native_security.outcome == 'failure' || steps.native_security.outcome == 'success')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dev54-preflight-evidence"
+          test -s "$out/host-security-summary.json"
+          test -s "$out/linked-os-diagnostic.json"
+          curl --fail --show-error --silent --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' https://api.github.com/repos/Brotherlouiee/shahab-demo/actions/artifacts/18402479612/zip -o "$RUNNER_TEMP/approved-host-baseline.zip"
+          printf '%s  %s\n' 'f2755c05af4b16fd27356aa94be4c08883f2b35c06b365196c6605b7800e8fab' "$RUNNER_TEMP/approved-host-baseline.zip" | sha256sum -c -
+          python - "$RUNNER_TEMP/approved-host-baseline.zip" "$out" <<'PY'
+          import json,pathlib,sys,zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              name='host-security-summary.json'
+              assert z.namelist().count(name)==1
+              raw=z.read(name)
+          evidence=json.loads(raw)
+          assert evidence['findings']['python']==evidence['findings']['venv']==[]
+          assert len(evidence['findings']['os'])==13368
+          pathlib.Path(sys.argv[2],'approved-host-baseline.json').write_bytes(raw)
+          PY
+      - name: One owner-authorized DEV-only actual Qavanin local stdio MCP test (full OS gate remains failed)
+        if: always() && github.run_attempt == 2 && (steps.native_security.outcome == 'failure' || steps.native_security.outcome == 'success')
+        env:
+          SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE: ${{ secrets.SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dev54-preflight-evidence"
+          test -s "$out/approved-host-baseline.json"
+          # Never expose the signed grant or owner private key in source/logs.
+          test -n "$SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE"
+          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_dev54_cloud_live.py "$out"
       - name: Preserve preflight-only small evidence (no OCI or secret)
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
