@@ -312,8 +312,8 @@ class HostBrowserControl:
             host = self._authority._host
             with host.lock:
                 root = host.p["discovery_scope"]["ordinary_browser"]["initial_url"]
-                record = self._settled_documents[rid]
-                if record["url_sha256"] != hashlib.sha256(root.encode("utf8")).hexdigest():
+                observation_record = self._settled_documents[rid]
+                if observation_record["url_sha256"] != hashlib.sha256(root.encode("utf8")).hexdigest():
                     raise GatewayDenied("ordinary_browser_projection_unverified")
                 self._root_observation = kind
                 remaining = max(0, host.p["requests"] - host.requests)
