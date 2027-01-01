@@ -52,7 +52,26 @@ jobs:
           docker load -i "$out/image.tar.gz"
           image=shahab-ordinary-dev54:staged
           docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Size}}' "$image" > "$out/loaded-image-identity.txt"
-          cmp "$out/image-identity.txt" "$out/loaded-image-identity.txt"
+          docker image inspect "$image" > "$out/loaded-inspect.json"
+          python - "$out" <<'PY'
+          import json,tarfile,hashlib,sys,pathlib
+          p=pathlib.Path(sys.argv[1])
+          expected=(p/'image-identity.txt').read_text().split()
+          actual=(p/'loaded-image-identity.txt').read_text().split()
+          assert expected[:2]==actual[:2], (expected,actual)
+          with tarfile.open(p/'image.tar.gz','r:gz') as t:
+              manifests=json.load(t.extractfile('manifest.json'))
+              rows=[m for m in manifests if 'shahab-ordinary-dev54:staged' in m.get('RepoTags',[])]
+              assert len(rows)==1
+              cfgraw=t.extractfile(rows[0]['Config']).read()
+          cfg=json.loads(cfgraw)
+          config_id='sha256:'+hashlib.sha256(cfgraw).hexdigest()
+          loaded=json.loads((p/'loaded-inspect.json').read_text())[0]
+          assert loaded['Id']==config_id==actual[0]
+          assert loaded['RootFS']['Layers']==cfg['rootfs']['diff_ids']
+          assert loaded['Os']+'/'+loaded['Architecture']==expected[1]
+          print('Immutable OCI config and all rootfs diff IDs match;',len(loaded['RootFS']['Layers']),'layers. Docker storage size bytes:',expected[2],actual[2])
+          PY
           docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" "$image" sh -c 'sha256sum -c /opt/shahab/browser-binary.sha256 >&2 && cat /opt/shahab/browser-binary.sha256' > "$out/loaded-browser-binary.sha256"
           cmp "$out/browser-binary.sha256" "$out/loaded-browser-binary.sha256"
           printf 'worker_id=%s\nuid=%s\ngid=%s\n' "$(docker image inspect --format '{{.Id}}' "$image")" "$(id -u)" "$(id -g)" > "$out/host-binding.txt"
