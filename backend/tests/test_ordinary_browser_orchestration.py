@@ -71,7 +71,6 @@ class WorkerFailureEvidence(unittest.TestCase):
         proc.returncode = 0
         _require_worker_exit(proc, control)
 
-
     def test_failure_log_exposes_only_known_code(self):
         from pathlib import Path
         from unittest.mock import patch

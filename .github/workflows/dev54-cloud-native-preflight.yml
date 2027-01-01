@@ -111,13 +111,14 @@ jobs:
           sys.path[:0]=[str(root),str(core/'scripts')]
           import unified_local_runtime as runtime
           from scripts.phase2_tunnel_host import _backend_app_digest
+          from scripts.ci.verify_dev54_cloud_live import private_directory_for_run
           from backend.app.application import ordinary_browser_orchestration,ordinary_browser_gateway,ordinary_browser_host_control
           addresses=sorted({r[4][0] for r in socket.getaddrinfo('qavanin.ir',443,type=socket.SOCK_STREAM)})
           assert addresses and all(ipaddress.ip_address(a).is_global for a in addresses)
           result={'backend_app_sha256':_backend_app_digest(),'code':runtime.code_pins(),'dns_public':addresses,
                   'runtime_python':platform.python_version(),'runtime_tls':ssl.OPENSSL_VERSION,'runtime_uid':os.geteuid(),'runtime_gid':os.getegid(),
                   'seccomp_sha256':hashlib.sha256((core/'containers/ordinary-browser/chromium-seccomp.json').read_bytes()).hexdigest(),
-                  'private_directory':'/tmp/shahab-dev54-cloud-live'}
+                  'private_directory':str(private_directory_for_run(os.environ['GITHUB_RUN_ID']))}
           pathlib.Path(sys.argv[1],'host-code-binding.json').write_text(json.dumps(result,sort_keys=True,indent=2))
           print(json.dumps(result,sort_keys=True))
           PY
