@@ -14,6 +14,8 @@ on:
       - 'scripts/phase2_tunnel_host.py'
       - 'scripts/ci/setup_phase2_core.sh'
       - 'scripts/ci/verify_ordinary_browser_controlled_runtime.py'
+      - 'scripts/ci/verify_dev54_cloud_live.py'
+      - 'scripts/ci/verify_dev54_cloud_stdio_offline.py'
       - '.github/workflows/g61-profileless-discovery.yml'
 permissions:
   contents: read
@@ -33,6 +35,8 @@ jobs:
       - name: Existing Backend ingress, session and discovery authority regressions (offline)
         run: |
           "$SHAHAB_CI_PYTHON" -I -B -c "import sys,unittest,os; from pathlib import Path; sys.path[:0]=[str(Path.cwd()),str(Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]; s=unittest.defaultTestLoader.loadTestsFromNames(['backend.tests.test_ordinary_browser_orchestration','backend.tests.test_ordinary_browser_host_control','backend.tests.test_ordinary_browser_container_policy','backend.tests.test_ordinary_browser_gateway','backend.tests.test_profileless_discovery','backend.tests.test_configured_public_get','backend.tests.test_adviser_question_ingress','backend.tests.test_mcp_session','backend.tests.test_g48_bank_selection','backend.tests.test_g51_category_alias_verification']); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not r.wasSuccessful())"
+      - name: Actual local stdio MCP 2.3 Python response decoder with empty authority
+        run: '"$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_dev54_cloud_stdio_offline.py'
       - name: Actual combined isolated Chromium Worker and existing Host control fixture
         run: |
           core="$SHAHAB_CI_CORE_ROOT"

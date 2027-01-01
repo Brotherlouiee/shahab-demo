@@ -24,7 +24,8 @@ from mcp.client.stdio import stdio_client
 
 OWNER_KEY_SHA = "ffd9966302c5786bcaffc3ecb0ac1367f2d4e7883a4db3fda07f2d45e032adce"
 ROOT_URL = "https://qavanin.ir/"
-APPROVAL = "Sentinel_fa6c736659f8819191db7471cbfb9e1a"
+RETIRED_APPROVAL = "Sentinel_fa6c736659f8819191db7471cbfb9e1a"
+CURRENT_APPROVAL=None
 ARTIFACT = {
     "version": "0.2.7.dev54",
     "wheel": "a8c5f0f76f7159ca3756aa2f2e0ef1cedb695fde65a211b1affbfac4c43f7a09",
@@ -33,10 +34,35 @@ ARTIFACT = {
 }
 PRIVATE = pathlib.Path("/tmp/shahab-dev54-cloud-live")
 CREATED_PRIVATE=False
+LAST_STAGE='before_signed_preflight'
 
 
 def canonical(data):
     return json.dumps(data, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def unpack_result(reply):
+    """Pinned MCP SDK 2.3.0 exposes Python snake_case, not JSON field names."""
+    if reply.is_error or not isinstance(reply.structured_content,dict):
+        raise RuntimeError("MCP error or nonstructured response")
+    value=reply.structured_content
+    if value.get("status")!="ok" or not isinstance(value.get("data"),dict):
+        raise RuntimeError("MCP scope or execution blocked")
+    return value["data"]
+
+
+def safe_exception_details(exc):
+    # Preserve type and only this harness's line numbers, never arbitrary
+    # exception text, args, signed data, credentials or source content.
+    if isinstance(exc,BaseExceptionGroup):
+        return [row for child in exc.exceptions for row in safe_exception_details(child)]
+    frames=[]
+    tb=exc.__traceback__
+    while tb:
+        if pathlib.Path(tb.tb_frame.f_code.co_filename).name==pathlib.Path(__file__).name:
+            frames.append({"function":tb.tb_frame.f_code.co_name,"line":tb.tb_lineno})
+        tb=tb.tb_next
+    return [{"error_type":type(exc).__name__,"harness_frames":frames}]
 
 
 def prepare(out: pathlib.Path):
@@ -45,7 +71,9 @@ def prepare(out: pathlib.Path):
     if not raw:
         raise RuntimeError("no signed cloud authority")
     bundle = json.loads(raw)
-    assert set(bundle) == {"owner_public_key", "envelope", "run_id", "run_attempt", "backend_head"}
+    assert set(bundle) == {"owner_public_key", "envelope", "run_id", "run_attempt", "backend_head", "approval_ref", "revision", "exception_approval"}
+    assert isinstance(bundle["approval_ref"],str) and bundle["approval_ref"].startswith("Sentinel_") and bundle["approval_ref"]!=RETIRED_APPROVAL
+    assert bundle["exception_approval"]==bundle["approval_ref"] and bundle["revision"]==81
     assert str(bundle["run_id"]) == os.environ["GITHUB_RUN_ID"]
     assert str(bundle["run_attempt"]) == os.environ["GITHUB_RUN_ATTEMPT"] == "2"
     actual_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -56,11 +84,11 @@ def prepare(out: pathlib.Path):
     assert set(envelope) == {"body", "signature"}
     body = envelope["body"]
     Ed25519PublicKey.from_public_bytes(key).verify(bytes.fromhex(envelope["signature"]), canonical(body))
-    assert body["purpose"] == "shahab-local-owner-publications" and body["revision"] == 80
+    assert body["purpose"] == "shahab-local-owner-publications" and body["revision"] == bundle["revision"]
     assert body["banks"] == [] and len(body["discovery_scopes"]) == 1
     row = body["discovery_scopes"][0]
     assert row["entry_url"] == ROOT_URL and row["domains"] == ["qavanin.ir"] and row["site_id"] == "qavanin"
-    assert row["private"] == str(PRIVATE) and row["approval_ref"] == APPROVAL and row["artifact"] == ARTIFACT
+    assert row["private"] == str(PRIVATE) and row["approval_ref"] == bundle["approval_ref"] and row["artifact"] == ARTIFACT
     approved, expires = (datetime.fromisoformat(row[k]) for k in ("approved_at", "expires_at"))
     now = datetime.now(timezone.utc)
     assert approved <= now < expires and (expires - approved).total_seconds() <= 1800
@@ -92,7 +120,8 @@ def prepare(out: pathlib.Path):
     assert scope["worker"]["image_id"] == binding["worker_id"]
     assert scope["worker"]["chromium_sha256"] == (out/"loaded-browser-binary.sha256").read_text().split()[0]
     # Exclusive directory and file: no reuse of prior authority or durable state.
-    global CREATED_PRIVATE
+    global CREATED_PRIVATE,CURRENT_APPROVAL
+    CURRENT_APPROVAL=bundle["approval_ref"]
     PRIVATE.mkdir(mode=0o700, exist_ok=False)
     CREATED_PRIVATE=True
     registry = PRIVATE / "roster.json"
@@ -104,7 +133,9 @@ def prepare(out: pathlib.Path):
 
 async def main():
     out=pathlib.Path(sys.argv[1]).resolve()
+    global LAST_STAGE
     registry, public_key, expires=prepare(out)
+    LAST_STAGE="signed_preflight_passed"
     core=pathlib.Path(os.environ["SHAHAB_CI_CORE_ROOT"]).resolve()
     root=pathlib.Path.cwd().resolve()
     # Only harmless environment values; no GitHub token, secret or local
@@ -122,18 +153,15 @@ async def main():
           "--ordinary-browser-docker",str(docker),"--ordinary-browser-seccomp",str(core/"containers/ordinary-browser/chromium-seccomp.json"),
           "--host","127.0.0.1","--port","18770"]
     params=StdioServerParameters(command=sys.executable,args=args,cwd=str(root),env=env)
-    evidence={"scope":"signed initial public document only","dev":"DEV54","external_tunnel_tested":False,"security_full_host_pass":False,"exception_approval":"Sentinel_16aa9384d0948191b4e05d391c0a7873"}
+    evidence={"scope":"signed initial public document only","dev":"DEV54","external_tunnel_tested":False,"security_full_host_pass":False,"exception_approval":CURRENT_APPROVAL}
     async with stdio_client(params) as (read,write):
         async with ClientSession(read,write) as session:
+            LAST_STAGE="initialize"
             await session.initialize()
             async def call(name,args):
-                reply=await session.call_tool(name,args)
-                if reply.isError or not isinstance(reply.structuredContent,dict):
-                    raise RuntimeError("MCP error or nonstructured response")
-                value=reply.structuredContent
-                if value.get("status")!="ok":
-                    raise RuntimeError("MCP scope or execution blocked")
-                return value["data"]
+                global LAST_STAGE
+                LAST_STAGE=name
+                return unpack_result(await session.call_tool(name,args))
             routes=await call("list_routes",{})
             scopes=[s for s in routes.get("available_discovery_scopes",[]) if s.get("entry_url")==ROOT_URL]
             assert len(scopes)==1 and scopes[0]["site_id"]=="qavanin" and scopes[0]["tools"]==["open_site"]
@@ -180,7 +208,7 @@ if __name__=="__main__":
         asyncio.run(main())
     except Exception as exc:
         (out/"qavanin-live-failure.json").write_bytes(canonical({
-            "status":"blocked_or_failed","error_type":type(exc).__name__,
+            "status":"blocked_or_failed","stage":LAST_STAGE,"error_type":type(exc).__name__,"details":safe_exception_details(exc),
             "external_tunnel_tested":False,"security_full_host_pass":False,
             "no_replay":True,"exception_approval":"Sentinel_16aa9384d0948191b4e05d391c0a7873"}))
         raise SystemExit("Scoped live validation did not reach a verified successful settlement; do not replay.") from None
