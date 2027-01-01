@@ -1,4 +1,4 @@
-"""One owner-authorized DEV57 cloud live diagnostic, using actual local stdio MCP.
+"""One owner-authorized DEV57 development diagnostic, using actual local stdio MCP.
 
 Never invent a grant, bypass the Host publisher, use a fixture connector, or
 restart the owner's tunnel. The existing signed registry and local owner
@@ -7,16 +7,17 @@ development path perform all actual admission, accounting and settlement.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
-import re
 import shutil
+import socket
 import subprocess
 import sys
-import tempfile
 import time
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -27,6 +28,8 @@ from mcp.client.stdio import stdio_client
 
 OWNER_KEY_SHA = "ffd9966302c5786bcaffc3ecb0ac1367f2d4e7883a4db3fda07f2d45e032adce"
 ROOT_URL = "https://qavanin.ir/"
+CORE_HEAD = "a649f90d4e37cff4753d995e6269b90afcdff3d0"
+WORKER_IMAGE = "sha256:a7de0cbb3d7998054310c76aa8352d4686f2345ed1c0ecec2870186e9fc12e27"
 RETIRED_APPROVALS = {
     "Sentinel_fa6c736659f8819191db7471cbfb9e1a",
     "Sentinel_417d82bf01c881919148d36caf482058",
@@ -49,13 +52,17 @@ ARTIFACT = {
 PRIVATE: pathlib.Path | None = None
 CREATED_PRIVATE = False
 LAST_STAGE = "before_signed_preflight"
+FULL_HOST_PASS = False
+
+# Imported from the same directory even when Python runs with -I.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import navigator_host_qualification as qualification  # noqa: E402
+from navigator_execution_context import ExecutionContext, verify_explicit_local_mode  # noqa: E402
 
 
 def private_directory_for_run(run_id: str) -> pathlib.Path:
     """Existing approved root; a unique exact child per run, never reused."""
-    if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", run_id):
-        raise ValueError("invalid GitHub run identity")
-    return pathlib.Path(tempfile.gettempdir()).resolve(strict=True) / f"shahab-dev54-{run_id}"
+    return ExecutionContext.hosted({"GITHUB_RUN_ID": run_id, "GITHUB_RUN_ATTEMPT": "2"}).private
 
 
 def canonical(data):
@@ -86,13 +93,112 @@ def safe_exception_details(exc):
     return [{"error_type": type(exc).__name__, "harness_frames": frames}]
 
 
-def prepare(out: pathlib.Path):
+def git_head(root: pathlib.Path) -> str:
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True, timeout=30).strip()
+    if subprocess.check_output(
+        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all"], text=True, timeout=30
+    ).strip():
+        raise ValueError("tracked checkout has changes")
+    return head
+
+
+def current_code_binding(execution: ExecutionContext) -> dict:
+    root = pathlib.Path.cwd().resolve()
+    core = pathlib.Path(os.environ["SHAHAB_CI_CORE_ROOT"]).resolve(strict=True)
+    if git_head(core) != CORE_HEAD:
+        raise ValueError("unexpected Core head")
+    sys.path[:0] = [str(root), str(core / "scripts")]
+    import unified_local_runtime as runtime
+    from run_post_candidate import verify
+    from scripts.phase2_tunnel_host import _backend_app_digest
+
+    verify(**ARTIFACT)
+    return {
+        "backend_head": git_head(root),
+        "backend_app_sha256": _backend_app_digest(),
+        "code": runtime.code_pins(),
+        "execution_id": execution.binding,
+        "private_directory": str(execution.private),
+        "seccomp_sha256": hashlib.sha256(
+            (core / "containers/ordinary-browser/chromium-seccomp.json").read_bytes()
+        ).hexdigest(),
+    }
+
+
+def live_worker_binary() -> str:
+    docker = ["docker", "--host", "unix:///var/run/docker.sock"]
+    inspected = subprocess.check_output(
+        [*docker, "image", "inspect", "--format", "{{.Id}}", WORKER_IMAGE], text=True, timeout=30
+    ).strip()
+    if inspected != WORKER_IMAGE:
+        raise ValueError("loaded Worker image changed")
+    result = subprocess.check_output(
+        [
+            *docker,
+            "run",
+            "--rm",
+            "--pull",
+            "never",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--user",
+            "10001:10001",
+            WORKER_IMAGE,
+            "sh",
+            "-c",
+            "sha256sum -c /opt/shahab/browser-binary.sha256 >&2 && cat /opt/shahab/browser-binary.sha256",
+        ],
+        text=True,
+        timeout=60,
+    ).split()
+    if len(result) != 2 or result[1] != "/usr/lib64/chromium-browser/chromium-browser":
+        raise ValueError("Worker binary evidence missing")
+    return result[0]
+
+
+def prepare_local_bindings(out: pathlib.Path, execution: ExecutionContext) -> None:
+    """No registry, DNS, C02, source I/O, or environment modification."""
+    if execution.mode != "local" or execution.private.exists():
+        raise ValueError("fresh local execution required")
+    if not sys.flags.isolated or not __debug__:
+        raise ValueError("isolated non-optimized Python required")
+    host = qualification.verify_evidence_directory(out, current_identity=qualification.capture())
+    if host["full_host_security_pass"] is not True:
+        raise ValueError("full Host security gate blocked")
+    worker = qualification.verify_worker_evidence(out / "worker", WORKER_IMAGE, actual_binary=live_worker_binary())
+    code = current_code_binding(execution)
+    # The exact data can now be reviewed and bound into a future signed C02.
+    # No historical signature, exception, private key or source traffic involved.
+    path = out / "host-code-binding.json"
+    data = {
+        **code,
+        "host_identity_sha256": host["host_identity_sha256"],
+        "host_security_evidence_sha256": host["security_evidence_sha256"],
+        **worker,
+    }
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(canonical(data))
+    print("Local binding prepared for review only; no live authority granted.")
+
+
+def prepare(out: pathlib.Path, execution: ExecutionContext):
     """Require the owner's exact short-lived signature and this exact single job."""
+    if not __debug__:
+        raise RuntimeError("optimized Python is forbidden for signed validation")
     if ACTIVE_APPROVAL is None or ACTIVE_REVISION is None:
-        raise RuntimeError("all historical cloud live approvals retired; qualification only")
-    raw = os.environ.pop("SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE", "")
+        raise RuntimeError("all historical live approvals retired; qualification only")
+    key_name = (
+        "SHAHAB_DEV54_CLOUD_LIVE_ENVELOPE" if execution.mode == "github" else "SHAHAB_NAVIGATOR_LOCAL_LIVE_ENVELOPE"
+    )
+    raw = os.environ.pop(key_name, "")
     if not raw:
-        raise RuntimeError("no signed cloud authority")
+        raise RuntimeError("no signed development authority")
     bundle = json.loads(raw)
     assert set(bundle) == {
         "owner_public_key",
@@ -103,6 +209,7 @@ def prepare(out: pathlib.Path):
         "approval_ref",
         "revision",
         "exception_approval",
+        "execution_mode",
     }
     assert (
         isinstance(bundle["approval_ref"], str)
@@ -110,10 +217,9 @@ def prepare(out: pathlib.Path):
         and bundle["approval_ref"] not in RETIRED_APPROVALS
         and bundle["approval_ref"] == ACTIVE_APPROVAL
     )
-    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == ACTIVE_REVISION
-    assert str(bundle["run_id"]) == os.environ["GITHUB_RUN_ID"]
-    assert str(bundle["run_attempt"]) == os.environ["GITHUB_RUN_ATTEMPT"] == "2"
-    actual_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    assert bundle["revision"] == ACTIVE_REVISION
+    execution.verify_bundle(bundle)
+    actual_head = git_head(pathlib.Path.cwd())
     assert actual_head == bundle["backend_head"]
     key = bytes.fromhex(bundle["owner_public_key"])
     assert hashlib.sha256(key).hexdigest() == OWNER_KEY_SHA
@@ -125,7 +231,7 @@ def prepare(out: pathlib.Path):
     assert body["banks"] == [] and len(body["discovery_scopes"]) == 1
     row = body["discovery_scopes"][0]
     assert row["entry_url"] == ROOT_URL and row["domains"] == ["qavanin.ir"] and row["site_id"] == "qavanin"
-    expected_private = private_directory_for_run(os.environ["GITHUB_RUN_ID"])
+    expected_private = execution.private
     assert (
         row["private"] == str(expected_private)
         and row["approval_ref"] == bundle["approval_ref"]
@@ -144,42 +250,37 @@ def prepare(out: pathlib.Path):
     assert scope["wire_budget"] == {"total_bytes": 8388608, "per_connection_bytes": 4194304}
     # Signed C02 must bind the exact separately reviewed Host identity, not
     # a mutable runner label. All existing security gates below remain intact.
-    from importlib.util import module_from_spec, spec_from_file_location
-
-    qualification_spec = spec_from_file_location(
-        "navigator_host_qualification", pathlib.Path(__file__).resolve().with_name("navigator_host_qualification.py")
-    )
-    assert qualification_spec is not None and qualification_spec.loader is not None
-    qualification = module_from_spec(qualification_spec)
-    qualification_spec.loader.exec_module(qualification)
     observed_identity = qualification.read_json(out / "navigator-host-identity.json")
-    qualification.verify_identity(observed_identity, qualification.capture())
-    binding_token = "host_identity_sha256=" + observed_identity["identity_sha256"]
-    assert binding_token in row["assessment"]["evaluation_basis"].split()
-    summary = json.loads((out / "host-security-summary.json").read_text())
-    linked = json.loads((out / "linked-os-diagnostic.json").read_text())
-    allowed = {
-        ("CVE-2016-20013", "High", "libc6"),
-        ("CVE-2026-120664", "High", "libssl3t64"),
-        ("CVE-2026-159452", "High", "libsqlite3-0"),
-        ("CVE-2026-72896", "High", "libssl3t64"),
-        ("CVE-2026-78410", "High", "libuuid1"),
+    report = qualification.verify_evidence_directory(out, current_identity=qualification.capture())
+    assert report["full_host_security_pass"] is True
+    worker = qualification.verify_worker_evidence(out / "worker", WORKER_IMAGE, actual_binary=live_worker_binary())
+    execution.verify_signed_assessment(
+        row["assessment"]["evaluation_basis"],
+        backend_head=actual_head,
+        identity=observed_identity["identity_sha256"],
+        evidence=report["security_evidence_sha256"],
+        worker_evidence=worker["worker_security_evidence_sha256"],
+    )
+    global FULL_HOST_PASS
+    FULL_HOST_PASS = True
+    current = current_code_binding(execution)
+    observed = qualification.read_json(out / "host-code-binding.json")
+    assert observed == {
+        **current,
+        "host_identity_sha256": report["host_identity_sha256"],
+        "host_security_evidence_sha256": report["security_evidence_sha256"],
+        **worker,
     }
-    assert summary["findings"]["python"] == summary["findings"]["venv"] == []
-    assert linked["full_host_gate_unchanged"] is True
-    assert {tuple(x) for x in linked["high_critical_tuples"]} <= allowed
-    prior = json.loads((out / "approved-host-baseline.json").read_text())
-    assert {tuple(x) for x in summary["findings"]["os"]} <= {tuple(x) for x in prior["findings"]["os"]}
-    assert json.loads((out / "security-summary.json").read_text())["findings"] == []
-    observed = json.loads((out / "host-code-binding.json").read_text())
-    assert row["code"] == observed["code"] and row["backend_app_sha256"] == observed["backend_app_sha256"]
-    assert observed["private_directory"] == str(expected_private)
-    assert scope["public_ip"] in observed["dns_public"]
+    assert row["code"] == current["code"] and row["backend_app_sha256"] == current["backend_app_sha256"]
     assert scope["worker"]["uid"] == os.geteuid() and scope["worker"]["gid"] == os.getegid()
-    assert scope["worker"]["seccomp_sha256"] == observed["seccomp_sha256"]
-    binding = dict(line.split("=", 1) for line in (out / "host-binding.txt").read_text().splitlines())
-    assert scope["worker"]["image_id"] == binding["worker_id"]
-    assert scope["worker"]["chromium_sha256"] == (out / "loaded-browser-binary.sha256").read_text().split()[0]
+    assert scope["worker"]["seccomp_sha256"] == current["seccomp_sha256"]
+    assert scope["worker"]["image_id"] == WORKER_IMAGE
+    assert scope["worker"]["chromium_sha256"] == worker["chromium_sha256"]
+    # Source DNS is evaluated only after a new signed, exact and clean grant.
+    addresses = {entry[4][0] for entry in socket.getaddrinfo("qavanin.ir", 443, type=socket.SOCK_STREAM)}
+    assert addresses and all(ipaddress.ip_address(a).is_global for a in addresses)
+    assert scope["public_ip"] in addresses
+    assert datetime.now(UTC) < expires
     # Exclusive directory and file: no reuse of prior authority or durable state.
     global CREATED_PRIVATE, CURRENT_APPROVAL, PRIVATE
     CURRENT_APPROVAL = bundle["approval_ref"]
@@ -193,10 +294,9 @@ def prepare(out: pathlib.Path):
     return registry, bundle["owner_public_key"], expires
 
 
-async def main():
-    out = pathlib.Path(sys.argv[1]).resolve()
+async def main(out: pathlib.Path, execution: ExecutionContext):
     global LAST_STAGE
-    registry, public_key, expires = prepare(out)
+    registry, public_key, expires = prepare(out, execution)
     LAST_STAGE = "signed_preflight_passed"
     core = pathlib.Path(os.environ["SHAHAB_CI_CORE_ROOT"]).resolve()
     root = pathlib.Path.cwd().resolve()
@@ -236,8 +336,9 @@ async def main():
         "scope": "one signed ordinary browser session; at most two natural GETs of the exact public root",
         "dev": "DEV57",
         "external_tunnel_tested": False,
-        "security_full_host_pass": False,
-        "exception_approval": CURRENT_APPROVAL,
+        "security_full_host_pass": FULL_HOST_PASS,
+        "approval_ref": CURRENT_APPROVAL,
+        "execution_id": execution.binding,
     }
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -319,9 +420,22 @@ async def main():
 
 
 if __name__ == "__main__":
-    out = pathlib.Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=pathlib.Path)
+    parser.add_argument("--local-run-id")
+    parser.add_argument("--prepare-only", action="store_true")
+    args = parser.parse_args()
+    out = args.output.resolve(strict=True)
+    if args.local_run_id is not None:
+        verify_explicit_local_mode()
+        execution = ExecutionContext.local(args.local_run_id)
+    else:
+        execution = ExecutionContext.hosted(os.environ)
+    if args.prepare_only:
+        prepare_local_bindings(out, execution)
+        raise SystemExit(0)
     try:
-        asyncio.run(main())
+        asyncio.run(main(out, execution))
     except Exception as exc:
         (out / "qavanin-live-failure.json").write_bytes(
             canonical(
@@ -331,9 +445,10 @@ if __name__ == "__main__":
                     "error_type": type(exc).__name__,
                     "details": safe_exception_details(exc),
                     "external_tunnel_tested": False,
-                    "security_full_host_pass": False,
+                    "security_full_host_pass": FULL_HOST_PASS,
                     "no_replay": True,
-                    "exception_approval": CURRENT_APPROVAL,
+                    "approval_ref": CURRENT_APPROVAL,
+                    "execution_id": execution.binding,
                 }
             )
         )
@@ -341,9 +456,9 @@ if __name__ == "__main__":
             "Scoped live validation did not reach a verified successful settlement; do not replay."
         ) from None
     finally:
-        receipts = pathlib.Path.cwd() / "outputs/adviser-live-receipts.jsonl"
-        if CREATED_PRIVATE and receipts.is_file():
-            shutil.copyfile(receipts, out / "qavanin-host-receipts.jsonl")
+        # Do not export the existing local runtime's historical receipt log.
+        # Receipt output remains at the canonical Host location for separately
+        # authorized per-session extraction and adjudication.
         # Only the exclusive directory created by this invocation.
         if (
             CREATED_PRIVATE
@@ -352,4 +467,11 @@ if __name__ == "__main__":
             and not PRIVATE.is_symlink()
             and PRIVATE.resolve() == PRIVATE
         ):
-            shutil.rmtree(PRIVATE)
+            # Keep a non-secret consume marker, including after failure. The
+            # signed private path cannot be reused while the marker remains.
+            for child in PRIVATE.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            (PRIVATE / "consumed").write_text("no replay\n", encoding="utf-8")
