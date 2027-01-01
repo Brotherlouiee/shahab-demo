@@ -145,6 +145,7 @@ def prepare(out: pathlib.Path):
     # Signed C02 must bind the exact separately reviewed Host identity, not
     # a mutable runner label. All existing security gates below remain intact.
     from importlib.util import module_from_spec, spec_from_file_location
+
     qualification_spec = spec_from_file_location(
         "navigator_host_qualification", pathlib.Path(__file__).resolve().with_name("navigator_host_qualification.py")
     )

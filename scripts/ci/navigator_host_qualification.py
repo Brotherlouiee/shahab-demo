@@ -47,7 +47,9 @@ def capture() -> dict[str, Any]:
     if platform.system() != "Linux":
         raise ValueError("Linux required")
     release = platform.freedesktop_os_release()
-    docker = json.loads(command("docker", "--host", "unix:///var/run/docker.sock", "version", "--format", "{{json .Server}}"))
+    docker = json.loads(
+        command("docker", "--host", "unix:///var/run/docker.sock", "version", "--format", "{{json .Server}}")
+    )
     if not isinstance(docker, dict):
         raise ValueError("Docker Server missing")
     rows = installed_packages(
@@ -72,8 +74,11 @@ def make_identity(identity: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("host identity fields mismatch")
     if not isinstance(identity["os"], dict) or identity["os"].get("ID") not in {"ubuntu", "debian"}:
         raise ValueError("unreviewed Linux distribution")
-    if (not identity["os"].get("VERSION_ID") or not identity["kernel"].get("release")
-            or not identity["kernel"].get("version")):
+    if (
+        not identity["os"].get("VERSION_ID")
+        or not identity["kernel"].get("release")
+        or not identity["kernel"].get("version")
+    ):
         raise ValueError("incomplete OS/kernel identity")
     if identity["architecture"] != "x86_64":
         raise ValueError("unsupported architecture")
@@ -88,7 +93,9 @@ def make_identity(identity: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("invalid package pin")
     if len({(p[0], p[2]) for p in rows}) != len(rows):
         raise ValueError("duplicate package pin")
-    if not all(isinstance(identity[k], int) and not isinstance(identity[k], bool) and identity[k] > 0 for k in ("uid", "gid")):
+    if not all(
+        isinstance(identity[k], int) and not isinstance(identity[k], bool) and identity[k] > 0 for k in ("uid", "gid")
+    ):
         raise ValueError("non-root Host identity required")
     return {"schema": SCHEMA, "identity": dict(identity), "identity_sha256": digest(identity)}
 
@@ -108,15 +115,16 @@ def verify_scanned_packages(observed: Mapping[str, Any], sbom: Mapping[str, Any]
         raise ValueError("scan distribution mismatch")
     expected = {(name.split(":", 1)[0], version, arch) for name, version, arch in observed["identity"]["dpkg"]}
     scanned = {
-        (a["name"], a["version"], a["metadata"]["architecture"])
-        for a in sbom["artifacts"] if a["type"] == "deb"
+        (a["name"], a["version"], a["metadata"]["architecture"]) for a in sbom["artifacts"] if a["type"] == "deb"
     }
     if expected != scanned:
         raise ValueError("exact installed package versions/architecture and SBOM differ")
 
 
 def security_report(
-    observed: Mapping[str, Any], summary: Mapping[str, Any], linked: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    linked: Mapping[str, Any],
     evidence_sha256: str,
 ) -> dict[str, Any]:
     verify_identity(observed, observed)
@@ -131,9 +139,13 @@ def security_report(
         raise ValueError("invalid findings")
 
     def tuples(rows: list[Any]) -> set[tuple[str, ...]]:
-        if any(not isinstance(row, list) or len(row) != 3 or
-               not all(isinstance(v, str) and v for v in row) or row[1].lower() not in {"high", "critical"}
-               for row in rows):
+        if any(
+            not isinstance(row, list)
+            or len(row) != 3
+            or not all(isinstance(v, str) and v for v in row)
+            or row[1].lower() not in {"high", "critical"}
+            for row in rows
+        ):
             raise ValueError("invalid security tuple")
         return set(map(tuple, rows))
 
@@ -148,7 +160,12 @@ def security_report(
         "host_identity_sha256": observed["identity_sha256"],
         "security_evidence_sha256": evidence_sha256,
         "full_host_security_pass": full_pass,
-        "counts": {"os": len(current_os), "python": len(python_findings), "venv": len(venv_findings), "linked_os": len(actual_linked)},
+        "counts": {
+            "os": len(current_os),
+            "python": len(python_findings),
+            "venv": len(venv_findings),
+            "linked_os": len(actual_linked),
+        },
         "status": "eligible_for_review_only" if full_pass else "blocked_security",
         "live_authorized": False,
         "production_authorized": False,
@@ -184,16 +201,27 @@ def main() -> None:
         print("Exact Host identity match; no live authority granted.")
     else:
         p = args.evidence
-        names = ("host-security-summary.json", "linked-os-diagnostic.json",
-                 "db-status.json", "db-providers.json", "listing.json", "host-dpkg-inventory.txt",
-                 "host-python-inventory.json", "os-sbom.json", "python-sbom.json", "venv-sbom.json",
-                 "os-grype.json", "python-grype.json", "venv-grype.json", "actual-host-native-libraries.json")
-        evidence_sha = digest([[name, hashlib.sha256((p/name).read_bytes()).hexdigest()] for name in names])
-        observed = read_json(p/"navigator-host-identity.json")
-        verify_scanned_packages(observed, read_json(p/"os-sbom.json"))
-        result = security_report(observed, read_json(p/names[0]),
-                                 read_json(p/names[1]), evidence_sha)
-        write_json(p/"navigator-host-qualification.json", result)
+        names = (
+            "host-security-summary.json",
+            "linked-os-diagnostic.json",
+            "db-status.json",
+            "db-providers.json",
+            "listing.json",
+            "host-dpkg-inventory.txt",
+            "host-python-inventory.json",
+            "os-sbom.json",
+            "python-sbom.json",
+            "venv-sbom.json",
+            "os-grype.json",
+            "python-grype.json",
+            "venv-grype.json",
+            "actual-host-native-libraries.json",
+        )
+        evidence_sha = digest([[name, hashlib.sha256((p / name).read_bytes()).hexdigest()] for name in names])
+        observed = read_json(p / "navigator-host-identity.json")
+        verify_scanned_packages(observed, read_json(p / "os-sbom.json"))
+        result = security_report(observed, read_json(p / names[0]), read_json(p / names[1]), evidence_sha)
+        write_json(p / "navigator-host-qualification.json", result)
         print(json.dumps(result, sort_keys=True))
         if not result["full_host_security_pass"]:
             raise SystemExit("Full Host security gate remains blocked; no live authority.")
