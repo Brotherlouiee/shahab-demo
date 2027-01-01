@@ -1,4 +1,4 @@
-name: DEV54 retired – DEV55 live gate blocked until exact image and owner approval
+name: DEV55 R84 cloud-native development preflight
 on:
   pull_request:
     paths:
@@ -16,9 +16,10 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Block retired DEV54 preflight for the DEV55 candidate
+      - name: Park first attempt without any live authority
+        if: github.run_attempt != 2
         run: |
-          echo "DEV54 R83 is retired. No live authority exists for DEV55; exact image and fresh approval required."
+          echo "R84 is authorized only for exact attempt 2 after CI and signed preflight."
           exit 1
       - name: Apply only available official Ubuntu security updates for actual linked packages on disposable CI VM
         shell: bash
@@ -38,7 +39,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.16'
-      - name: Install the existing verified exact DEV54 Host dependencies (no live authority)
+      - name: Install the existing verified exact DEV55 Host dependencies (no live authority)
         run: bash scripts/ci/setup_phase2_core.sh
       - name: Fetch only the exact scanned Worker artifact in CI, not on owner's PC
         env:
@@ -48,8 +49,8 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/dev54-oci"
           mkdir -p "$out"
-          curl --fail --show-error --silent --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/Brotherlouiee/shahab-mcp/actions/artifacts/18401564163/zip' -o "$out/owner-worker.zip"
-          printf '%s  %s\n' '113ab1b2756b5329056ef3b0e4670fe85af075ddabbc84503d573731b01cb915' "$out/owner-worker.zip" | sha256sum -c -
+          curl --fail --show-error --silent --location -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' 'https://api.github.com/repos/Brotherlouiee/shahab-mcp/actions/artifacts/18408452089/zip' -o "$out/owner-worker.zip"
+          printf '%s  %s\n' '0e2d935e0e4605cb345b024da496254ae89213212f2aafd14c2698f806a71dee' "$out/owner-worker.zip" | sha256sum -c -
           python - "$out" <<'PY'
           import zipfile,pathlib,sys,json
           p=pathlib.Path(sys.argv[1])
@@ -62,15 +63,15 @@ jobs:
                       import shutil
                       shutil.copyfileobj(source,target)
           source=dict(line.split('=',1) for line in (p/'source-identity.txt').read_text().splitlines())
-          assert source['core_source']=='971b44fb5cdb54f512fdacd2fa526f030d6a7692'
-          assert source['core_tree']=='b30e2f7254419dbca33369e58548c8050d43d4c4'
-          assert source['wheel_sha256']=='a8c5f0f76f7159ca3756aa2f2e0ef1cedb695fde65a211b1affbfac4c43f7a09'
-          assert source['run_id']=='53141361532'
+          assert source['core_source']=='a617324e177521e16163f8d5ffd195b9d14c884f'
+          assert source['core_tree']=='5fe9afaaeecf146b7a666231fe3b9bbb3a7a0a2f'
+          assert source['wheel_sha256']=='59e1cb4565fbd37ca7c89572251ae6cd6f2a0211b45f18c1ab662aed9148b992'
+          assert source['run_id']=='53156451270'
           assert json.loads((p/'security-summary.json').read_text())['findings']==[]
           PY
           (cd "$out" && sha256sum -c SHA256SUMS)
           docker load -i "$out/image.tar.gz"
-          image=shahab-ordinary-dev54:staged
+          image=shahab-ordinary-dev55:staged
           docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Size}}' "$image" > "$out/loaded-image-identity.txt"
           docker image inspect "$image" > "$out/loaded-inspect.json"
           python - "$out" <<'PY'
@@ -81,7 +82,7 @@ jobs:
           assert expected[:2]==actual[:2], (expected,actual)
           with tarfile.open(p/'image.tar.gz','r:gz') as t:
               manifests=json.load(t.extractfile('manifest.json'))
-              rows=[m for m in manifests if 'shahab-ordinary-dev54:staged' in m.get('RepoTags',[])]
+              rows=[m for m in manifests if 'shahab-ordinary-dev55:staged' in m.get('RepoTags',[])]
               assert len(rows)==1
               cfgraw=t.extractfile(rows[0]['Config']).read()
           cfg=json.loads(cfgraw)
@@ -221,7 +222,7 @@ jobs:
           import json,pathlib,sys,re,collections
           p=pathlib.Path(sys.argv[1])
           rt={(re.sub(r'[-_.]+','-',n).lower(),v) for n,v in json.loads((p/'host-python-inventory.json').read_text())}
-          assert ('shahab-mcp-core','0.2.7.dev54') in rt
+          assert ('shahab-mcp-core','0.2.7.dev55') in rt
           venv=json.loads((p/'venv-sbom.json').read_text())
           found={(re.sub(r'[-_.]+','-',a['name']).lower(),a['version']) for a in venv['artifacts'] if a['type']=='python'}
           assert rt<=found, sorted(rt-found)

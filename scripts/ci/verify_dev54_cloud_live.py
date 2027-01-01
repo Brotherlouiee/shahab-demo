@@ -1,4 +1,4 @@
-"""One owner-authorized DEV54 cloud live diagnostic, using actual local stdio MCP.
+"""One owner-authorized DEV55 cloud live diagnostic, using actual local stdio MCP.
 
 Never invent a grant, bypass the Host publisher, use a fixture connector, or
 restart the owner's tunnel. The existing signed registry and local owner
@@ -36,10 +36,10 @@ RETIRED_APPROVALS = {
 }
 CURRENT_APPROVAL = None
 ARTIFACT = {
-    "version": "0.2.7.dev54",
-    "wheel": "a8c5f0f76f7159ca3756aa2f2e0ef1cedb695fde65a211b1affbfac4c43f7a09",
-    "manifest": "7409ef86e745ec75a442b8b11f2f6a06b7585fc9e4191defdec7fe523fabd04d",
-    "lock": "8f67b3387cf6d3bca8ea67f869d06e863741b234d6d8b84d17a6e048e628193b",
+    "version": "0.2.7.dev55",
+    "wheel": "59e1cb4565fbd37ca7c89572251ae6cd6f2a0211b45f18c1ab662aed9148b992",
+    "manifest": "36efddd949712d2085a60a3b22dd1f8eb10e3486bbc6795e0f3bf113b9dbdfd6",
+    "lock": "0ba102ccf824958e465e13131dee4fbf2bd70ba180000cefb99adc814c1f231f",
 }
 PRIVATE: pathlib.Path | None = None
 CREATED_PRIVATE = False
@@ -101,8 +101,9 @@ def prepare(out: pathlib.Path):
         isinstance(bundle["approval_ref"], str)
         and bundle["approval_ref"].startswith("Sentinel_")
         and bundle["approval_ref"] not in RETIRED_APPROVALS
+        and bundle["approval_ref"] == "Sentinel_0d6d122925dc8191817ba8bf86f0f93c"
     )
-    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == 83
+    assert bundle["exception_approval"] == bundle["approval_ref"] and bundle["revision"] == 84
     assert str(bundle["run_id"]) == os.environ["GITHUB_RUN_ID"]
     assert str(bundle["run_attempt"]) == os.environ["GITHUB_RUN_ATTEMPT"] == "2"
     actual_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -130,10 +131,10 @@ def prepare(out: pathlib.Path):
     assert scope["initial_url"] == ROOT_URL and scope["origin"] == ROOT_URL.rstrip("/")
     assert scope["navigation_rules"] == [{"path": "/", "allowed_query_names": []}]
     assert scope["resource_rules"] == []
-    assert row["limits"]["requests"] == row["limits"]["calls"] == 1
-    assert row["limits"]["decoded_bytes"] == 2097152
+    assert row["limits"]["requests"] == 2 and row["limits"]["calls"] == 1
+    assert row["limits"]["decoded_bytes"] == 4194304
     assert row["limits"]["max_redirects"] == row["limits"]["renewals"] == 0
-    assert scope["wire_budget"] == {"total_bytes": 4194304, "per_connection_bytes": 4194304}
+    assert scope["wire_budget"] == {"total_bytes": 8388608, "per_connection_bytes": 4194304}
     summary = json.loads((out / "host-security-summary.json").read_text())
     linked = json.loads((out / "linked-os-diagnostic.json").read_text())
     allowed = {
@@ -211,8 +212,8 @@ async def main():
     ]
     params = StdioServerParameters(command=sys.executable, args=args, cwd=str(root), env=env)
     evidence = {
-        "scope": "signed initial public document only",
-        "dev": "DEV54",
+        "scope": "one signed ordinary browser session; at most two natural GETs of the exact public root",
+        "dev": "DEV55",
         "external_tunnel_tested": False,
         "security_full_host_pass": False,
         "exception_approval": CURRENT_APPROVAL,
