@@ -46,7 +46,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12.16'
-      - name: Install the existing verified exact DEV56 Host dependencies (no live authority)
+      - name: Install the existing verified exact DEV57 Host dependencies (no live authority)
         run: bash scripts/ci/setup_phase2_core.sh
       - name: Capture the exact post-update Host installation
         shell: bash
@@ -154,7 +154,7 @@ jobs:
           import json,pathlib,sys,re,collections
           p=pathlib.Path(sys.argv[1])
           rt={(re.sub(r'[-_.]+','-',n).lower(),v) for n,v in json.loads((p/'host-python-inventory.json').read_text())}
-          assert ('shahab-mcp-core','0.2.7.dev56') in rt
+          assert ('shahab-mcp-core','0.2.7.dev57') in rt
           venv=json.loads((p/'venv-sbom.json').read_text())
           found={(re.sub(r'[-_.]+','-',a['name']).lower(),a['version']) for a in venv['artifacts'] if a['type']=='python'}
           assert rt<=found, sorted(rt-found)
