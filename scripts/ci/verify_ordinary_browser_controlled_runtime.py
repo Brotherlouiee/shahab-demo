@@ -262,6 +262,7 @@ async def main():
     from scripts.ci.verify_ordinary_browser_stdio_fixture import full_signed_stdio_fixture
 
     await full_signed_stdio_fixture(core, scope)
+    await full_signed_stdio_fixture(core, scope, capture=True)
 
 
 if __name__ == "__main__":

@@ -48,6 +48,10 @@ def fixture_server():
     witness = signed_private / "fixture-witness.json"
     original_authorize = SessionV2._authorize_ordinary_browser
     original_need = orchestration._need
+    original_run = orchestration.TrustedInitialBrowserOrchestrator.run
+    original_gateway_init = orchestration.UnixConnectGateway.__init__
+    original_check_output = orchestration.subprocess.check_output
+    capture = os.environ["SHAHAB_STDIO_FIXTURE_CAPTURE"] == "1"
 
     def trace_need(value, code="ordinary_browser_orchestration_unverified"):
         try:
@@ -93,23 +97,52 @@ def fixture_server():
         assert not witness.exists()
         attempts = []
         result = None
+        error_type = None
 
         def refuse_source(ip, timeout, on_open):
             attempts.append(ip)
             raise GatewayDenied("fixture_source_intentionally_unavailable")
 
+        def deny_gateway_init(gateway, path, session, **kwargs):
+            assert not kwargs
+            original_gateway_init(gateway, path, session, connector=refuse_source)
+
+        def fixture_lookup(command, *args, **kwargs):
+            # In capture mode use the actual product path, but no OS DNS
+            # and absolutely no source socket. Only the synthetic initial
+            # resolution is substituted; real Docker inspect is unchanged.
+            if len(command) == 6 and command[:4] == [sys.executable, "-I", "-B", "-c"]:
+                assert "socket.getaddrinfo(sys.argv[1],443" in command[4]
+                assert command[5] == "public.example.com"
+                return canonical([PIN])
+            return original_check_output(command, *args, **kwargs)
+
         try:
-            result = runner._run(
-                host=host,
-                private=private,
-                core_version=core_version,
-                capture_projection=False,
-                _fixture_connector=refuse_source,
-                cancelled=cancelled,
-            )
+            if capture:
+                with (
+                    patch.object(orchestration.UnixConnectGateway, "__init__", deny_gateway_init),
+                    patch.object(orchestration.subprocess, "check_output", fixture_lookup),
+                ):
+                    result = original_run(
+                        runner, host=host, private=private, core_version=core_version, cancelled=cancelled
+                    )
+            else:
+                result = runner._run(
+                    host=host,
+                    private=private,
+                    core_version=core_version,
+                    capture_projection=False,
+                    _fixture_connector=refuse_source,
+                    cancelled=cancelled,
+                )
             return result
+        except Exception as error:
+            error_type = type(error).__name__
+            raise
         finally:
             data = {
+                "capture": capture,
+                "error_type": error_type,
                 "attempts": len(attempts),
                 "pin_exact": attempts == [PIN],
                 "admitted": host.requests,
@@ -132,7 +165,7 @@ def fixture_server():
         runpy.run_path(sys.argv[0], run_name="__main__")
 
 
-async def full_signed_stdio_fixture(core, scope):
+async def full_signed_stdio_fixture(core, scope, *, capture=False):
     """Same ingress, publication and session issue path as R82; never live."""
     sys.path.insert(0, str(core / "scripts"))
     import unified_local_runtime as runtime
@@ -212,7 +245,12 @@ async def full_signed_stdio_fixture(core, scope):
         env = {
             k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "LD_LIBRARY_PATH") if k in os.environ
         }
-        env.update(SHAHAB_ENVIRONMENT="local", GITHUB_ACTIONS="true", SHAHAB_STDIO_FIXTURE_PRIVATE=str(private))
+        env.update(
+            SHAHAB_ENVIRONMENT="local",
+            GITHUB_ACTIONS="true",
+            SHAHAB_STDIO_FIXTURE_PRIVATE=str(private),
+            SHAHAB_STDIO_FIXTURE_CAPTURE="1" if capture else "0",
+        )
         params = StdioServerParameters(
             command=sys.executable,
             cwd=str(ROOT),
@@ -285,8 +323,13 @@ async def full_signed_stdio_fixture(core, scope):
         witness = json.loads((private / "fixture-witness.json").read_bytes())
         assert witness["attempts"] == 1 and witness["pin_exact"], witness
         assert witness["admitted"] == 1 and witness["bytes"] == witness["reserved"] == 0, witness
-        assert witness["guard_verified"] and witness["outcome"] == "transport_error", witness
-        print("Full signed stdio fixture admission and intentional refusal PASS")
+        assert witness["capture"] is capture, witness
+        if capture:
+            assert witness["error_type"] == "GatewayDenied" and witness["outcome"] == "unresolved", witness
+            print("Full signed stdio actual capture-mode admission and intentional refusal PASS")
+        else:
+            assert witness["guard_verified"] and witness["outcome"] == "transport_error", witness
+            print("Full signed stdio fixture admission and intentional refusal PASS")
 
 
 if __name__ == "__main__":
