@@ -90,7 +90,10 @@ async def main():
         "--tmpfs",
         f"{WORKER_TMPFS_MOUNT}:rw,noexec,nosuid,nodev,size=268435456",
     ]
-    browser_sha = docker("run", "--rm", *common, image, "sha256sum", "/usr/lib/chromium/chromium").split()[0]
+    pin = docker("run", "--rm", *common, image, "cat", "/opt/shahab/browser-binary.sha256").split()
+    assert len(pin) == 2 and pin[1].startswith("/")
+    assert docker("run", "--rm", *common, image, "sha256sum", pin[1]).split() == pin
+    browser_sha = pin[0]
     now = time.time()
     expires = now + 120
     origin = "https://public.example.com"
