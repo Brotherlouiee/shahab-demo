@@ -110,6 +110,7 @@ def current_code_binding(execution: ExecutionContext) -> dict:
     sys.path[:0] = [str(root), str(core / "scripts")]
     import unified_local_runtime as runtime
     from run_post_candidate import verify
+
     from scripts.phase2_tunnel_host import _backend_app_digest
 
     verify(**ARTIFACT)
