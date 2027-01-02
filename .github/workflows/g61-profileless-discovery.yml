@@ -19,6 +19,7 @@ on:
       - '.github/workflows/g61-profileless-discovery.yml'
 permissions:
   contents: read
+  actions: read
 jobs:
   exact-core-backend:
     runs-on: ubuntu-24.04
@@ -37,18 +38,54 @@ jobs:
           "$SHAHAB_CI_PYTHON" -I -B -c "import sys,unittest,os; from pathlib import Path; sys.path[:0]=[str(Path.cwd()),str(Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]; s=unittest.defaultTestLoader.loadTestsFromNames(['backend.tests.test_ordinary_browser_orchestration','backend.tests.test_ordinary_browser_host_control','backend.tests.test_ordinary_browser_container_policy','backend.tests.test_ordinary_browser_gateway','backend.tests.test_profileless_discovery','backend.tests.test_configured_public_get','backend.tests.test_adviser_question_ingress','backend.tests.test_mcp_session','backend.tests.test_g48_bank_selection','backend.tests.test_g51_category_alias_verification']); r=unittest.TextTestRunner(verbosity=2).run(s); sys.exit(not r.wasSuccessful())"
       - name: Actual local stdio MCP 2.3 Python response decoder with empty authority
         run: '"$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_dev54_cloud_stdio_offline.py'
-      - name: Actual combined isolated Chromium Worker and existing Host control fixture
+      - name: Retrieve the existing exact tested DEV58 Worker (never rebuild from mutable RPM index)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
+          set -euo pipefail
+          work=$(mktemp -d)
           core="$SHAHAB_CI_CORE_ROOT"
-          version=$("$SHAHAB_CI_PYTHON" -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('$core/pyproject.toml').read_text())['project']['version'])")
-          sha=$("$SHAHAB_CI_PYTHON" -c "import json,pathlib; print(json.loads(pathlib.Path('$core/reports/POST-READ-UNIFIED/wheel-$version-manifest.json').read_text())['wheel']['sha256'])")
-          ctx=$(mktemp -d)
-          mkdir -p "$ctx/dist"
-          cp "$core/requirements-$version.lock" "$core/requirements-browser-render.lock" "$ctx/"
-          cp "$core/dist/shahab_mcp_core-$version-py3-none-any.whl" "$ctx/dist/"
-          cp "$core/containers/ordinary-browser/Dockerfile" "$ctx/Dockerfile"
-          docker build --platform linux/amd64 --build-arg CORE_VERSION="$version" --build-arg CORE_WHEEL_SHA256="$sha" -t shahab-combined-control-ci:exact "$ctx"
-          "$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_ordinary_browser_controlled_runtime.py
+          api='https://api.github.com/repos/Brotherlouiee/shahab-mcp/actions/artifacts/18418150133'
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$api" -o "$work/artifact.json"
+          python - "$work/artifact.json" <<'PYART'
+          import json,sys
+          a=json.load(open(sys.argv[1])); assert a['id']==18418150133 and a['name']=='shahab-ordinary-dev58-oci' and not a['expired']
+          assert a['digest']=='sha256:f8d01eee48479f4475a8d645e81750940096acef074cf96a993d8526c02ae492'
+          assert a['workflow_run']['id']==53179104949 and a['workflow_run']['head_sha']=='1e39b64a4bdabdcb9330b05d6cbc7c9193dc9c53'
+          PYART
+          curl -fsSL --retry 2 -H "Authorization: Bearer $GH_TOKEN" "$api/zip" -o "$work/worker.zip"
+          printf '%s  %s\n' 'f8d01eee48479f4475a8d645e81750940096acef074cf96a993d8526c02ae492' "$work/worker.zip" | sha256sum -c -
+          python - "$work" <<'PYZIP'
+          import pathlib,sys,zipfile,hashlib,re,json
+          p=pathlib.Path(sys.argv[1]);out=p/'image';out.mkdir();expected={'image.tar.gz','image-identity.txt','browser-binary.sha256','source-identity.txt','security-summary.json','SHA256SUMS'}
+          with zipfile.ZipFile(p/'worker.zip') as z:
+              assert len(z.infolist())==6 and set(z.namelist())==expected
+              for n in expected:
+                  with z.open(n) as src,(out/n).open('wb') as dst:
+                      while chunk:=src.read(1024*1024):dst.write(chunk)
+          checks={}
+          for line in (out/'SHA256SUMS').read_text().splitlines():
+              sha,name=line.split(None,1);assert re.fullmatch('[a-f0-9]{64}',sha) and name not in checks;checks[name]=sha
+          assert set(checks)==expected-{'SHA256SUMS'}
+          for name,sha in checks.items():
+              with (out/name).open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()==sha,name
+          assert json.loads((out/'security-summary.json').read_text())['findings']==[]
+          assert (out/'image-identity.txt').read_text().split()[0]=='sha256:c4c794264549d1a6f666b58a86d4e22fc3b41471fd88625dfeeef8f79aecbfed'
+          PYZIP
+          test "$(git -C "$core" rev-parse HEAD)" = '1e39b64a4bdabdcb9330b05d6cbc7c9193dc9c53'
+          grep -Fx 'core_source=1e39b64a4bdabdcb9330b05d6cbc7c9193dc9c53' "$work/image/source-identity.txt"
+          grep -Fx "core_tree=$(git -C "$core" rev-parse 'HEAD:mcp core')" "$work/image/source-identity.txt"
+          grep -Fx 'wheel_sha256=6f06ce1238c066a324bac8257e429dd11d34060f69a3afd174e952719694dd52' "$work/image/source-identity.txt"
+          grep -Fx 'run_id=53179104949' "$work/image/source-identity.txt"
+          docker load -i "$work/image/image.tar.gz"
+          image='sha256:c4c794264549d1a6f666b58a86d4e22fc3b41471fd88625dfeeef8f79aecbfed'
+          test "$(docker image inspect --format '{{.Id}}' shahab-ordinary-dev58:staged)" = "$image"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/amd64
+          docker tag "$image" shahab-combined-control-ci:exact
+          echo 'Exact previous tested Worker loaded; no mutable rebuild, no live authority.'
+      - name: Actual combined isolated Chromium Worker and existing Host control fixture
+        run: '"$SHAHAB_CI_PYTHON" -I -B scripts/ci/verify_ordinary_browser_controlled_runtime.py'
       - name: Diagnostic public Qavanin DNS only (no HTTP source dispatch)
         run: |
           python - <<'PY'

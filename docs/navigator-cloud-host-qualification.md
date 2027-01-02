@@ -15,6 +15,10 @@
 - CI روی Ubuntu، آزمون رگرسیون DEB/RPM و SDK را ادامه می‌دهد. شغل مستقل Fedora RPM یک تصویر پایه رسمی با digest ثابت را **فقط برای probe سازگاری** query می‌کند، با SQLite snapshot و Syft، NEVRA مستقل را تطبیق می‌دهد و رد OCI به عنوان Host بومی را احراز می‌کند. این آزمون، ماشین Fedora واقعی، اسکن کامل کرنل/daemon/Backend/venv، Docker local gate، C02 یا مجوز زنده را فراهم نمی‌کند. تصویر Worker DEV58 و pin قبلی تغییری ندارند.
 - [شاهد مقایسه مستقل و تصمیم پیشنهادی](https://github.com/Brotherlouiee/shahab-phase2-recovery/blob/mission/g68-g74-profile-lifecycle/reports/G68-G74/MINIMAL_NATIVE_HOST_DECISION_20270102_FA.md) نشان داد Fedora به‌روزشده برای نامزد میزبان اختصاصی امیدوارکننده است؛ نصب VM، انتخاب محیط و پذیرش native بعد از CI و تصویب مالک است. نه نصب موازی، نه تغییر Windows/Ubuntu، نه تضعیف سیاست.
 
+### وابستگی دقیق تصویر Worker به artifact قابل احراز
+
+فهرست به‌روزرسانی Fedora یک URL متغیر است؛ در CI روز ۲ ژانویه بازسازی DEV58 عمداً به دلیل تغییر هش repomd متوقف شد، با آنکه source و Wheel و تصویر آزموده‌شده تغییری نکرده‌اند. گیت ثابت repomd حذف یا تغییر نمی‌کند. آزمون ترکیبی Backend از OCI **همان** اجرای Core 53179104949، artifact 18418150133 و SHA256 ZIP `f8d01eee48479f4475a8d645e81750940096acef074cf96a993d8526c02ae492` استفاده می‌کند؛ پس از تطبیق head/tree/Wheel/هش فایل‌ها/گزارش اسکن و image ID، فقط fixture بدون اختیار منبع اجرا می‌شود. در صورت نبود artifact یا عدم تطابق، آزمون fail-closed است. artifact فعلی تا ۲ ژانویه 18:19 UTC اعتبار نگهداری دارد؛ retention کوتاه **راه‌حل بایگانی دائمی نیست**. نگهداری پایدار artifact دقیق در مقصد خصوصی یا registry مورد تأیید مالک و pin digest قبل از انقضا نیازمند تصمیم جداگانه است؛ هیچ release عمومی یا production publish از CI انجام نمی‌شود. هدف یک تصویر/نسخه واحد است نه rebuild متغیر یا artifact با tag شناور.
+
 ### آماده‌سازی محلی بعد از دسترسی و تصویب جایگزینی واحد
 
 از همان checkout و محیط Python نصب‌شده و Wheel دقیق DEV58 استفاده می‌شود، نه نصب موازی. شماره نسخه و hashهای مستقل باید با PR و مرجع واحد منطبق باشند. مثال فراخوانی از Git checkout بک‌اند، با چهار مسیر واقعی بررسی‌شده و شناسه تصویر دقیق:
