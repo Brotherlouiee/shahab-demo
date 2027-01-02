@@ -9,7 +9,7 @@ jobs:
   fedora-guest:
     if: github.repository == 'Brotherlouiee/shahab-demo'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Boot, patch and qualify native Fedora guest (no source requests)
         shell: bash
@@ -51,7 +51,7 @@ jobs:
           printf '%s  %s\n' "$expected" "$image" | sha256sum -c -
           qemu-img info "$image"
           qemu-img create -f qcow2 -F qcow2 -b "$PWD/$image" guest.qcow2
-          qemu-img resize guest.qcow2 24G
+          qemu-img resize guest.qcow2 40G
           ssh-keygen -q -t ed25519 -N '' -f probe-key
           cat > user-data <<'EOF'
           #cloud-config
@@ -181,6 +181,16 @@ jobs:
           ssh "${opts[@]}" vmprobe@127.0.0.1 'bash -se' <<'GUEST'
           set -euo pipefail
           cd "$HOME/backend"
+          # The Fedora guest uses a quota-limited tmpfs for /tmp. Put the scanner's
+          # verified compressed and unpacked databases on its private persistent disk.
+          # This changes storage only, not the scanner or the acceptance gate.
+          mkdir -m 700 "$HOME/ci-temp/scanner-tmp"
+          export TMPDIR="$HOME/ci-temp/scanner-tmp"
+          findmnt -T "$TMPDIR" -o TARGET,FSTYPE,SOURCE
+          test "$(findmnt -n -T "$TMPDIR" -o FSTYPE)" != tmpfs
+          df -h "$TMPDIR"
+          available=$(df -B1 --output=avail "$TMPDIR" | tail -1 | tr -d ' ')
+          test "$available" -ge 8589934592
           bash scripts/ci/scan_navigator_host.sh "$HOME/backend" "$HOME/ci-temp/shahab-core-ci/mcp core" "$HOME/ci-temp/shahab-backend-ci-venv/bin/python" "$HOME/host-scan"
           echo 'DEV58_NATIVE_FEDORA_HOST_QUALIFICATION=PASS'
           GUEST
