@@ -1,0 +1,30 @@
+name: Ordinary browser worker isolation substrate
+on:
+  pull_request:
+    paths:
+      - 'backend/app/application/ordinary_browser_container_policy.py'
+      - 'backend/tests/test_ordinary_browser_container_policy.py'
+      - 'backend/app/application/ordinary_browser_gateway.py'
+      - 'backend/app/application/ordinary_browser_host_authority.py'
+      - 'backend/app/application/ordinary_browser_host_control.py'
+      - 'backend/tests/test_ordinary_browser_host_control.py'
+      - 'backend/tests/test_ordinary_browser_gateway.py'
+      - 'scripts/ci/verify_ordinary_browser_container.py'
+      - '.github/workflows/ordinary-browser-isolation.yml'
+permissions:
+  contents: read
+jobs:
+  verified-worker-isolation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify isolation policy deny-by-default
+        run: python -m unittest backend.tests.test_ordinary_browser_container_policy backend.tests.test_ordinary_browser_gateway backend.tests.test_ordinary_browser_host_control -v
+      - name: Actual Linux Docker worker isolation and Unix socket transport
+        run: python -I -B scripts/ci/verify_ordinary_browser_container.py

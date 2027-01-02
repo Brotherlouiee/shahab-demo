@@ -702,3 +702,530 @@ class ProfileDraftArtifactTests(unittest.TestCase):
             content["data"]["artifact"]["profile_sha256"] = "0" * 64
             with self.assertRaises(Denied):
                 SessionV2._r1_local_expected(None, registry, "draft_bank_profile", args, content)
+
+    def test_public_embedded_document_verification_rejects_changed_or_missing_projection(self):
+        from shahab_mcp_core.parsers import parse_html
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        source = (
+            b'<main><div id="legal"><a-unsafe-html hidden>&lt;div&gt;'
+            b"&lt;p&gt;First provision.&lt;/p&gt;&lt;p&gt;Second provision.&lt;/p&gt;"
+            b"&lt;/div&gt;</a-unsafe-html></div></main>"
+        )
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        raw = Path(temporary.name) / "law.html"
+        raw.write_bytes(source)
+        url = "https://example.test/law"
+        selectors = ["#legal a-unsafe-html"]
+        profile = SimpleNamespace(official_domains=["example.test"], reviewed_display_selectors=selectors)
+        session = SimpleNamespace(
+            bank=SimpleNamespace(discovery_scope={"reviewed_display_selectors": selectors.copy()}),
+            host=SimpleNamespace(loaded=SimpleNamespace(profile=profile)),
+            _r1_raw=lambda digest: (raw, {"response_charset": "utf-8"}),
+        )
+        observed = {"one": {"url": url, "sha256": sha256(source).hexdigest(), "content_type": "text/html"}}
+        docs = parse_html(
+            source,
+            url=url,
+            allowed_domains={"example.test"},
+            max_text=None,
+            source_encoding="utf-8",
+            reviewed_display_selectors=tuple(selectors),
+        )["embedded_documents"]
+        self.assertTrue(docs)
+        verify = SessionV2._verify_public_document_projection
+        verify(session, {}, {"embedded_documents": docs}, observed)
+        for data in ({}, {"embedded_documents": [{**docs[0], "text": "wrong"}]}):
+            with self.assertRaises(Denied):
+                verify(session, {}, data, observed)
+        session.bank.discovery_scope["reviewed_display_selectors"] = []
+        with self.assertRaises(Denied):
+            verify(session, {}, {"embedded_documents": docs}, observed)
+
+
+class LegalCapabilityAuthorityTests(unittest.TestCase):
+    def test_public_search_admission_matches_advertised_signed_profile_schema(self):
+        from jsonschema import Draft202012Validator
+        from shahab_mcp_core.contracts import SITE_DISCOVERY_TOOLS, discovery_tools
+        from shahab_mcp_core.profile import SiteProfile
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        url = "https://example.test/"
+        contract = {
+            "source_url": url,
+            "source_sha256": "a" * 64,
+            "action_url": url + "results",
+            "form_selector": "#find",
+            "fields": {"q": {"kind": "text", "required": True, "control_selector": "#q", "max_length": 40}},
+            "query_bytes": 256,
+            "proof": {"kind": "form_get"},
+        }
+        signed = {"law": contract}
+        profile = SiteProfile(
+            site_id="legal_site",
+            site_name="Legal",
+            base_url=url,
+            official_domains=["example.test"],
+            public_search_contracts=signed,
+        )
+        scope = {"root": url, "mode": "observed_public_get", "public_search_contracts": signed}
+        bank = SimpleNamespace(
+            discovery_scope=scope,
+            profile=profile.model_dump_json().encode(),
+            read_contract=None,
+        )
+        runtime = SimpleNamespace(
+            parse=json.loads,
+            DISCOVERY_SPECS={spec.name: spec for spec in SITE_DISCOVERY_TOOLS},
+            discovery_specs=lambda loaded: {spec.name: spec for spec in discovery_tools(loaded)},
+            Draft202012Validator=Draft202012Validator,
+        )
+        route = Route("legal-public", "legal_site", "search_public", url, (), "public-content", "public-read")
+        session = SessionV2(SimpleNamespace(), {route: 1}, bank, runtime, Path("."), lambda _: None)
+        args = {"page_id": "a" * 24, "search_id": "law", "arguments_json": '{"q":"Public law"}'}
+        self.assertNotIn("search_public", runtime.DISCOVERY_SPECS)
+        self.assertIn("search_public", session.tool_specs())
+        self.assertTrue(session._r1_standard_get(route))
+        session._validate_call_arguments(route, args)
+        for invalid in ({**args, "extra": True}, {**args, "arguments_json": {"q": "Public law"}}, {}):
+            with self.assertRaises(Denied):
+                session._validate_call_arguments(route, invalid)
+
+    def test_signed_search_host_and_backend_recompute_destination(self):
+        from datetime import UTC, datetime
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
+        from shahab_mcp_core.registry import PublicRegistry
+        from test_host_authority import Host
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            url = "https://example.test/"
+            body = (
+                b'<main><form id="find" method="get" action="/results"><input id="q" name="q" required></form></main>'
+            )
+            digest = sha256(body).hexdigest()
+            stamp = datetime.now(UTC).isoformat()
+            contract = {
+                "source_url": url,
+                "source_sha256": digest,
+                "action_url": url + "results",
+                "form_selector": "#find",
+                "fields": {"q": {"kind": "text", "required": True, "control_selector": "#q", "max_length": 40}},
+                "query_bytes": 256,
+                "proof": {"kind": "form_get"},
+            }
+            signed = {"law": contract}
+            profile = SiteProfile(
+                site_id="legal_site",
+                site_name="Legal",
+                official_domains=["example.test"],
+                base_url=url,
+                public_search_contracts=signed,
+                runtime=RuntimeConfig(state_dir="state", evidence_dir="evidence"),
+            )
+            loaded = LoadedSiteProfile(profile, root / "site.json", root)
+            registry = PublicRegistry(loaded)
+            row = registry.put(
+                "pages",
+                "page",
+                url,
+                {
+                    "source_url": url,
+                    "source_sha256": digest,
+                    "observed_at": stamp,
+                    "content_source_url": url,
+                    "content_source_sha256": digest,
+                    "content_observed_at": stamp,
+                    "actual_content_type": "text/html",
+                    "evidence_status": "fetched",
+                },
+                "page_id",
+            )
+            page_id = row["page_id"]
+            raw_dir = root / "evidence" / "raw"
+            raw_dir.mkdir(parents=True)
+            (raw_dir / (digest + ".body")).write_bytes(body)
+            obs = {
+                "bank_id": "legal_site",
+                "url": url,
+                "sha256": digest,
+                "observed_at": stamp,
+                "method": "GET",
+                "status_code": 200,
+                "freshness": "live",
+                "tls_verification": "verified",
+                "cache_origin": "network",
+                "operation": "read_source",
+                "response_bytes": len(body),
+                "content_type": "text/html",
+            }
+            (raw_dir / (digest + ".json")).write_text(json.dumps({"observations": [obs]}), encoding="utf-8")
+            run_id = uuid4()
+            scope = {"root": url, "mode": "observed_public_get", "public_search_contracts": signed}
+            witness = {
+                "count": len(body),
+                "started": datetime.fromisoformat(stamp).timestamp() - 1,
+                "ended": datetime.fromisoformat(stamp).timestamp() + 1,
+            }
+            host = SimpleNamespace(
+                p={"bank_id": "legal_site", "run_id": run_id.hex, "discovery_scope": scope, "response_bytes": 1024},
+                loaded=loaded,
+                catalog_parents={("worker", url): witness},
+                discovery_history={},
+                pending={},
+            )
+            args_json = json.dumps({"q": "Public law"})
+            target = url + "results?q=Public+law"
+            ctx = ("site_search", "legal_site", "search_public", page_id, run_id.hex, "law", args_json)
+            self.assertTrue(Host.discovery_allowed(host, target, 1024, 10, owner="worker", context=ctx))
+            self.assertFalse(
+                Host.discovery_allowed(host, url + "results?q=forged", 1024, 10, owner="worker", context=ctx)
+            )
+            self.assertFalse(Host.discovery_allowed(host, target, 1024, 10, owner="other", context=ctx))
+            bank = SimpleNamespace(discovery_scope=scope, read_contract=None)
+            session = SessionV2(
+                SimpleNamespace(),
+                {},
+                bank,
+                SimpleNamespace(parse=json.loads, get=SimpleNamespace(authority=SimpleNamespace(SEED="read_source"))),
+                root,
+                lambda _: None,
+            )
+            session.host = host
+            session.identifier = run_id
+            session.folder = root
+            session.current = Route(
+                "fixture-public", "legal_site", "search_public", url, (), "public-content", "public-read"
+            )
+            session._catalog_arguments = {"page_id": page_id, "search_id": "law", "arguments_json": args_json}
+            session._r1_state_pin = sha256((root / "state" / "public-catalog.json").read_bytes()).hexdigest()
+            session._r1_witnesses = {(url, digest, stamp): obs}
+            request = {
+                "bank_id": "legal_site",
+                "operation": "read_source",
+                "exact_url": target,
+                "method": "GET",
+                "request_bytes": 0,
+                "deadline_seconds": 1,
+            }
+            with patch.object(session, "_check", return_value=10_000_000_000):
+                self.assertEqual(session._authorize(request, "worker"), ctx)
+                with self.assertRaises(Denied):
+                    session._authorize({**request, "exact_url": url + "results?q=forged"}, "worker")
+                with self.assertRaises(Denied):
+                    session._authorize({**request, "method": "POST"}, "worker")
+            (raw_dir / (digest + ".body")).write_bytes(body + b"tamper")
+            self.assertFalse(Host.discovery_allowed(host, target, 1024, 10, owner="worker", context=ctx))
+
+    def test_ocr_host_rechecks_local_output_and_rejects_legal_acceptance(self):
+        import os
+        from contextlib import nullcontext
+        from dataclasses import asdict
+        from datetime import UTC, datetime
+        from io import BytesIO
+        from unittest.mock import patch
+
+        from pypdf import PdfWriter
+        from shahab_mcp_core.models import response
+        from shahab_mcp_core.onnx_document_ocr import DETECTOR_SHA, KETAB_SHA, PARISA_SHA
+        from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
+        from shahab_mcp_core.public_document_ocr import (
+            OCRLimits,
+            OCRObservation,
+            configured_ocr,
+            extract_public_pdf_ocr,
+        )
+        from shahab_mcp_core.registry import PublicRegistry
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        class FixtureEngine:
+            def recognize(self, png, **kwargs):
+                return OCRObservation(
+                    b"Article 58\n", "ketab_onnx", "a" * 64, KETAB_SHA, "fas", b"Article 58", PARISA_SHA, DETECTOR_SHA
+                )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            url = "https://example.test/law.pdf"
+            writer = PdfWriter()
+            writer.add_blank_page(120, 72)
+            buff = BytesIO()
+            writer.write(buff)
+            real = bool(os.environ.get("SHAHAB_OCR_MODEL_DIR") and os.environ.get("SHAHAB_CI_CORE_ROOT"))
+            models = Path(os.environ["SHAHAB_OCR_MODEL_DIR"]).resolve() if real else root
+            if real:
+                from PIL import Image
+
+                image_path = Path(os.environ["SHAHAB_CI_CORE_ROOT"]) / "tests/fixtures/persian-numeric-ocr.png"
+                buff = BytesIO()
+                with Image.open(image_path) as image:
+                    image.convert("RGB").save(buff, format="PDF", resolution=400)
+            body = buff.getvalue()
+            digest = sha256(body).hexdigest()
+            stamp = datetime.now(UTC).isoformat()
+            limits = (
+                OCRLimits(400, 1, 1000000, 20000000, 20000000, 10000, 60)
+                if real
+                else OCRLimits(144, 1, 20000, 40000, 40000, 4096, 10)
+            )
+            signed = {
+                "engine": {
+                    "kind": "ketab_onnx",
+                    "model_path": str(models / "ketab-v10.onnx"),
+                    "model_sha256": KETAB_SHA,
+                    "detector_path": str(models / "pp-ocrv5-mobile-det.onnx"),
+                    "detector_sha256": DETECTOR_SHA,
+                    "review_model_path": str(models / "parisa-fa-0.2.onnx"),
+                    "review_model_sha256": PARISA_SHA,
+                },
+                "limits": asdict(limits),
+            }
+            profile = SiteProfile(
+                site_id="legal_site",
+                site_name="Legal",
+                official_domains=["example.test"],
+                base_url=url,
+                public_ocr=signed,
+                runtime=RuntimeConfig(evidence_dir="evidence", state_dir="state"),
+            )
+            loaded = LoadedSiteProfile(profile, root / "site.json", root)
+            registry = PublicRegistry(loaded)
+            row = registry.put(
+                "pages",
+                "page",
+                url,
+                {
+                    "source_url": url,
+                    "source_sha256": digest,
+                    "observed_at": stamp,
+                    "evidence_status": "fetched",
+                    "content_source_url": url,
+                    "content_source_sha256": digest,
+                    "content_observed_at": stamp,
+                    "actual_content_type": "application/pdf",
+                },
+                "page_id",
+            )
+            raw = root / "evidence" / "raw"
+            raw.mkdir(parents=True)
+            (raw / (digest + ".body")).write_bytes(body)
+            (raw / (digest + ".json")).write_text("{}", encoding="utf-8")
+            bank = SimpleNamespace(discovery_scope={"public_ocr": signed}, read_contract=None)
+            sess = SessionV2(SimpleNamespace(), {}, bank, SimpleNamespace(parse=json.loads), root, lambda _: None)
+            sess.host = SimpleNamespace(loaded=loaded, requests=3, remaining=lambda: 60)
+            sess.folder = root
+            sess._r1_state_pin = sha256((root / "state" / "public-catalog.json").read_bytes()).hexdigest()
+            sess._r1_witnesses = {(url, digest, stamp): {"method": "GET"}}
+            args = {"page_id": row["page_id"], "pages_json": "[1]"}
+            engine, bound = configured_ocr(signed, timeout_ceiling=60) if real else (FixtureEngine(), limits)
+            expected = extract_public_pdf_ocr(
+                body, expected_source_sha256=digest, page_numbers=[1], engine=engine, limits=bound
+            )
+            self.assertEqual(expected["engine"]["detector_sha256"], DETECTOR_SHA)
+            if real:
+                import re
+                import unicodedata
+
+                text = expected["pages"][0]["text_verbatim"]
+                normalized = "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
+                self.assertEqual(re.findall(r"[0-9]+(?:/[0-9]+)*", normalized), ["123", "1402/3/30", "5622500"])
+            content = response(
+                "partial",
+                expected,
+                freshness="cached",
+                warnings=["ocr_text_unverified"],
+                coverage={
+                    "network_dispatches": 0,
+                    "legal_acceptance": False,
+                    "independent_adjudication_required": True,
+                },
+            ).model_dump(mode="json")
+            ctx = (
+                nullcontext()
+                if real
+                else patch("shahab_mcp_core.public_document_ocr.configured_ocr", return_value=(FixtureEngine(), limits))
+            )
+            with ctx:
+                self.assertTrue(sess._verify_public_ocr_result(args, content, 3))
+                content["data"]["legal_acceptance"] = True
+                with self.assertRaises(Denied):
+                    sess._verify_public_ocr_result(args, content, 3)
+                content["data"]["legal_acceptance"] = False
+                content["data"]["pages"][0]["text_verbatim"] = "forged"
+                with self.assertRaises(Denied):
+                    sess._verify_public_ocr_result(args, content, 3)
+
+    def test_referrer_authority_bound_to_signed_origin_and_observed_link(self):
+        from datetime import UTC, datetime
+        from unittest.mock import patch
+        from uuid import uuid4
+
+        from shahab_mcp_core.parsers import parse_html
+        from shahab_mcp_core.profile import LoadedSiteProfile, RuntimeConfig, SiteProfile
+        from shahab_mcp_core.registry import PublicRegistry
+        from test_host_authority import Host
+
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            url = "https://example.test/law"
+            target = "https://media.example.test/doc.pdf"
+            body = (f'<main><a href="{target}">PDF</a></main>').encode()
+            digest = sha256(body).hexdigest()
+            stamp = datetime.now(UTC).isoformat()
+            pair = [{"source_origin": "https://example.test", "target_origin": "https://media.example.test"}]
+            profile = SiteProfile(
+                site_id="legal_site",
+                site_name="Legal",
+                official_domains=["example.test", "media.example.test"],
+                base_url=url,
+                public_referrer_pairs=pair,
+                runtime=RuntimeConfig(state_dir="state", evidence_dir="evidence"),
+            )
+            loaded = LoadedSiteProfile(profile, root / "site.json", root)
+            link = next(
+                x
+                for x in parse_html(body, url=url, allowed_domains=set(profile.official_domains))["link_occurrences"]
+                if x["url"] == target
+            )
+            row = PublicRegistry(loaded).put(
+                "pages",
+                "page",
+                target,
+                {
+                    "source_url": url,
+                    "source_sha256": digest,
+                    "observed_at": stamp,
+                    "link_occurrence_id": link["occurrence_id"],
+                    "evidence_status": "observed",
+                },
+                "page_id",
+            )
+            raw = root / "evidence" / "raw"
+            raw.mkdir(parents=True)
+            (raw / (digest + ".body")).write_bytes(body)
+            obs = {
+                "bank_id": "legal_site",
+                "url": url,
+                "sha256": digest,
+                "observed_at": stamp,
+                "method": "GET",
+                "status_code": 200,
+                "freshness": "live",
+                "tls_verification": "verified",
+                "cache_origin": "network",
+                "operation": "read_source",
+                "response_bytes": len(body),
+                "content_type": "text/html",
+                "requested_url": url,
+                "redirect_chain": [],
+                "response_referrer_policy": "strict-origin-when-cross-origin",
+            }
+            (raw / (digest + ".json")).write_text(json.dumps({"observations": [obs]}), encoding="utf-8")
+            run_id = uuid4()
+            scope = {"root": url, "mode": "observed_public_get", "public_referrer_pairs": pair}
+            host = SimpleNamespace(
+                p={
+                    "bank_id": "legal_site",
+                    "run_id": run_id.hex,
+                    "discovery_scope": scope,
+                    "response_bytes": 1024,
+                    "domains": profile.official_domains,
+                    "expires": "2099-01-01T00:00:00+00:00",
+                },
+                loaded=loaded,
+                remaining=lambda: 30,
+                log=lambda *a, **kw: None,
+                pending={},
+                catalog_parents={
+                    ("worker", url): {
+                        "index": 1,
+                        "count": len(body),
+                        "started": datetime.fromisoformat(stamp).timestamp() - 1,
+                        "ended": datetime.fromisoformat(stamp).timestamp() + 1,
+                    }
+                },
+                discovery_history={},
+            )
+            ctx = ("site_discovery", "legal_site", "read_page", row["page_id"], run_id.hex)
+            self.assertTrue(Host.discovery_allowed(host, target, 1024, 10, owner="worker", context=ctx))
+            self.assertEqual(Host.discovery_referrer(host, target, ctx), "https://example.test/")
+            bank = SimpleNamespace(discovery_scope=scope, read_contract=None)
+            session = SessionV2(
+                SimpleNamespace(),
+                {},
+                bank,
+                SimpleNamespace(parse=json.loads, get=SimpleNamespace(authority=SimpleNamespace(SEED="read_source"))),
+                root,
+                lambda _: None,
+            )
+            session.host = host
+            session.folder = root
+            session.identifier = run_id
+            session.current = Route(
+                "fixture-public", "legal_site", "read_page", url, (), "public-content", "public-read"
+            )
+            session._catalog_arguments = {"page_id": row["page_id"]}
+            session._r1_state_pin = sha256((root / "state" / "public-catalog.json").read_bytes()).hexdigest()
+            session._r1_witnesses = {(url, digest, stamp): obs}
+            request = {
+                "bank_id": "legal_site",
+                "operation": "read_source",
+                "exact_url": target,
+                "method": "GET",
+                "request_bytes": 0,
+                "deadline_seconds": 1,
+            }
+            with patch.object(session, "_check", return_value=10_000_000_000):
+                self.assertEqual(
+                    session._authorize({**request, "public_referrer": "https://example.test/"}, "worker"), ctx
+                )
+                for ref in (None, "https://example.test/law", "https://evil.test/"):
+                    with self.assertRaises(Denied):
+                        session._authorize({**request, "public_referrer": ref}, "worker")
+
+    def test_interstitial_host_rejects_false_public_content(self):
+        from backend.app.accounts.public_read import Denied
+        from backend.app.application.mcp_session import SessionV2
+
+        body = (
+            b"<title>Transferring to the website...</title><main>Please wait</main>"
+            b"<script>/* document.cookie and location */</script>"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "body.html"
+            path.write_bytes(body)
+            raw = {
+                "one": {"url": "https://example.test/", "sha256": sha256(body).hexdigest(), "content_type": "text/html"}
+            }
+            profile = SimpleNamespace(reviewed_display_selectors=[], official_domains=["example.test"])
+            session = SimpleNamespace(
+                bank=SimpleNamespace(discovery_scope={}),
+                host=SimpleNamespace(loaded=SimpleNamespace(profile=profile)),
+                _r1_raw=lambda _: (path, {"response_charset": "utf-8"}),
+            )
+            verify = SessionV2._verify_public_document_projection
+            valid = {"public_access_intermediary": True, "text": "", "links": [], "forms": []}
+            verify(session, {}, valid, raw)
+            for fake in (
+                {**valid, "public_access_intermediary": False},
+                {**valid, "text": "Law"},
+                {**valid, "page_id": "invented"},
+            ):
+                with self.assertRaises(Denied):
+                    verify(session, {}, fake, raw)

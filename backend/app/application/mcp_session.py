@@ -202,6 +202,8 @@ class SessionV2:
         self._r1_state_pin: str | None = None
         self._r1_witnesses: dict[tuple[str, str, str], dict[str, Any]] = {}
         self._r1_local_accepted = False
+        self._ordinary_task: asyncio.Task[Any] | None = None
+        self._ordinary_completed = False
         self.delivery_limit: int | None = None
         self.resume_token: str | None = None
         self.continuation_token: str | None = None
@@ -447,7 +449,10 @@ class SessionV2:
         require(args["bank_id"] == route.bank)
         discovery_scope = getattr(self.bank, "discovery_scope", None)
         if discovery_scope is not None and self.bank.read_contract is None:
+            require(discovery_scope.get("ordinary_browser") is None)
             cors = args.get("browser_cors")
+            referral = args.get("public_referrer")
+            require(referral is None or route.tool == "read_page")
             require(
                 (
                     args["method"] == "GET"
@@ -519,6 +524,52 @@ class SessionV2:
                     and pending[6]["context"][3] == selected.get("page_id")
                 )
                 return pending[6]["context"]
+            if route.tool == "search_public":
+                from shahab_mcp_core.profile import _draft_json
+                from shahab_mcp_core.public_search_contract import PublicSearchContract, project_public_search_url
+
+                search_page_id = selected.get("page_id")
+                search_id = selected.get("search_id")
+                require(isinstance(search_page_id, str) and len(search_page_id) == 24 and isinstance(search_id, str))
+                signed = discovery_scope.get("public_search_contracts", {})
+                require(signed == self.host.loaded.profile.public_search_contracts and search_id in signed)
+                contract = PublicSearchContract.from_dict(signed[search_id])
+                path = self._r1_path(self.host.loaded.profile.runtime.state_dir, "public-catalog.json")
+                raw = path.read_bytes()
+                require(sha256(raw).hexdigest() == self._r1_state_pin)
+                catalog = json.loads(raw)
+                row = catalog["pages"].get(search_page_id)
+                require(
+                    catalog["bank_id"] == route.bank
+                    and isinstance(row, dict)
+                    and row.get("page_id") == search_page_id
+                    and row.get("bank_id") == route.bank
+                    and row.get("evidence_status") == "fetched"
+                    and row.get("content_source_url") == contract.source_url
+                    and self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+                    in self._r1_witnesses
+                )
+                digest = row["content_source_sha256"]
+                body, _ = self._r1_raw(digest)
+                arguments_json = selected.get("arguments_json")
+                if not isinstance(arguments_json, str):
+                    raise Denied("mcp_session_denied")
+                arguments = _draft_json(arguments_json)
+                require(
+                    project_public_search_url(
+                        body.read_bytes(), contract.source_url, contract, arguments, observed_source_sha256=digest
+                    )
+                    == url
+                )
+                return (
+                    "site_search",
+                    route.bank,
+                    route.tool,
+                    search_page_id,
+                    self.identifier.hex,
+                    search_id,
+                    arguments_json,
+                )
             if route.tool == "open_site":
                 require(not selected and url == discovery_scope["root"])
                 identifier: str | None = None
@@ -539,6 +590,33 @@ class SessionV2:
                     and row["url"] == url
                     and self._r1_key(row, "source_url", "source_sha256", "observed_at") in self._r1_witnesses
                 )
+            if route.tool == "read_page" and discovery_scope.get("public_referrer_pairs"):
+                from shahab_mcp_core.public_referral import derive_public_referrer
+
+                pairs = discovery_scope["public_referrer_pairs"]
+                require(pairs == self.host.loaded.profile.public_referrer_pairs)
+                body, meta = self._r1_raw(row["source_sha256"])
+                matches = [
+                    o
+                    for o in meta.get("observations", [])
+                    if o.get("bank_id") == route.bank
+                    and o.get("url") == row["source_url"]
+                    and o.get("observed_at") == row["observed_at"]
+                    and o.get("sha256") == row["source_sha256"]
+                    and o.get("freshness") == "live"
+                    and o.get("tls_verification") == "verified"
+                ]
+                expected = derive_public_referrer(
+                    body.read_bytes(),
+                    row["source_url"],
+                    url,
+                    matches[0].get("response_referrer_policy") if len(matches) == 1 else None,
+                    pairs,
+                    set(self.host.loaded.profile.official_domains),
+                )
+                require(referral == expected)
+            else:
+                require(referral is None)
             return ("site_discovery", route.bank, route.tool, identifier, self.identifier.hex)
         if self.bank.selected_scopes and args["operation"] == self.runtime.get.authority.SELECTED:
             return self._authorize_selected("reserve", args)
@@ -669,19 +747,90 @@ class SessionV2:
         require(0 < args["deadline_seconds"] <= remaining / 1e9)
         return None
 
+    def _authorize_ordinary_browser(
+        self, host: Any, owner: str, args: dict[str, Any], context: object
+    ) -> tuple[str, str, str, str]:
+        """Recheck the active C02 question before each in-process browser dispatch.
+
+        Only ExistingHostConnectAuthority supplies the context; no agent or
+        worker IPC argument can supply it. The Core Host consumes the pending
+        event exactly once under its own lock after this independent check.
+        """
+        from shahab_mcp_core.ordinary_browser_policy import ordinary_browser_allows_request
+
+        route = self.current
+        if route is None:
+            raise Denied("inactive")
+        remaining = self._check(route)
+        discovery = self.bank.discovery_scope or {}
+        ordinary = discovery.get("ordinary_browser")
+        if not isinstance(ordinary, dict):
+            raise Denied("ordinary_browser_scope_denied")
+        require(
+            self.bank.read_contract is None
+            and self.host is host
+            and host.p.get("discovery_scope", {}).get("ordinary_browser") == ordinary
+            and host.loaded.profile.ordinary_browser == ordinary
+            and route.tool == "open_site"
+            and route.destination == ordinary["initial_url"]
+            and self._catalog_arguments == {}
+            and type(context) is tuple
+            and len(context) == 4
+            and all(isinstance(item, str) and item for item in context)
+            and context[:2] == ("site_ordinary_browser", route.bank)
+            and args["bank_id"] == route.bank
+            and args["operation"] == self.runtime.get.authority.SEED
+            and args["method"] in {"GET", "OPTIONS"}
+            and args["request_bytes"] == 0
+            and 0 < args["deadline_seconds"] <= remaining / 1e9
+            and 0 < args["max_response_bytes"] <= host.p["response_bytes"]
+            and set(args)
+            == {
+                "bank_id",
+                "operation",
+                "exact_url",
+                "method",
+                "request_bytes",
+                "max_response_bytes",
+                "deadline_seconds",
+            }
+        )
+        ctx = cast(tuple[str, str, str, str], context)
+        state = host.ordinary_browser_bindings.get(owner)
+        require(state is not None and not state["closed"] and state["context"] == ctx[2])
+        pending = state["pending"].get(ctx[3])
+        require(
+            isinstance(pending, tuple)
+            and len(pending) == 3
+            and pending[:2] == (args["exact_url"], args["method"])
+            and ordinary_browser_allows_request(ordinary, *pending)
+            and (pending[2] != "Document" or pending[0] == ordinary["initial_url"])
+        )
+        return ctx
+
     def _bind(self, base: type[Any]) -> type[Any]:
         # Called inside Host.serve's lock. Re-enter the backend event loop so
         # identity/policy readers are never called on the worker mailbox thread.
         loop = asyncio.get_running_loop()
 
         async def verify(
-            method: str, args: dict[str, Any], owner: str
+            method: str, args: dict[str, Any], owner: str, host: Any, ordinary_context: object
         ) -> tuple[str | None, ...] | dict[str, Any] | None:
+            if ordinary_context is not None:
+                require(method == "reserve")
+                return self._authorize_ordinary_browser(host, owner, args, ordinary_context)
             if method == "read":
                 return self._authorize_selected(method, args)
             return self._authorize(args, owner)
 
-        def handle(host: Any, owner: str, method: str, args: dict[str, Any]) -> Any:
+        def handle(host: Any, owner: str, method: str, args: dict[str, Any], *, catalog_context: object = None) -> Any:
+            if catalog_context is not None and (
+                method != "reserve"
+                or not isinstance(catalog_context, tuple)
+                or len(catalog_context) != 4
+                or catalog_context[0] != "site_ordinary_browser"
+            ):
+                return False
             context = None
             selected = bool(
                 self.bank.selected_scopes
@@ -689,7 +838,7 @@ class SessionV2:
                 and method in ("read", "reserve")
             )
             if method == "reserve" or selected:
-                future = asyncio.run_coroutine_threadsafe(verify(method, args, owner), loop)
+                future = asyncio.run_coroutine_threadsafe(verify(method, args, owner, host, catalog_context), loop)
                 try:
                     context = future.result(timeout=max(0.0, host.remaining()))
                 except Exception:
@@ -707,7 +856,58 @@ class SessionV2:
                 return base.handle(host, owner, method, args, catalog_context=context)
             return base.handle(host, owner, method, args)
 
-        return type("C02BoundHostV2", (base,), {"handle": handle})
+        async def check_wire(host: Any, owner: str, context_id: str, request_id: str | None) -> bool:
+            route = self.current
+            if route is None:
+                return False
+            self._check(route)
+            ordinary = (self.bank.discovery_scope or {}).get("ordinary_browser")
+            state = host.ordinary_browser_bindings.get(owner)
+            return bool(
+                self.host is host
+                and isinstance(ordinary, dict)
+                and route.tool == "open_site"
+                and route.destination == ordinary["initial_url"]
+                and self._catalog_arguments == {}
+                and host.p.get("discovery_scope", {}).get("ordinary_browser") == ordinary
+                and state
+                and not state["closed"]
+                and state["context"] == context_id
+                and (request_id is None or request_id in state["active"])
+            )
+
+        def wire_allowed(host: Any, owner: str, context_id: str, request_id: str | None = None) -> bool:
+            future = asyncio.run_coroutine_threadsafe(check_wire(host, owner, context_id, request_id), loop)
+            try:
+                allowed = future.result(timeout=max(0.0, host.remaining()))
+            except Exception:
+                future.cancel()
+                self.cancel()
+                return False
+            return bool(allowed and not self.cancelled.is_set() and host.remaining() > 0)
+
+        def reserve_wire(host: Any, /, **kwargs: Any) -> Any:
+            # Opening a new TLS leg is another independently authoritative
+            # event, even when its HTTP reservation was previously accepted.
+            if not wire_allowed(host, kwargs["owner"], kwargs["context_id"], kwargs["request_id"]):
+                return None
+            return base.reserve_ordinary_wire(host, **kwargs)
+
+        def record_peer(host: Any, /, **kwargs: Any) -> bool:
+            # Fence revoked authority before relaying TLS bytes from a new leg.
+            if not wire_allowed(host, kwargs["owner"], kwargs["context_id"]):
+                return False
+            return bool(base.record_ordinary_wire_peer(host, **kwargs))
+
+        return type(
+            "C02BoundHostV2",
+            (base,),
+            {
+                "handle": handle,
+                "reserve_ordinary_wire": reserve_wire,
+                "record_ordinary_wire_peer": record_peer,
+            },
+        )
 
     @staticmethod
     def _response_ceiling(profile_limit: int, ceiling: int) -> int:
@@ -737,6 +937,8 @@ class SessionV2:
                     (
                         self.tool_specs()
                         if bank.discovery_scope.get("bank_profile_candidate")
+                        or bank.discovery_scope.get("public_search_contracts")
+                        or bank.discovery_scope.get("public_ocr") is not None
                         else (get.BROWSER_DISCOVERY if bank.discovery_scope.get("browser_render") else get.DISCOVERY)
                     )
                     if bank.discovery_scope is not None and bank.read_contract is None
@@ -1074,8 +1276,82 @@ class SessionV2:
             raise Denied("protocol")
         return result
 
+    def _ordinary_browser_mode(self) -> bool:
+        return bool((self.bank.discovery_scope or {}).get("ordinary_browser") is not None)
+
+    def _ordinary_runner(self):
+        from .ordinary_browser_orchestration import TrustedInitialBrowserOrchestrator
+
+        runner = getattr(self.runtime, "ordinary_browser_orchestrator", None)
+        if type(runner) is not TrustedInitialBrowserOrchestrator:
+            raise Denied("ordinary_browser_provider_unavailable")
+        return runner
+
+    async def _call_ordinary_initial(self, route: Route, args: dict[str, Any]) -> dict[str, Any]:
+        # First document capability only; never use the ordinary GET worker
+        # as a silent fallback and never imply multi-step search is available.
+        require(route.tool == "open_site" and args == {} and self._ordinary_task is None)
+        if self.folder is None:
+            raise Denied("ordinary_browser_provider_unavailable")
+        from .ordinary_browser_orchestration import InitialBrowserResult
+
+        runner = self._ordinary_runner()
+        self._ordinary_task = asyncio.create_task(
+            asyncio.to_thread(
+                runner.run,
+                host=self.host,
+                private=self.folder,
+                core_version=self.bank.artifact["version"],
+                cancelled=self.cancelled,
+            )
+        )
+        returned = await asyncio.shield(self._ordinary_task)
+        require(type(returned) is InitialBrowserResult and returned.guard_verified)
+        if returned.outcome in {"interactive_blocked", "intermediary_budget_exhausted"}:
+            # A verified root observation is not legal content, and never a
+            # successful delivery. The Host ledger must already be settled.
+            require(
+                returned.projection is None
+                and self.host.requests > 0
+                and not self.host.failure
+                and not self.host.active
+                and not self.host.reserved
+            )
+            self._check(route)
+            raise Denied("ordinary_browser_" + returned.outcome)
+        require(returned.outcome == "response")
+        projection = returned.projection
+        require(
+            isinstance(projection, dict)
+            and self.host.requests > 0
+            and not self.host.failure
+            and not self.host.active
+            and not self.host.reserved
+            and projection.get("freshness") == "live"
+            and projection.get("tls_verification") == "verified"
+            and projection.get("source_url_sha256") == sha256(route.destination.encode("utf8")).hexdigest()
+        )
+        self._check(route)
+        self._ordinary_completed = True
+        assert isinstance(projection, dict)
+        return {
+            "status": "ok",
+            "freshness": "live",
+            "data": projection["data"],
+            "browser_receipt": {key: value for key, value in projection.items() if key != "data"},
+            "ordinary_browser_initial_document_only": True,
+        }
+
     async def _start(self, folder: Path, discovery_checkpoint: dict[str, Any] | None = None) -> None:
         self.host, pins = self._issue(folder)
+        if self._ordinary_browser_mode():
+            require(discovery_checkpoint is None and self.bank.read_contract is None)
+            self._ordinary_runner()
+            self._ordinary_task = None
+            self._ordinary_completed = False
+            self.prefix = self.host.loaded.profile.site_id + "_"
+            require(set(self.tool_specs()) == {"open_site"} and not self.host.requests and not self.host.failure)
+            return
         if discovery_checkpoint is not None:
             self._restore_discovery_checkpoint(discovery_checkpoint)
         launcher = self.runtime.launcher
@@ -1267,10 +1543,17 @@ class SessionV2:
     # and pinned worker. These are transient witness checks, not a second registry.
     def tool_specs(self):
         if self.bank.discovery_scope is not None:
+            if self._ordinary_browser_mode():
+                self._ordinary_runner()
+                return {"open_site": self.runtime.DISCOVERY_SPECS["open_site"]}
             if self.bank.read_contract is not None:
                 operation = self.runtime.parse(self.bank.read_contract)["operation"]
                 return {operation: self.runtime.SPECS[operation]}
-            if self.bank.discovery_scope.get("bank_profile_candidate") is True:
+            if (
+                self.bank.discovery_scope.get("bank_profile_candidate") is True
+                or self.bank.discovery_scope.get("public_search_contracts")
+                or self.bank.discovery_scope.get("public_ocr") is not None
+            ):
                 from shahab_mcp_core.profile import SiteProfile
 
                 return self.runtime.discovery_specs(SiteProfile.model_validate(self.runtime.parse(self.bank.profile)))
@@ -1280,7 +1563,11 @@ class SessionV2:
         return self.runtime.SPECS
 
     def _r1_standard_get(self, route: Route) -> bool:
-        if self.bank.discovery_scope is not None and self.bank.discovery_scope.get("bank_profile_candidate") is True:
+        if self.bank.discovery_scope is not None and (
+            self.bank.discovery_scope.get("bank_profile_candidate") is True
+            or self.bank.discovery_scope.get("public_search_contracts")
+            or self.bank.discovery_scope.get("public_ocr") is not None
+        ):
             return self.bank.read_contract is None and route.tool in self.tool_specs()
         standard = getattr(
             getattr(self.runtime, "get", None),
@@ -1546,6 +1833,10 @@ class SessionV2:
                     )
                 else:
                     require(final == url and i not in followed)
+                if "public_referrer_sha256" in reserves[i]:
+                    require(
+                        obs["request_sha256"] == reserves[i]["public_referrer_sha256"] and not obs.get("redirect_chain")
+                    )
                 require(obs["response_bytes"] == settled[i]["count"] and i not in matched)
                 body, _ = self._r1_raw(obs["sha256"])
                 require(body.stat().st_size == obs["response_bytes"])
@@ -1874,6 +2165,23 @@ class SessionV2:
         data = content["data"]
         coverage = content["coverage"]
         require(isinstance(data, dict) and coverage.get("method") == "controlled_browser_render")
+        from shahab_mcp_core.public_interstitial import INTERSTITIAL_WARNING, is_public_access_interstitial
+
+        for source in content["sources"]:
+            if source.get("content_type", "").split(";", 1)[0].strip().lower() in (
+                "text/html",
+                "application/xhtml+xml",
+            ):
+                body, meta = self._r1_raw(source["sha256"])
+                if is_public_access_interstitial(body.read_bytes(), meta.get("response_charset")):
+                    require(
+                        content["status"] == "partial"
+                        and INTERSTITIAL_WARNING in content["warnings"]
+                        and data.get("rendered") is False
+                        and data.get("text") == ""
+                        and data.get("links") == []
+                    )
+
         require(coverage.get("automatic_traversal") is False and coverage.get("browser_direct_network") is False)
         from urllib.parse import unquote
 
@@ -1985,14 +2293,117 @@ class SessionV2:
         require(matched == set(failed))
         self.host.browser_projections.add(digest)
 
+    def _verify_public_document_projection(self, args: dict, data: dict, current: dict) -> None:
+        scope = self.bank.discovery_scope
+        if scope is None:
+            raise Denied("mcp_session_denied")
+        reviewed = tuple(scope.get("reviewed_display_selectors", []))
+        require(reviewed == tuple(getattr(self.host.loaded.profile, "reviewed_display_selectors", [])))
+        from shahab_mcp_core.parsers import parse_html
+
+        require(len(current) == 1)
+        obs = next(iter(current.values()))
+        if obs["content_type"].split(";", 1)[0].strip().lower() in ("text/html", "application/xhtml+xml"):
+            body, meta = self._r1_raw(obs["sha256"])
+            from shahab_mcp_core.public_interstitial import is_public_access_interstitial
+
+            intermediary = is_public_access_interstitial(body.read_bytes(), meta.get("response_charset"))
+            require(data.get("public_access_intermediary", False) is intermediary)
+            if intermediary:
+                require(
+                    data.get("text") == ""
+                    and data.get("links") == []
+                    and data.get("forms") == []
+                    and "page_id" not in data
+                    and not data.get("embedded_documents")
+                    and not data.get("public_searches")
+                )
+                return
+            projection = parse_html(
+                body.read_bytes(),
+                url=obs["url"],
+                allowed_domains=set(self.host.loaded.profile.official_domains),
+                max_text=args.get("max_chars"),
+                source_encoding=meta.get("response_charset"),
+                reviewed_display_selectors=reviewed,
+            )
+            require(data.get("embedded_documents", []) == projection.get("embedded_documents", []))
+            from shahab_mcp_core.public_search_contract import PublicSearchContractError, verify_public_search_contract
+
+            contracts = scope.get("public_search_contracts", {})
+            require(contracts == getattr(self.host.loaded.profile, "public_search_contracts", {}))
+            searches = []
+            for key, value in contracts.items():
+                try:
+                    verify_public_search_contract(
+                        body.read_bytes(), obs["url"], value, observed_source_sha256=obs["sha256"]
+                    )
+                except PublicSearchContractError:
+                    continue
+                searches.append({"search_id": key, "fields": value["fields"], "network_authority": False})
+            require(data.get("public_searches", []) == searches)
+        else:
+            require(not data.get("embedded_documents"))
+            require(not data.get("public_searches"))
+
+    def _verify_public_ocr_result(self, args: dict, content: dict, before: int) -> bool:
+        from shahab_mcp_core.profile import _draft_json
+        from shahab_mcp_core.public_document_ocr import configured_ocr, extract_public_pdf_ocr
+        from shahab_mcp_core.registry import PublicRegistry
+
+        require(
+            self.host.requests == before and not content["sources"] and self._r1_registry_pin() == self._r1_state_pin
+        )
+        scope = self.bank.discovery_scope
+        require(scope is not None)
+        signed = scope.get("public_ocr") if scope is not None else None
+        if not isinstance(signed, dict) or signed != self.host.loaded.profile.public_ocr:
+            raise Denied("mcp_session_denied")
+        if content["status"] == "not_supported":
+            require(content["freshness"] == "offline" and content["data"] is None and content["error"] is None)
+            return False
+        require(
+            content["status"] == "partial"
+            and content["freshness"] == "cached"
+            and content["warnings"] == ["ocr_text_unverified"]
+            and content["coverage"]
+            == {"network_dispatches": 0, "legal_acceptance": False, "independent_adjudication_required": True}
+        )
+        row = PublicRegistry(self.host.loaded).get("pages", args["page_id"])
+        if (
+            row is None
+            or row.get("evidence_status") != "fetched"
+            or row.get("actual_content_type") != "application/pdf"
+        ):
+            raise Denied("mcp_session_denied")
+        require(
+            self._r1_key(row, "content_source_url", "content_source_sha256", "content_observed_at")
+            in self._r1_witnesses
+        )
+        body, _ = self._r1_raw(row["content_source_sha256"])
+        engine, limits = configured_ocr(signed, timeout_ceiling=self.host.remaining())
+        # Independent local execution verifies the reported engine output, not
+        # that the OCR's reading is a legally accurate transcription.
+        expected = extract_public_pdf_ocr(
+            body.read_bytes(),
+            expected_source_sha256=row["content_source_sha256"],
+            page_numbers=_draft_json(args["pages_json"]),
+            engine=engine,
+            limits=limits,
+        )
+        require(content["data"] == expected and expected["legal_acceptance"] is False)
+        return True
+
     def _r1_validate_result(self, route: Route, args: dict[str, Any], content: dict, before: int) -> bool:
         from shahab_mcp_core.models import MCPResponse
         from shahab_mcp_core.registry import PublicRegistry
 
         # Pydantic validates the existing Core contract, not a new schema.
         MCPResponse.model_validate(content, strict=True)
+        if route.tool == "ocr_public_document" and self.bank.discovery_scope is not None:
+            return self._verify_public_ocr_result(args, content, before)
         if (
-            route.tool == "render_page"
+            route.tool in ("render_page", "search_public")
             and content["status"] in ("not_supported", "not_found")
             and not content["sources"]
         ):
@@ -2089,6 +2500,7 @@ class SessionV2:
                     "request_sha256",
                 ):
                     require(source[field] == observed[field])
+                require(source.get("response_referrer_policy") == observed.get("response_referrer_policy"))
                 require(
                     source["freshness"] == "live"
                     and source["tls_verification"] == "verified"
@@ -2105,6 +2517,14 @@ class SessionV2:
             require(used == set(current))
             data = content["data"]
             if isinstance(data, dict):
+                if self.bank.discovery_scope is not None and route.tool in ("open_site", "read_page", "search_public"):
+                    self._verify_public_document_projection(args, data, current)
+                    if data.get("public_access_intermediary"):
+                        require(
+                            content["status"] == "partial"
+                            and content["coverage"].get("public_content_available") is False
+                            and "public_access_intermediary_requires_ordinary_browser" in content["warnings"]
+                        )
                 for collection in ("items", "services", "systems"):
                     for row in data.get(collection, []):
                         if isinstance(row, dict) and "bank_id" in row:
@@ -2367,6 +2787,20 @@ class SessionV2:
         finally:
             lease.close()
 
+    def _validate_call_arguments(self, route: Route, args: dict[str, Any]) -> None:
+        """Validate discovery input against the same signed-profile inventory advertised to the agent."""
+        if self.bank.discovery_scope is not None and self.bank.read_contract is None:
+            specs = self.tool_specs()
+        else:
+            specs = getattr(self.runtime, "SPECS", None)
+        spec = specs.get(route.tool) if isinstance(specs, dict) else None
+        if spec is None:
+            require(dict(route.arguments) == args)
+        else:
+            validator = getattr(self.runtime, "Draft202012Validator", None)
+            schema = spec.json_schema(read_contract=True) if self.bank.read_contract is not None else spec.json_schema()
+            require(validator is not None and validator(schema).is_valid(args))
+
     async def call(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """Accept only the agent's selection. Do not select or retry a tool."""
         require(self.owner is asyncio.current_task() and not self.closed and self.current is None)
@@ -2381,27 +2815,7 @@ class SessionV2:
             route = choices[0]
             args = arguments
             policy, _ = self._authority(route)
-            specs = getattr(
-                self.runtime,
-                ("BROWSER_DISCOVERY_SPECS" if self.bank.discovery_scope.get("browser_render") else "DISCOVERY_SPECS")
-                if self.bank.discovery_scope is not None and self.bank.read_contract is None
-                else "SPECS",
-                None,
-            )
-            if (
-                self.bank.discovery_scope is not None
-                and self.bank.discovery_scope.get("bank_profile_candidate") is True
-            ):
-                specs = self.tool_specs()
-            spec = specs.get(route.tool) if isinstance(specs, dict) else None
-            if spec is None:
-                require(dict(route.arguments) == args)
-            else:
-                validator = getattr(self.runtime, "Draft202012Validator", None)
-                schema = (
-                    spec.json_schema(read_contract=True) if self.bank.read_contract is not None else spec.json_schema()
-                )
-                require(validator is not None and validator(schema).is_valid(args))
+            self._validate_call_arguments(route, args)
             dispatch_window = self._selected_dispatch_window(route, args)
             preferred_window = self._preferred_route_dispatch_window(route, args, dispatch_window)
             needs_renewal = self._check_available(
@@ -2426,6 +2840,9 @@ class SessionV2:
             if self.bank.catalog_scopes or self.bank.selected_scopes or self.bank.discovery_scope is not None:
                 self._catalog_arguments = self.runtime.parse(encoded(args))
             self._check(route)
+            if self._ordinary_browser_mode():
+                async with asyncio.timeout(min(self.host.remaining(), remaining / 1e9)):
+                    return await self._call_ordinary_initial(route, args)
             standard_get = self._r1_standard_get(route)
             before = self.host.requests
             if standard_get:
@@ -2509,6 +2926,13 @@ class SessionV2:
         child, host = self.child, self.host
         native = getattr(host, "resource_runtime", None) if host is not None else None
         try:
+            if self._ordinary_task is not None:
+                if not self._ordinary_task.done():
+                    self.cancel()
+                try:
+                    await asyncio.shield(self._ordinary_task)
+                except Exception:
+                    self.failed = True
             if child is not None:
                 child.stdin.close()
                 try:
@@ -2566,8 +2990,10 @@ class SessionV2:
                         settled
                         and not self.failed
                         and not self.cancelled.is_set()
-                        and child is not None
-                        and child.returncode == 0
+                        and (
+                            (child is not None and child.returncode == 0)
+                            or (self._ordinary_browser_mode() and self._ordinary_completed)
+                        )
                         and (host.requests or self._r1_local_accepted)
                         and all(self.runtime.get.authority.digest(k) == v for k, v in host.pins.items())
                     )

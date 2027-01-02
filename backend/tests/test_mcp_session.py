@@ -1,8 +1,11 @@
 import asyncio
+import hashlib
 import json
 import tempfile
+import time
 import unittest
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +62,190 @@ class LocalSession(unittest.IsolatedAsyncioTestCase):
         session.scope.check(self.route, starting=True)
         session.current = self.route
         return session._bind(Boundary)()
+
+    async def test_ordinary_browser_noncontent_is_typed_denial_not_completed_delivery(self):
+        try:
+            from backend.app.application.ordinary_browser_orchestration import (
+                InitialBrowserResult,
+                TrustedInitialBrowserOrchestrator,
+            )
+        except ImportError:
+            self.skipTest("exact Core required")
+        for outcome in ("interactive_blocked", "intermediary_budget_exhausted"):
+            session = self.new_session()
+            session.folder = self.root
+            session.bank = replace(session.bank, artifact={"version": "fixture"})
+            session.host = SimpleNamespace(requests=1, failure=None, active={}, reserved=0)
+            runner = object.__new__(TrustedInitialBrowserOrchestrator)
+            session.runtime.ordinary_browser_orchestrator = runner
+            route = replace(self.route, tool="open_site")
+            result = InitialBrowserResult(outcome, True, "a" * 64, None)
+            with (
+                patch.object(runner, "run", return_value=result),
+                patch.object(session, "_check", return_value=1),
+                self.assertRaisesRegex(Denied, "^ordinary_browser_" + outcome + "$"),
+            ):
+                await session._call_ordinary_initial(route, {})
+            self.assertFalse(session._ordinary_completed)
+            self.assertEqual(session.host.requests, 1)
+
+    async def test_ordinary_browser_rechecks_c02_before_actual_core_host_reservation(self):
+        try:
+            import test_host_authority as core
+            from shahab_mcp_core.ordinary_browser_policy import ordinary_browser_allows_request
+        except ImportError:
+            self.skipTest("exact Core Host required")
+        root = "https://public.example.com/"
+        now = time.time()
+        ordinary = {
+            "origin": root.rstrip("/"),
+            "initial_url": root,
+            "public_ip": "8.8.8.8",
+            "approved_at": datetime.fromtimestamp(now - 1, UTC).isoformat(),
+            "expires_at": datetime.fromtimestamp(now + 60, UTC).isoformat(),
+            "navigation_rules": [{"path": "/", "allowed_query_names": []}],
+            "wire_budget": {"total_bytes": 20, "per_connection_bytes": 10},
+            "resource_rules": [
+                {"path": "/style.css", "allowed_query_names": [], "resource_types": ["Stylesheet"], "methods": ["GET"]}
+            ],
+        }
+        self.assertTrue(ordinary_browser_allows_request(ordinary, root, "GET", "Document"))
+        route = replace(self.route, tool="open_site", destination=root)
+        bank = replace(self.bank, discovery_scope={"root": root, "ordinary_browser": ordinary})
+        self.fixture.policy = replace(
+            self.fixture.policy,
+            routes=frozenset({route}),
+            mcp_binding=bank.binding(),
+            published=frozenset({route}),
+            live_need=frozenset({route}),
+        )
+        session = SessionV2(
+            ReadScope(
+                self.fixture.access, self.fixture.token, lambda actor: self.fixture.policy, lambda: self.fixture.now
+            ),
+            {route: 1},
+            bank,
+            SimpleNamespace(get=SimpleNamespace(authority=core)),
+            self.root,
+            Mock(),
+        )
+        session.scope.claim()
+        session.owner = asyncio.current_task()
+        session.scope.check(route, starting=True)
+        session.current = route
+        session._catalog_arguments = {}
+        host = session._bind(core.Host)(
+            dict(
+                version=1,
+                mode="live",
+                bank_id=route.bank,
+                run_id="session-bound-fixture",
+                seconds=10,
+                expires=ordinary["expires_at"],
+                discovery_scope=bank.discovery_scope,
+                response_bytes=3,
+                total_bytes=6,
+                requests=2,
+                seeds=[root],
+            ),
+            self.root / "ordinary-audit.jsonl",
+            10,
+            loaded=SimpleNamespace(profile=SimpleNamespace(ordinary_browser=ordinary)),
+        )
+        session.host = host
+        digest = hashlib.sha256(json.dumps(ordinary, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertTrue(
+            host.bind_ordinary_browser(
+                owner="worker", context_id="context", verified_scope_sha256=digest, isolation_proof_sha256="b" * 64
+            )
+        )
+        args = dict(self.args, operation=core.SEED, exact_url=root, request_bytes=0)
+        context = ("site_ordinary_browser", route.bank, "context", "request-1")
+        try:
+            self.assertTrue(
+                host.prepare_ordinary_browser_request(
+                    owner="worker",
+                    context_id="context",
+                    request_id="request-1",
+                    url=root,
+                    verb="GET",
+                    resource_type="Document",
+                )
+            )
+            token = await asyncio.to_thread(host.handle, "worker", "reserve", args, catalog_context=context)
+            self.assertIsInstance(token, str)
+            self.assertEqual(host.requests, 1)
+            self.assertEqual(host.reserved, 3)
+            wire = await asyncio.to_thread(
+                host.reserve_ordinary_wire,
+                owner="worker",
+                context_id="context",
+                request_id="request-1",
+                host="public.example.com",
+                public_ip="8.8.8.8",
+                max_wire_bytes=10,
+            )
+            self.assertIsInstance(wire, str)
+            # Independent authority revoked before the TLS peer can relay.
+            self.fixture.policy = None
+            self.assertFalse(
+                await asyncio.to_thread(
+                    host.record_ordinary_wire_peer,
+                    owner="worker",
+                    context_id="context",
+                    token=wire,
+                    public_ip="8.8.8.8",
+                )
+            )
+            self.assertTrue(
+                host.settle_ordinary_wire(
+                    owner="worker", context_id="context", token=wire, sent=0, received=0, outcome="denied"
+                )
+            )
+            self.assertIsNone(
+                await asyncio.to_thread(
+                    host.reserve_ordinary_wire,
+                    owner="worker",
+                    context_id="context",
+                    request_id="request-1",
+                    host="public.example.com",
+                    public_ip="8.8.8.8",
+                    max_wire_bytes=1,
+                )
+            )
+            self.assertTrue(
+                host.prepare_ordinary_browser_request(
+                    owner="worker",
+                    context_id="context",
+                    request_id="request-2",
+                    url=root,
+                    verb="GET",
+                    resource_type="Document",
+                )
+            )
+            second = ("site_ordinary_browser", route.bank, "context", "request-2")
+            self.assertFalse(await asyncio.to_thread(host.handle, "worker", "reserve", args, catalog_context=second))
+            self.assertTrue(session.cancelled.is_set())
+            self.assertEqual(host.requests, 1)
+            self.assertTrue(
+                host.cancel_ordinary_browser_request(
+                    owner="worker",
+                    context_id="context",
+                    request_id="request-2",
+                )
+            )
+            # Revocation must fence new work, but the previous reservation
+            # still settles under the actual Host ledger, without replay.
+            self.assertTrue(
+                await asyncio.to_thread(
+                    host.handle, "worker", "settle", {"token": token, "response_bytes": 0, "outcome": "transport_error"}
+                )
+            )
+            self.assertEqual(host.reserved, 0)
+            self.assertTrue(host.close_ordinary_browser_binding(owner="worker"))
+        finally:
+            await asyncio.to_thread(host.close)
+        self.assertFalse(host.failure)
 
     async def test_authorization_callback_uses_host_deadline(self):
         host = self.bind()

@@ -1,10 +1,15 @@
 """Negative release/security cases prevent accidental publication eligibility."""
 
 import copy
+import json
+import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
 
 from release_policy import REQUIRED, validate_gates, validate_image_evidence, validate_request
-from security_gate import assess, assess_runtime_inventory
+from security_gate import DB_REPOSITORIES, assess, assess_runtime_inventory, db_timestamp, fresh_db
 
 SHA = "a" * 40
 IMAGE = "sha256:" + "b" * 64
@@ -29,6 +34,58 @@ def gates():
             {"name": name, "head_sha": SHA, "status": "completed", "conclusion": "success"} for name in names
         ]
     return runs, jobs
+
+
+class ScannerDatabasePolicyTests(unittest.TestCase):
+    def test_freshness_window_not_weakened(self):
+        now = datetime.now(UTC)
+        for delta in (timedelta(seconds=-1), timedelta(hours=24, seconds=1)):
+            with self.assertRaises(ValueError):
+                db_timestamp({"VulnerabilityDB": {"UpdatedAt": (now - delta).isoformat()}}, now)
+        self.assertEqual(db_timestamp({"VulnerabilityDB": {"UpdatedAt": now.isoformat()}}, now), now)
+
+    def test_stale_download_selects_fresh_official_mirror_in_new_cache(self):
+        now = datetime.now(UTC)
+        stamps = [(now - timedelta(days=2)).isoformat(), (now - timedelta(minutes=10)).isoformat()]
+        seen = []
+
+        def fake(*args):
+            if "--download-db-only" in args:
+                seen.append((args[2], args[-1]))
+                return ""
+            return json.dumps({"VulnerabilityDB": {"UpdatedAt": stamps[len(seen) - 1]}})
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("security_gate.OUT", Path(folder)),
+            patch("security_gate.run", side_effect=fake),
+        ):
+            with fresh_db() as (command, repo, scanner):
+                self.assertEqual(repo, DB_REPOSITORIES[1])
+                self.assertEqual(command[2], seen[1][0])
+                self.assertNotEqual(seen[0][0], seen[1][0])
+                self.assertEqual(scanner["VulnerabilityDB"]["UpdatedAt"], stamps[1])
+            rows = json.loads((Path(folder) / "scanner-db-preflight.json").read_text())
+            self.assertEqual([x["status"] for x in rows], ["rejected", "fresh"])
+
+    def test_all_stale_or_future_dated_databases_fail_closed(self):
+        now = datetime.now(UTC)
+
+        def fake(*args):
+            if "--download-db-only" in args:
+                return ""
+            return json.dumps({"VulnerabilityDB": {"UpdatedAt": (now + timedelta(days=1)).isoformat()}})
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("security_gate.OUT", Path(folder)),
+            patch("security_gate.run", side_effect=fake),
+        ):
+            with self.assertRaises(ValueError), fresh_db():
+                self.fail("invalid DB must never reach the scan")
+            rows = json.loads((Path(folder) / "scanner-db-preflight.json").read_text())
+            self.assertEqual(len(rows), len(DB_REPOSITORIES))
+            self.assertTrue(all(x["status"] == "rejected" for x in rows))
 
 
 class ReleasePolicyTests(unittest.TestCase):
