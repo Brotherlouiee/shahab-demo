@@ -1,4 +1,4 @@
-name: DEV58 Fedora native guest feasibility
+name: DEV58 Fedora native guest full Host qualification
 on:
   push:
     branches: [mission/legal-public-source-access]
@@ -9,9 +9,9 @@ jobs:
   fedora-guest:
     if: github.repository == 'Brotherlouiee/shahab-demo'
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 45
     steps:
-      - name: Bounded isolated native guest boot (no source requests)
+      - name: Boot, patch and qualify native Fedora guest (no source requests)
         shell: bash
         run: |
           set -euo pipefail
@@ -21,6 +21,7 @@ jobs:
             if test -f "$work/qemu.pid"; then kill "$(cat "$work/qemu.pid")" 2>/dev/null || true; fi
             if test -f "$work/serial.log"; then tail -80 "$work/serial.log" || true; fi
           }
+          mkdir -p "$RUNNER_TEMP/dev58-fedora-guest-evidence"
           trap cleanup EXIT
           echo "Runner architecture: $(uname -m), logical CPUs: $(nproc)"
           echo "Runner free disk: $(df -h "$RUNNER_TEMP" | tail -1)"
@@ -74,7 +75,7 @@ jobs:
           qemu-system-x86_64 -machine "q35,accel=$accel" -cpu "$cpu" -smp 2 -m 4096 \
             -drive file=guest.qcow2,if=virtio,format=qcow2 \
             -drive file=seed.iso,media=cdrom,readonly=on \
-            -nic user,restrict=on,hostfwd=tcp:127.0.0.1:22222-:22 \
+            -nic user,restrict=off,hostfwd=tcp:127.0.0.1:22222-:22 \
             -display none -serial "file:$work/serial.log" -monitor none -pidfile "$work/qemu.pid" -daemonize
           opts=(-i "$work/probe-key" -p 22222 -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known_hosts" -o LogLevel=ERROR)
           ready=0
@@ -111,5 +112,93 @@ jobs:
           echo "DEV58_GUEST_SELINUX=$(getenforce)"
           echo "DEV58_GUEST_BOOT_ID_DISTINCT=yes"
           echo 'DEV58_NATIVE_GUEST_BOOT=PASS'
-          echo 'Scope: isolated empty guest only; no Docker installed, no security approval, no C02, no source traffic, no production.'
+          echo 'Scope: isolated guest boot; full security qualification follows, no C02 or source traffic.'
           GUEST
+          # Guest NAT is used only for signed packages, exact public source/dependencies,
+          # and the unchanged security scanner. No application server or source query.
+          ssh "${opts[@]}" vmprobe@127.0.0.1 'bash -se' <<'GUEST'
+          set -euo pipefail
+          echo 'DEV58_GUEST_PACKAGE_PREPARATION=START'
+          sudo dnf --repo=fedora --repo=updates --setopt=gpgcheck=1 -y upgrade --refresh
+          sudo dnf --repo=fedora --repo=updates --setopt=gpgcheck=1 --setopt=install_weak_deps=False -y install \
+            moby-engine docker-cli containerd runc python3.12 python-pip-wheel git curl tar gzip
+          rpm -q moby-engine docker-cli containerd runc python3.12
+          sudo usermod -aG docker vmprobe
+          echo 'DEV58_GUEST_PACKAGE_PREPARATION=PASS'
+          GUEST
+          # Reboot only the disposable guest so the actual new kernel is observed.
+          ssh "${opts[@]}" vmprobe@127.0.0.1 'sudo systemctl reboot' || true
+          ready=0
+          for i in $(seq 1 80); do
+            observed="$(ssh "${opts[@]}" vmprobe@127.0.0.1 'sha256sum /proc/sys/kernel/random/boot_id' 2>/dev/null | cut -d' ' -f1 || true)"
+            if test -n "$observed" && test "$observed" != "$guest_boot" && test "$observed" != "$host_boot"; then ready=1; break; fi
+            sleep 5
+          done
+          test "$ready" = 1
+          ssh "${opts[@]}" vmprobe@127.0.0.1 'bash -se' <<'GUEST'
+          set -euo pipefail
+          test "$(getenforce)" = Enforcing
+          kernel="$(uname -r)"
+          test "$(rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}' "kernel-core-$kernel")" = "$kernel"
+          test -d "/usr/lib/modules/$kernel"
+          sudo systemctl enable --now docker
+          sudo systemctl is-active --quiet docker
+          test "$(docker --host unix:///var/run/docker.sock version --format '{{.Server.KernelVersion}}')" = "$kernel"
+          for name in docker dockerd containerd runc; do
+            path="$(command -v "$name")"
+            rpm -qf "$(realpath "$path")"
+          done
+          docker --host unix:///var/run/docker.sock version
+          test "$(python3.12 -c 'import platform; print(platform.python_version())')" = 3.12.16
+          echo "DEV58_GUEST_PATCHED_KERNEL=$kernel"
+          echo "DEV58_GUEST_PATCHED_RPMS=$(rpm -qa | wc -l)"
+          echo 'DEV58_GUEST_NATIVE_DOCKER=PASS'
+          GUEST
+          # Exact current Backend checkout and pinned Core wheel; no runner credentials
+          # or secrets are placed inside the disposable VM.
+          ssh "${opts[@]}" vmprobe@127.0.0.1 "bash -se -- '$GITHUB_SHA'" <<'GUEST'
+          set -euo pipefail
+          export RUNNER_TEMP="$HOME/ci-temp" GITHUB_WORKSPACE="$HOME/backend" GITHUB_ENV="$HOME/ci-env"
+          mkdir -m 700 "$RUNNER_TEMP" "$HOME/bin"
+          ln -s /usr/bin/python3.12 "$HOME/bin/python"
+          export PATH="$HOME/bin:$PATH"
+          git init "$GITHUB_WORKSPACE"
+          git -C "$GITHUB_WORKSPACE" remote add origin https://github.com/Brotherlouiee/shahab-demo.git
+          git -C "$GITHUB_WORKSPACE" fetch --depth=1 origin "$1"
+          git -C "$GITHUB_WORKSPACE" checkout --detach FETCH_HEAD
+          test "$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" = "$1"
+          touch "$GITHUB_ENV"
+          cd "$GITHUB_WORKSPACE"
+          bash scripts/ci/setup_phase2_core.sh
+          py="$RUNNER_TEMP/shahab-backend-ci-venv/bin/python"
+          core="$RUNNER_TEMP/shahab-core-ci/mcp core"
+          "$py" -I -B -m unittest discover -s backend/tests -p test_navigator_host_qualification.py -v
+          "$py" -I -B -m unittest discover -s backend/tests -p test_navigator_execution_context.py -v
+          echo 'DEV58_GUEST_EXACT_RUNTIME=PASS'
+          GUEST
+          # Exact established read-only host scanner, identical strict gate.
+          set +e
+          ssh "${opts[@]}" vmprobe@127.0.0.1 'bash -se' <<'GUEST'
+          set -euo pipefail
+          cd "$HOME/backend"
+          bash scripts/ci/scan_navigator_host.sh "$HOME/backend" "$HOME/ci-temp/shahab-core-ci/mcp core" "$HOME/ci-temp/shahab-backend-ci-venv/bin/python" "$HOME/host-scan"
+          echo 'DEV58_NATIVE_FEDORA_HOST_QUALIFICATION=PASS'
+          GUEST
+          scan_status=$?
+          set -e
+          printf 'scanner_exit=%s\n' "$scan_status" > "$RUNNER_TEMP/dev58-fedora-guest-evidence/result.txt"
+          # Only controlled, non-secret qualification reports are transferred; no VM disk.
+          for f in navigator-host-identity.json navigator-host-after-scan.json db-status.json db-providers.json listing.json host-security-summary.json linked-os-diagnostic.json actual-host-native-libraries.json host-package-inventory.json host-python-inventory.json; do
+            if ssh "${opts[@]}" vmprobe@127.0.0.1 "test -r \$HOME/host-scan/$f"; then
+              scp -P 22222 -i "$work/probe-key" -o BatchMode=yes -o "UserKnownHostsFile=$work/known_hosts" -o StrictHostKeyChecking=yes "vmprobe@127.0.0.1:host-scan/$f" "$RUNNER_TEMP/dev58-fedora-guest-evidence/$f"
+            fi
+          done
+          test "$scan_status" = 0
+      - name: Preserve exact native guest qualification evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dev58-fedora-native-host-evidence
+          path: ${{ runner.temp }}/dev58-fedora-guest-evidence/
+          if-no-files-found: warn
+          retention-days: 3
