@@ -1,0 +1,112 @@
+name: DEV58 Fedora native guest feasibility
+on:
+  push:
+    branches: [mission/legal-public-source-access]
+    paths: [.github/workflows/dev58-fedora-vm-feasibility.yml]
+permissions:
+  contents: read
+jobs:
+  fedora-guest:
+    if: github.repository == 'Brotherlouiee/shahab-demo'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Bounded isolated native guest boot (no source requests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/dev58-fedora-vm-probe"
+          mkdir -m 700 "$work"
+          cleanup() {
+            if test -f "$work/qemu.pid"; then kill "$(cat "$work/qemu.pid")" 2>/dev/null || true; fi
+            if test -f "$work/serial.log"; then tail -80 "$work/serial.log" || true; fi
+          }
+          trap cleanup EXIT
+          echo "Runner architecture: $(uname -m), logical CPUs: $(nproc)"
+          echo "Runner free disk: $(df -h "$RUNNER_TEMP" | tail -1)"
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y qemu-system-x86 qemu-utils cloud-image-utils ovmf
+          qemu-system-x86_64 --version | head -1
+          accel=tcg
+          cpu=max
+          if test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm; then accel=kvm; cpu=host; fi
+          echo "DEV58_GUEST_ACCEL=$accel"
+          cd "$work"
+          base_url='https://download.fedoraproject.org/pub/fedora/linux/releases/45/Cloud/x86_64/images/'
+          image='Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2'
+          checks='Fedora-Cloud-45-1.4-x86_64-CHECKSUM'
+          expected='50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0'
+          fingerprint='4F50A6114CD5C6976A7F1179655A4B02F577861E'
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 https://fedoraproject.org/fedora.gpg -o fedora.gpg
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 120 "$base_url$checks" -o "$checks"
+          mkdir -m 700 gpg
+          gpg --batch --homedir "$PWD/gpg" --import fedora.gpg
+          gpg --batch --homedir "$PWD/gpg" --export "$fingerprint" > fedora45.gpg
+          test -s fedora45.gpg
+          gpgv --status-fd 1 --keyring "$PWD/fedora45.gpg" --output signed-checksums.txt "$checks" >gpg-status.txt
+          grep -F "[GNUPG:] VALIDSIG $fingerprint" gpg-status.txt
+          grep -Fx "SHA256 ($image) = $expected" signed-checksums.txt
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 240 "$base_url$image" -o "$image"
+          printf '%s  %s\n' "$expected" "$image" | sha256sum -c -
+          qemu-img info "$image"
+          qemu-img create -f qcow2 -F qcow2 -b "$PWD/$image" guest.qcow2
+          qemu-img resize guest.qcow2 24G
+          ssh-keygen -q -t ed25519 -N '' -f probe-key
+          cat > user-data <<'EOF'
+          #cloud-config
+          users:
+            - name: vmprobe
+              lock_passwd: true
+              shell: /bin/bash
+              sudo: ['ALL=(ALL) NOPASSWD:ALL']
+              ssh_authorized_keys:
+          EOF
+          printf '      - %s\n' "$(cat probe-key.pub)" >> user-data
+          cat >> user-data <<'EOF'
+          ssh_pwauth: false
+          disable_root: true
+          package_update: false
+          package_upgrade: false
+          EOF
+          printf 'instance-id: dev58-fedora-feasibility\nlocal-hostname: fedora-probe\n' > meta-data
+          cloud-localds seed.iso user-data meta-data
+          test -z "$(ss -ltnH 'sport = :22222')"
+          qemu-system-x86_64 -machine "q35,accel=$accel" -cpu "$cpu" -smp 2 -m 4096 \
+            -drive file=guest.qcow2,if=virtio,format=qcow2 \
+            -drive file=seed.iso,media=cdrom,readonly=on \
+            -nic user,restrict=on,hostfwd=tcp:127.0.0.1:22222-:22 \
+            -display none -serial "file:$work/serial.log" -monitor none -pidfile "$work/qemu.pid" -daemonize
+          opts=(-i "$work/probe-key" -p 22222 -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known_hosts" -o LogLevel=ERROR)
+          ready=0
+          for i in $(seq 1 50); do
+            if ssh "${opts[@]}" vmprobe@127.0.0.1 true 2>/dev/null; then ready=1; break; fi
+            kill -0 "$(cat qemu.pid)" || break
+            sleep 5
+          done
+          test "$ready" = 1
+          ssh "${opts[@]}" vmprobe@127.0.0.1 'timeout 90 cloud-init status --wait'
+          host_boot="$(sha256sum /proc/sys/kernel/random/boot_id | cut -d' ' -f1)"
+          guest_boot="$(ssh "${opts[@]}" vmprobe@127.0.0.1 'sha256sum /proc/sys/kernel/random/boot_id' | cut -d' ' -f1)"
+          test "$host_boot" != "$guest_boot"
+          ssh "${opts[@]}" vmprobe@127.0.0.1 'bash -se' <<'GUEST'
+          set -euo pipefail
+          . /etc/os-release
+          test "$ID" = fedora && test "$VERSION_ID" = 45
+          test "$(uname -m)" = x86_64
+          virt="$(systemd-detect-virt --vm)"
+          test "$virt" = kvm || test "$virt" = qemu
+          if systemd-detect-virt --container >/dev/null 2>&1; then echo 'Guest is a container, not VM'; exit 1; fi
+          test "$(cat /proc/1/comm)" = systemd
+          kernel="$(uname -r)"
+          rpm -q "kernel-core-$kernel"
+          rpm -q --whatprovides "kernel-uname-r = $kernel"
+          sudo -n true
+          echo "DEV58_GUEST_DISTRO=$ID $VERSION_ID"
+          echo "DEV58_GUEST_KERNEL=$kernel"
+          echo "DEV58_GUEST_VIRT=$virt"
+          echo "DEV58_GUEST_RPMS=$(rpm -qa | wc -l)"
+          echo "DEV58_GUEST_SELINUX=$(getenforce)"
+          echo "DEV58_GUEST_BOOT_ID_DISTINCT=yes"
+          echo 'DEV58_NATIVE_GUEST_BOOT=PASS'
+          echo 'Scope: isolated empty guest only; no Docker installed, no security approval, no C02, no source traffic, no production.'
+          GUEST
