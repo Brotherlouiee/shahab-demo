@@ -99,7 +99,8 @@ jobs:
           test "$(cat /proc/1/comm)" = systemd
           kernel="$(uname -r)"
           rpm -q "kernel-core-$kernel"
-          rpm -q --whatprovides "kernel-uname-r = $kernel"
+          rpm -q --qf '%{VERSION}-%{RELEASE}.%{ARCH}\\n' kernel-core | grep -Fx "$kernel"
+          test -d "/usr/lib/modules/$kernel"
           sudo -n true
           echo "DEV58_GUEST_DISTRO=$ID $VERSION_ID"
           echo "DEV58_GUEST_KERNEL=$kernel"
