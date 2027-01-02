@@ -69,3 +69,62 @@ jobs:
           path: ${{ runner.temp }}/dev54-preflight-evidence/
           if-no-files-found: warn
           retention-days: 3
+  fedora-rpm-inventory-compatibility:
+    # This is an actual RPM DB/container compatibility probe, not a native Fedora Host.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Verify real Fedora RPM query, database snapshot and Syft NEVRA
+        shell: bash
+        run: |
+          set -euo pipefail
+          image='docker.io/library/fedora@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88'
+          work=$(mktemp -d)
+          mkdir -p "$work/os/usr/lib/sysimage/rpm" "$work/os/etc" "$work/evidence"
+          docker pull --platform linux/amd64 "$image"
+          docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}' | grep -Fx linux/amd64
+          docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --user 10001:10001 --entrypoint rpm "$image" -qa --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\n' > "$work/rpm-query.txt"
+          cid=$(docker create --network none --read-only --cap-drop ALL --security-opt no-new-privileges "$image")
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          docker cp "$cid:/usr/lib/sysimage/rpm/rpmdb.sqlite" "$work/rpmdb.sqlite"
+          docker cp -L "$cid:/etc/os-release" "$work/os/etc/os-release"
+          chmod a+r "$work/rpmdb.sqlite" "$work/os/etc/os-release"
+          curl -fsSL https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz -o "$work/syft.tar.gz"
+          printf '%s  %s\n' '8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8' "$work/syft.tar.gz" | sha256sum -c -
+          tar -xzf "$work/syft.tar.gz" -C "$work" syft
+          python3 - "$work" <<'PY'
+          import pathlib,sys
+          sys.path.insert(0,'scripts/ci')
+          import navigator_host_qualification as q
+          p=pathlib.Path(sys.argv[1]); rows=q.installed_rpm_packages((p/'rpm-query.txt').read_text())
+          count=q.snapshot_rpm_database(p/'rpmdb.sqlite',p/'os/usr/lib/sysimage/rpm/rpmdb.sqlite')
+          assert count==len(rows)>100
+          q.write_json(p/'evidence/native-rpm-query-fixture.json',rows)
+          PY
+          SYFT_CHECK_FOR_APP_UPDATE=false "$work/syft" scan "dir:$work/os" -o syft-json="$work/evidence/sbom.json"
+          python3 - "$work" <<'PY'
+          import pathlib,sys,hashlib
+          sys.path.insert(0,'scripts/ci');import navigator_host_qualification as q
+          p=pathlib.Path(sys.argv[1]); rows=q.read_json(p/'evidence/native-rpm-query-fixture.json'); sbom=q.read_json(p/'evidence/sbom.json')
+          q.verify_package_inventory(rows,{'ID':'fedora','VERSION_ID':'45'},sbom)
+          try:q.verify_native_rpm_kernel(rows,'7.0.4-200.fc45.x86_64')
+          except ValueError as e:assert 'running kernel' in str(e)
+          else:raise AssertionError('OCI fixture accepted as native Host')
+          q.write_json(p/'evidence/summary.json',{'rpm_count':len(rows),'sbom_sha256':hashlib.sha256((p/'evidence/sbom.json').read_bytes()).hexdigest(),'independent_nevra_match':True,'native_host_pass':False,'live_authorized':False,'production_authorized':False})
+          print('Exact RPM DB/NEVRA and Syft match; OCI fixture rejected as native Host.')
+          PY
+          mkdir -p "$RUNNER_TEMP/navigator-rpm-compatibility"
+          cp "$work/evidence/summary.json" "$work/evidence/native-rpm-query-fixture.json" "$RUNNER_TEMP/navigator-rpm-compatibility/"
+      - name: Preserve data-free RPM compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: shahab-native-rpm-inventory-compatibility
+          path: ${{ runner.temp }}/navigator-rpm-compatibility/
+          if-no-files-found: warn
+          retention-days: 3

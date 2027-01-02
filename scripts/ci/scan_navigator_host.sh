@@ -26,10 +26,9 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/shahab-host-scan.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 export SHAHAB_CI_CORE_ROOT="$core"
 "$py" -I -B "$root/scripts/ci/navigator_host_qualification.py" capture "$out/navigator-host-identity.json"
-mkdir -p "$work/tools" "$work/db" "$work/os/var/lib/dpkg" "$work/os/etc"
+mkdir -p "$work/tools" "$work/db"
+"$py" -I -B "$root/scripts/ci/navigator_host_qualification.py" snapshot "$out/navigator-host-identity.json" "$work/os"
 cd "$work"
-cp /var/lib/dpkg/status "$work/os/var/lib/dpkg/status"
-cp -L /etc/os-release "$work/os/etc/os-release"
 curl -fsSL https://github.com/anchore/grype/releases/download/v0.124.0/grype_0.124.0_linux_amd64.tar.gz -o grype.tar.gz
 curl -fsSL https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz -o syft.tar.gz
 printf '%s\n' 'eac3d7bfde660dcf286c32da3e470e1dd957fe5fe31bf4b32967587b35fb28fe  grype.tar.gz' '8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  syft.tar.gz' | sha256sum -c -
@@ -58,7 +57,8 @@ import sys,pathlib,json,datetime
 p=pathlib.Path(sys.argv[1]);now=datetime.datetime.now(datetime.timezone.utc)
 assert json.loads((p/'db-status.json').read_text())['valid'] is True
 providers={v['name']:v for v in json.loads((p/'db-providers.json').read_text())}
-for k in ('ubuntu','debian','github','nvd','eol','govulndb') if json.loads((p/'navigator-host-identity.json').read_text())['identity']['os']['ID']=='debian' else ('ubuntu','github','nvd','eol','govulndb'):
+distro=json.loads((p/'navigator-host-identity.json').read_text())['identity']['os']['ID']
+for k in (*(('ubuntu','debian') if distro=='debian' else (distro,)),'github','nvd','eol','govulndb'):
     dt=datetime.datetime.fromisoformat(providers[k]['dateCaptured'].replace('Z','+00:00'))
     assert datetime.timedelta(0)<=now-dt<=datetime.timedelta(hours=24),k
 PY
@@ -66,9 +66,11 @@ PY
 # same production modules. This is a diagnostic inside the full gate,
 # never a substitute for scanning the full runner package inventory.
 "$py" -I -B - "$out" "$root" <<'PY'
-import sys,os,pathlib,json,subprocess,hashlib,shutil,ssl,sqlite3
+import sys,os,pathlib,json,subprocess,hashlib,shutil,ssl,sqlite3,collections
 out=pathlib.Path(sys.argv[1]);root=pathlib.Path(sys.argv[2]).resolve()
-sys.path[:0]=[str(root),str(pathlib.Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]
+sys.path[:0]=[str(root/'scripts/ci'),str(root),str(pathlib.Path(os.environ['SHAHAB_CI_CORE_ROOT'])/'scripts')]
+import navigator_host_qualification as qualification
+identity=qualification.read_json(out/'navigator-host-identity.json')['identity']; manager=identity['package_manager']; inventory=identity['packages']
 import unified_local_runtime
 from backend.app.main import create_app
 from backend.app.application import ordinary_browser_orchestration,ordinary_browser_gateway,ordinary_browser_host_control,ordinary_browser_host_authority
@@ -78,7 +80,7 @@ import cryptography,uvicorn,mcp,httpx,fastapi,psycopg,redis
 import cryptography.hazmat.bindings._rust
 import psycopg_binary.pq
 ssl.create_default_context()
-paths=set()
+paths=set(); roles=collections.defaultdict(list)
 for line in pathlib.Path('/proc/self/maps').read_text().splitlines():
     fields=line.split(maxsplit=5)
     if len(fields)==6 and fields[5].startswith('/'):
@@ -88,45 +90,47 @@ for line in pathlib.Path('/proc/self/maps').read_text().splitlines():
 for name in ('docker','dockerd','containerd','runc'):
     binary=shutil.which(name)
     if binary:
-        q=pathlib.Path(binary).resolve(); paths.add(q)
+        q=pathlib.Path(binary).resolve(); paths.add(q); roles[q].append(name)
+        if manager=='rpm' and not q.is_file(): raise ValueError('missing native runtime binary: '+name)
         rd=subprocess.run(['ldd',str(q)],capture_output=True,text=True)
         import re
         for lib in re.findall(r'(?:=>\s*)?(/[^\s]+)\s+\(',rd.stdout):
             f=pathlib.Path(lib)
             if f.is_file(): paths.add(f.resolve())
+    elif manager=='rpm':
+        raise ValueError('missing native runtime binary: '+name)
 rows=[]
 for q in sorted(paths):
-    owners=set()
-    for candidate in {str(q),str(q).removeprefix('/usr') if str(q).startswith('/usr/lib') else str(q)}:
-        a=subprocess.run(['dpkg-query','-S',candidate],capture_output=True,text=True)
-        if a.returncode==0:
-            owners.update(v.split(': ',1)[0].split(':',1)[0] for v in a.stdout.splitlines() if ': ' in v)
-    rows.append({'path':str(q),'sha256':hashlib.sha256(q.read_bytes()).hexdigest(),'deb_packages':sorted(owners)})
-(out/'actual-host-native-libraries.json').write_text(json.dumps(rows,indent=2))
-print('Actual mapped/native linked files:',len(rows),'owned packages:',len({n for row in rows for n in row['deb_packages']}))
+    owners=qualification.package_owners(q,manager,inventory)
+    if manager=='rpm' and roles[q] and not owners:
+        raise ValueError('unowned Fedora native runtime binary: '+','.join(roles[q]))
+    rows.append({'path':str(q),'sha256':hashlib.sha256(q.read_bytes()).hexdigest(),'packages':owners,'roles':sorted(roles[q])})
+qualification.write_json(out/'actual-host-native-libraries.json',rows)
+qualification.write_json(out/'host-package-inventory.json',inventory)
+print('Actual mapped/native linked files:',len(rows),'owned packages:',len({row[0].split(':',1)[0] for item in rows for row in item['packages']}))
 PY
 base=$("$py" -I -c 'import sys;print(sys.base_prefix)')
 venv=$("$py" -I -c 'import sys;print(sys.prefix)')
 "$py" -I -B -c 'import importlib.metadata as m,json;print(json.dumps(sorted((d.metadata["Name"],d.version) for d in m.distributions())))' > "$out/host-python-inventory.json"
-dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' | awk '$1=="ii"{print $2}' | sort > "$out/host-dpkg-inventory.txt"
 printf '%s\n' '{"include-matcher-suppressions":true}' > grype.json
 for src in os python venv; do
   case "$src" in os) path="$work/os";; python) path="$base";; venv) path="$venv";; esac
   tools/syft scan "dir:$path" -o syft-json="$out/$src-sbom.json"
   tools/grype -c grype.json "sbom:$out/$src-sbom.json" -o json > "$out/$src-grype.json"
 done
-"$py" -I -B - "$out" <<'PY'
+"$py" -I -B - "$out" "$root" <<'PY'
 import json,pathlib,sys,re,collections
-p=pathlib.Path(sys.argv[1])
+p=pathlib.Path(sys.argv[1]);sys.path.insert(0,str(pathlib.Path(sys.argv[2])/'scripts/ci'))
+import navigator_host_qualification as qualification
 rt={(re.sub(r'[-_.]+','-',n).lower(),v) for n,v in json.loads((p/'host-python-inventory.json').read_text())}
 assert ('shahab-mcp-core','0.2.7.dev58') in rt
 venv=json.loads((p/'venv-sbom.json').read_text())
 found={(re.sub(r'[-_.]+','-',a['name']).lower(),a['version']) for a in venv['artifacts'] if a['type']=='python'}
 assert rt<=found, sorted(rt-found)
-osbom=json.loads((p/'os-sbom.json').read_text()); expected=json.loads((p/'navigator-host-identity.json').read_text()); assert osbom['distro']['id']==expected['identity']['os']['ID']
-debs={a['name'] for a in osbom['artifacts'] if a['type']=='deb'}
-assert set((p/'host-dpkg-inventory.txt').read_text().splitlines())==debs
-linked={p for row in json.loads((p/'actual-host-native-libraries.json').read_text()) for p in row['deb_packages']}
+osbom=qualification.read_json(p/'os-sbom.json'); expected=qualification.read_json(p/'navigator-host-identity.json'); qualification.verify_scanned_packages(expected,osbom)
+assert qualification.read_json(p/'host-package-inventory.json')==expected['identity']['packages']
+packages=expected['identity']['packages']
+linked={row[0].split(':',1)[0] for item in qualification.read_json(p/'actual-host-native-libraries.json') for row in item['packages']}
 bad={}
 actual_native_findings=[]
 for src in ('os','python','venv'):
@@ -139,11 +143,11 @@ for src in ('os','python','venv'):
     bad[src]=sorted(matches)
     if src=='os': actual_native_findings=sorted(m for m in matches if m[2] in linked)
     print(src, 'primary severities:',collections.Counter(m['vulnerability']['severity'] for m in j['matches']), 'all high/critical tuples:',len(matches))
-(p/'host-security-summary.json').write_text(json.dumps({'rpm_or_deb':len(debs),'python_runtime':len(rt),'findings':bad,'scope':'native Host preflight; no live request'},indent=2))
+(p/'host-security-summary.json').write_text(json.dumps({'rpm_or_deb':len(packages),'python_runtime':len(rt),'findings':bad,'scope':'native Host preflight; no live request'},indent=2))
 (p/'linked-os-diagnostic.json').write_text(json.dumps({'linked_packages':sorted(linked),'high_critical_tuples':actual_native_findings,'full_host_gate_unchanged':True},indent=2))
 print('Actual linked OS High/Critical tuples:',len(actual_native_findings))
 print(*actual_native_findings,sep='\n')
-print('Native Host installed packages:',len(debs),'Python:',len(rt))
+print('Native Host installed packages:',len(packages),'Python:',len(rt))
 PY
 # Optional exact already-loaded Worker qualification; no pull, export, or source traffic.
 if [[ -n "$worker_image" ]]; then
